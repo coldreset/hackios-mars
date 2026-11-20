@@ -2866,7 +2866,7 @@ ipa_firmware_load(void)
 		printf("mpss: %u: the IPA's clock is not on: its firmware is not loaded (a start without the clock ends the kernel)\n", step);
 		return false;
 	}
-	if (!option("modem_ipa_smmu_off")) {
+	if (!option("modem_ipa_smmu_off") && !option("modem_ipa_smmu_after")) {
 		ipa_space_on();
 	}
 	char fw[80];
@@ -3052,6 +3052,10 @@ ipa_firmware_load(void)
 		goto out;
 	}
 	tell("mpss: %u: THE IPA'S FIRMWARE IS LOADED AND STARTED (image 15, %u segments)\n", step, loaded);
+	if (option("modem_ipa_smmu_after") && !option("modem_ipa_smmu_off")) {
+		printf("mpss: %u: the IPA runs; its streams are put through the SMMU now (modem_ipa_smmu_after)\n", step);
+		ipa_space_on();
+	}
 	if (option("modem_ipa_no_check")) {
 		printf("mpss: %u: the IPA is started; its instruction memory is not read back (modem_ipa_no_check)\n", step);
 		goto out;
