@@ -190,9 +190,11 @@ power_thread(void *arg, __unused wait_result_t result)
 	    (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1);
 	wr(GPIO_IO(BT_EN), io & ~2u);
 	wr(GPIO_CFG(BT_EN), (cfg & ~0x3ffu) | 0x303);	/* GPIO, pull-up, 10 mA, an output */
-	delay(20000);
+	/* The chip's own ramp, not ours: its ROM needs its sleep clock before it listens, and
+	   Android's btpower does not speak to it anything like this soon. */
+	delay(150000);
 	wr(GPIO_IO(BT_EN), 2);
-	delay(50000);
+	delay(200000);
 	cfg = rd(GPIO_CFG(BT_EN));
 	io = rd(GPIO_IO(BT_EN));
 	say("bt: bt_en (gpio%u) after: %s, reads %u\n", BT_EN, (io & 2) ? "drives high" : "drives low", io & 1);
@@ -761,6 +763,245 @@ uart_after_power(void)
 		}
 		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		return;
+	}
+	if (bt_dry == 47) {
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+		uint32_t cts = rd(GPIO_CFG(68)), rts = rd(GPIO_CFG(69));
+		unsigned seen = 0;
+
+		wr(GPIO_CFG(68), (cts & ~0x3ffu) | 0x201u);	/* the cts pad as a pulled-down input */
+		wr(GPIO_CFG(69), (rts & ~0x3ffu) | 0x201u);	/* and the rts pad likewise */
+		wait_ms(5);
+		say("bt: uart: 47. the chip's flow-control pads, pulled down: cts %u, rts %u\n",
+		    rd(GPIO_IO(68)) & 1, rd(GPIO_IO(69)) & 1);
+		wr(GPIO_CFG(68), (cts & ~0x3fu) | (1u << 2) | 1u);
+		wr(GPIO_CFG(69), (rts & ~0x3fu) | (1u << 2) | 1u);
+		if (console != NULL) {
+			uart_init();
+			for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+				wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+			}
+		}
+		{
+			uint32_t tx = rd(GPIO_CFG(70)), rx = rd(GPIO_CFG(71));
+
+			wr(GPIO_CFG(70), (tx & ~0x3fu) | (1u << 2) | 3u);
+			wr(GPIO_CFG(71), (rx & ~0x3fu) | (1u << 2) | 0u);
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~3u);
+		/* The clear-to-send check is a bit of the engine's status register; without it a full
+		   four-wire setup waits forever for a line the other side may never raise. */
+		wr(se + SE_STATUS, rd(se + SE_STATUS) & ~(1u << 2));
+		say("bt: uart: 47. flow control %s (status %#x)\n",
+		    (rd(se + SE_STATUS) & (1u << 2)) ? "still on" : "off", rd(se + SE_STATUS));
+		wr(se + SE_M_IRQ_EN, rd(se + SE_M_IRQ_EN) | M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN |
+		    M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN);
+		wr(se + SE_S_IRQ_EN, rd(se + SE_S_IRQ_EN) | S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+		while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+			(void)rd(se + SE_RX_FIFO(0));
+		}
+		if (!uart_send(hci_reset, sizeof(hci_reset))) {
+			say("bt: uart: 47. the send did not complete\n");
+		}
+		wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		for (unsigned round = 0; round < 60; round++) {
+			while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0 && seen < 32) {
+				uint32_t w = rd(se + SE_RX_FIFO(0));
+
+				say("bt: uart: 47. the hci reset: byte %u: %02x (word %08x)\n", seen, w & 0xff, w);
+				seen++;
+			}
+			if ((rd(se + SE_S_IRQ_STATUS) & S_RX_FIFO_LAST_EN) != 0) {
+				wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+				wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+				wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+			}
+			if (seen >= 8) {
+				break;
+			}
+			wait_ms(50);
+		}
+		say("bt: uart: 47. the hci reset: %u byte(s); m_cmd %#x s_irq %#x tx fifo %#x\n", seen,
+		    rd(se + SE_M_CMD_CTRL), rd(se + SE_S_IRQ_STATUS), rd(se + SE_TX_FIFO_STATUS));
+		return;
+	}
+	if (bt_dry == 46) {
+		/* A pad with a pull-down only reads 1 if something outside drives it: that is the
+		   question, and it needs no engine at all. */
+		uint32_t rx_cfg = rd(GPIO_CFG(71)), tx_cfg = rd(GPIO_CFG(70));
+
+		say("bt: uart: 46. the chip is on (the supplies are up and bt_en is high); rx pad as it is: "
+		    "cfg %#x io %u\n", rx_cfg, rd(GPIO_IO(71)) & 1);
+		wr(GPIO_CFG(71), (rx_cfg & ~0x3ffu) | 0x201u);	/* GPIO, pull-down, 2 mA, input */
+		wait_ms(5);
+		say("bt: uart: 46. rx pad with its own pull-down: cfg %#x io %u%s\n", rd(GPIO_CFG(71)),
+		    rd(GPIO_IO(71)) & 1,
+		    (rd(GPIO_IO(71)) & 1) ? " (driven high from outside: the chip is out of reset)"
+		                          : " (nothing drives it: the chip is off or not wired here)");
+		say("bt: uart: 46. tx pad as it is: cfg %#x io %u\n", tx_cfg, rd(GPIO_IO(70)) & 1);
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		wait_ms(200);
+		say("bt: uart: 46. with bt_en low: rx io %u, rx cfg %#x\n", rd(GPIO_IO(71)) & 1, rd(GPIO_CFG(71)));
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) | 2u);
+		wait_ms(300);
+		say("bt: uart: 46. with bt_en high again: rx io %u\n", rd(GPIO_IO(71)) & 1);
+		wr(GPIO_CFG(71), rx_cfg);
+		say("bt: uart: 46. done; rx cfg back to %#x\n", rd(GPIO_CFG(71)));
+		return;
+	}
+	if (bt_dry == 45) {
+		/* Send, then listen: the read command is closed by the send, so it has to be armed
+		   after it, and re-armed each time the engine says it closed it again. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[5] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };
+		static const struct {
+			const uint8_t *bytes;
+			unsigned length;
+			const char *what;
+		} tries[] = {
+			{ hci_reset, sizeof(hci_reset), "the hci reset" },
+			{ version, sizeof(version), "the version request" },
+		};
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+
+		if (console != NULL) {
+			uart_init();
+			for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+				wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+			}
+		}
+		{
+			uint32_t tx = rd(GPIO_CFG(70)), rx = rd(GPIO_CFG(71));
+
+			wr(GPIO_CFG(70), (tx & ~0x3fu) | (1u << 2) | 3u);
+			wr(GPIO_CFG(71), (rx & ~0x3fu) | (1u << 2) | 0u);
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~3u);
+		wr(se + SE_M_IRQ_EN, rd(se + SE_M_IRQ_EN) | M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN |
+		    M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN);
+		wr(se + SE_S_IRQ_EN, rd(se + SE_S_IRQ_EN) | S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+		while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+			(void)rd(se + SE_RX_FIFO(0));
+		}
+
+		for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]); t++) {
+			unsigned seen = 0;
+
+			if (!uart_send(tries[t].bytes, tries[t].length)) {
+				say("bt: uart: 45. %s: the send did not complete\n", tries[t].what);
+			}
+			wr(se + SE_RX_FIFO_STATUS, 0x1ffffffu);	/* clear the stale word count only */
+			wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+			wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+			for (unsigned round = 0; round < 60; round++) {
+				while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0 && seen < 32) {
+					uint32_t w = rd(se + SE_RX_FIFO(0));
+
+					if ((w & 0xffffu) == 0x0080u && seen == 0) {
+						say("bt: uart: 45. %s: the placeholder first\n", tries[t].what);
+						continue;
+					}
+					say("bt: uart: 45. %s: byte %u: %02x (word %08x)\n", tries[t].what, seen,
+					    w & 0xff, w);
+					seen++;
+				}
+				if ((rd(se + SE_S_IRQ_STATUS) & S_RX_FIFO_LAST_EN) != 0) {
+					wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+					wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+					wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+				}
+				if (seen >= 8) {
+					break;
+				}
+				wait_ms(50);
+			}
+			say("bt: uart: 45. %s: %u byte(s); s_irq %#x m_irq %#x\n", tries[t].what, seen,
+			    rd(se + SE_S_IRQ_STATUS), rd(se + SE_M_IRQ_STATUS));
+		}
+		return;
+	}
+	if (bt_dry == 44) {
+		/* The placeholder comes with the read command, so drain it before anything is sent and
+		   the only words left are the chip's. An HCI reset is the first command every rom
+		   answers; the vendor version request follows. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[5] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };
+		static const struct {
+			const uint8_t *bytes;
+			unsigned length;
+			const char *what;
+		} tries[] = {
+			{ hci_reset, sizeof(hci_reset), "the hci reset" },
+			{ version, sizeof(version), "the version request" },
+			{ hci_reset, sizeof(hci_reset), "the hci reset again" },
+		};
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+
+		if (console != NULL) {
+			uart_init();
+			for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+				wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+			}
+		}
+		{
+			uint32_t tx = rd(GPIO_CFG(70)), rx = rd(GPIO_CFG(71));
+
+			wr(GPIO_CFG(70), (tx & ~0x3fu) | (1u << 2) | 3u);
+			wr(GPIO_CFG(71), (rx & ~0x3fu) | (1u << 2) | 0u);
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~3u);
+		wr(se + SE_M_IRQ_EN, rd(se + SE_M_IRQ_EN) | M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN |
+		    M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN);
+		wr(se + SE_S_IRQ_EN, rd(se + SE_S_IRQ_EN) | S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+		while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+			(void)rd(se + SE_RX_FIFO(0));
+		}
+		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		wait_ms(200);
+		while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+			uint32_t w = rd(se + SE_RX_FIFO(0));
+
+			say("bt: uart: 44. the placeholder is drained: %08x\n", w);
+		}
+		say("bt: uart: 44. armed and empty; rx line %u, s_irq %#x\n", rd(GPIO_IO(71)) & 1, rd(se + SE_S_IRQ_STATUS));
+
+		for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]); t++) {
+			unsigned seen = 0;
+
+			if (!uart_send(tries[t].bytes, tries[t].length)) {
+				say("bt: uart: 44. %s: the send did not complete\n", tries[t].what);
+			}
+			for (unsigned round = 0; round < 30; round++) {
+				while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0 && seen < 32) {
+					uint32_t w = rd(se + SE_RX_FIFO(0));
+
+					say("bt: uart: 44. %s: byte %u: %02x (word %08x)\n", tries[t].what, seen,
+					    w & 0xff, w);
+					seen++;
+				}
+				if (seen != 0) {
+					break;
+				}
+				wait_ms(50);
+			}
+			say("bt: uart: 44. %s: %u byte(s) back; s_irq %#x m_irq %#x\n", tries[t].what, seen,
+			    rd(se + SE_S_IRQ_STATUS), rd(se + SE_M_IRQ_STATUS));
+			wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+			wait_ms(100);
+			wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+			wait_ms(200);
+			while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+				(void)rd(se + SE_RX_FIFO(0));
+			}
+		}
 		return;
 	}
 	if (bt_dry == 38) {
