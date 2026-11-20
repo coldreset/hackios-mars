@@ -1022,6 +1022,9 @@ qmi_txn_cancel(struct qmi_txn *txn)
 	os_unlock(&s->lock);
 }
 
+/* The wifi driver's view of the radio's MHI execution environment; weak, so a build without it still links. */
+extern void hakiospcie_wifi_mhi_state(unsigned *, unsigned *, unsigned *) __attribute__((weak));
+
 int
 hakios_qmi_txn_wait_ms(struct qmi_txn *txn, uint64_t milliseconds)
 {
@@ -1045,6 +1048,14 @@ hakios_qmi_txn_wait_ms(struct qmi_txn *txn, uint64_t milliseconds)
 			os_unlock(&s->lock);
 			delay(2000);                /* 2 ms, with the lock let go */
 			os_lock(&s->lock);
+			if (((i < 150 && (i % 5) == 4) || (i < 500 && (i % 50) == 49) || (i % 250) == 249) &&
+			    hakiospcie_wifi_mhi_state != NULL) {
+				unsigned ee = 0, bhi = 0, bhie = 0;
+
+				hakiospcie_wifi_mhi_state(&ee, &bhi, &bhie);
+				printf("QMI probe: %llu ms in: EE %#x BHI %#x BHIE %#x\n",
+				    (i + 1) * 2, ee, bhi, bhie);
+			}
 		}
 		now = os_now_ms();
 	}

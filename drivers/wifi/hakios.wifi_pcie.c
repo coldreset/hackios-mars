@@ -2998,3 +2998,17 @@ hakios_lx_stop(void)
 {
 	lx_stop();
 }
+
+/* The radio's MHI execution environment, for readers outside this file: 0x2 is mission mode, 0x3 is the
+   system error the firmware raises when it gives up, and any other value names where it stopped. */
+void
+hakiospcie_wifi_mhi_state(unsigned *ee, unsigned *bhi, unsigned *bhie)
+{
+    if (bar == 0) {
+        *ee = *bhi = *bhie = 0xffffffffu;   /* nothing mapped: say so rather than fault */
+        return;
+    }
+    *ee = rd(bar, 0x128);           /* MHISTATUS: bits 5..0 are the execution environment */
+    *bhi = rd(bar, 0x28);           /* BHI interrupt status */
+    *bhie = rd(bar, 0x224);         /* BHI error status */
+}
