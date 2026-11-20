@@ -1969,7 +1969,13 @@ static bool driver_probe(void) {
         hakiospcie_tl("QMI probe: sending a capability request, the cheapest thing it always answers\n");
         int sent = ipcr_send(ping, sizeof(ping)) ? 0 : ENOBUFS;
         hakiospcie_tl("QMI probe: it left with %d; waiting three seconds for any answer\n", sent);
-        for (unsigned waited = 0; waited < 30; waited++) { delay(100000); }
+        for (unsigned waited = 0; waited < 30; waited++) {
+                delay(100000);
+                if ((waited % 5) == 4) {
+                        hakiospcie_tl("QMI probe: %u.%u s after the question: BHI %#x BHIE %#x EE %#x\n",
+                            (waited + 1) / 10, (waited + 1) % 10, rd(bar, 0x28), rd(bar, 0x224), rd(bar, 0x128));
+                }
+        }
         hakiospcie_tl("QMI probe: after the wait, MHI BHI %#x BHIE %#x EE %#x\n",
             rd(bar, 0x28), rd(bar, 0x224), rd(bar, 0x128));
         /* Did the radio write anything into the buffer it was told to use, and
