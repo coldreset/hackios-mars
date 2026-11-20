@@ -295,7 +295,9 @@ power_thread(void *arg, __unused wait_result_t result)
 #define UART_START_READ_OPCODE  (1u << 27)
 #define M_CMD_PARAMS_SHFT       2 /* the length sits in M_CMD0 above the opcode */
 #define FIFO_WORDS_MSK          0x1ffffffu
-#define SE_UART_LOOPBACK_CFG    0x274
+/* Linux's qcom_geni_serial.c: SE_UART_LOOPBACK_CFG is 0x22c, RX_TX_SORTED is bit 0.
+   0x274, which this driver used, is no register of the engine, so the loopback never engaged. */
+#define SE_UART_LOOPBACK_CFG    0x22c
 #define UART_STOP_READ_OPCODE   (1u << 28)
 /* The console engine at 0x98c000 prints this log, so its configuration is known to work here. Read
    on an earlier round: 0x260 = 0x4380e, 0x264 = 0xc3e0e, 0x268 = 8, 0x28c = 8, 0x48 = 0x41. */
