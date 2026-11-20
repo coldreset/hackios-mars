@@ -1635,7 +1635,12 @@ main(int argc, char **argv, char **envp)
 	configure_inject();
 	configure_vnodes();
 	run_rc(in_image("/etc/rc"));
-	printf("\n=== init: done ===\n");
-	reboot(RB_HALT);
+	printf("\n=== init: done; process 1 idles ===\n");
+	/* Process 1 must not exit and must not halt the machine: on a storage boot there is
+	 * no host to restart anything, so staying here is what keeps HakiOS up.  An rc file
+	 * that wants the old behaviour can still call /sbin/halt. */
+	for (;;) {
+		usleep(1000000);
+	}
 	return failures != 0;
 }

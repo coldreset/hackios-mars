@@ -157,6 +157,10 @@ fi
 rm -rf root
 mkdir -p root/sbin root/bin root/etc root/share root/LaunchDaemons
 cp obj/init root/sbin/init
+# The kernel execs /sbin/launchd as process 1, and the small image has no Darwin
+# launchd, so process 1 is our own init: that is what lets a boot with no host
+# (boot_a) reach userland instead of panicking with ENOENT at exec.
+cp obj/init root/sbin/launchd
 cp obj/child root/bin/child
 # The data volume into the flash and back (src/var_store.c), and the job that saves it when a run
 # ends: the program and its job together, away from the Darwin job list below, which several working

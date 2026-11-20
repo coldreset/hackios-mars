@@ -1,0 +1,2 @@
+# Nothing to start: this rc exists so process 1 (our init, installed as /sbin/launchd)
+# reaches userland on a storage boot and can be watched on the console.
