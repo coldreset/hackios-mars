@@ -207,6 +207,7 @@ static int root_tried;
 static char root_dev[48] = "";
 static int root_exists;
 static int root_mount_errno;
+static int root_switched;	/* the volume became the root: only its files are reachable now */
 /* the names of the first checks that failed, so they can be listed after the screen scrolled */
 static const char *fail_what[24];
 
@@ -302,6 +303,7 @@ flash_root(const char *dev)
 	check(apps > 0 && bound == apps, "the first boot's applications in /Applications");
 
 	ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+	root_switched = ok;
 	if (!ok) {
 		printf("  switching the root: %s\n", strerror(errno));
 	}
@@ -1478,7 +1480,7 @@ run_command(char *line)
 			}
 		}
 		if (flash_root_mode && strcmp(argv[1], "/sbin/launchd.darwin") == 0) {
-			argv[1] = "/sbin/launchd";      /* the root is Darwin's own volume: its launchd is that */
+			argv[1] = "/sbin/launchd.darwin";      /* the root is Darwin's own volume: its launchd is that */
 		}
 		printf("--- handing process 1 to %s ---\n", argv[1]);
 		execve(argv[1], argv + 1, envp);
@@ -1698,6 +1700,27 @@ main(int argc, char **argv, char **envp)
 			flash_root(dev);
 			root_tried = 1;
 			print_failures();
+			if (root_switched) {
+				/*
+				 * The volume is the root now, so this image's /etc/rc is not at /etc/rc any more
+				 * (that is the volume's, and Apple has none): hand process 1 over here instead.
+				 */
+				printf("\n--- handing process 1 to /sbin/launchd.darwin ---\n");
+				{
+					char *ld_argv[2];
+					char *ld_envp[24];
+					int i;
+
+					ld_argv[0] = "/sbin/launchd.darwin";
+					ld_argv[1] = NULL;
+					for (i = 0; i < 23 && envp[i] != NULL; i++) {
+						ld_envp[i] = envp[i];
+					}
+					ld_envp[i] = NULL;
+					execve("/sbin/launchd.darwin", ld_argv, ld_envp);
+				}
+				printf("[exec /sbin/launchd failed: %s]\n", strerror(errno));
+			}
 			strcpy(root_dev, dev);
 			root_exists = stat(join("/dev/", dev, ""), &st) == 0;
 			if (boot_arg("root_pause") != NULL) {

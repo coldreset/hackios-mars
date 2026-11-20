@@ -308,6 +308,31 @@ find_log_partition(void)
 	return NULL;
 }
 
+/* The whole disk rather than a partition: the block io whose media holds the most blocks.
+   "oem gptwrite" needs it, because the partition table lives outside every partition. */
+static efi_block_io *
+find_disk_io(void)
+{
+	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+	efi_handle *handles;
+	uint64_t count;
+	efi_block_io *best = NULL, *bio;
+
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &blk_guid, NULL, &count, &handles))) {
+		return NULL;
+	}
+	for (uint64_t i = 0; i < count; i++) {
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) || bio->media == NULL) {
+			continue;
+		}
+		if (best == NULL || bio->media->last_block > best->media->last_block) {
+			best = bio;
+		}
+	}
+	BS->free_pool(handles);
+	return best;
+}
+
 /*
  * The "staged" buffer holds the loader log followed by the kernel log of the
  * last run. It is what gets written to the log partition and what the host
@@ -5183,6 +5208,105 @@ fb_command(char *cmd)
 				staged_len = 32767;
 			}
 			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem gptwrite")) {
+			/*
+			 * "oem gptwrite": the host staged 274,432 bytes - the 34 leading sectors of the
+			 * partition table, then the disk's 33 trailing ones - and this puts them back.
+			 * The table lives outside every partition, so this is the only way in without a
+			 * working Android (which is exactly the case when a table has to be undone).
+			 */
+			const uint64_t head_sectors = 34, tail_sectors = 33;
+			efi_block_io *bio = find_disk_io();
+
+			if (bio == NULL) {
+				fb_reply("FAIL", "no disk");
+			} else {
+				uint64_t bs = bio->media->block_size;
+				uint64_t head_len = head_sectors * 4096, tail_len = tail_sectors * 4096;
+				uint64_t head_blocks = head_len / bs, tail_blocks = tail_len / bs;
+				uint64_t last = bio->media->last_block + 1;
+				/* "xl ramdisk FILE" put it here: the payload area takes its magic out while a
+				   transfer runs, the resident area is written exactly as it arrived */
+				const uint8_t *head = (const uint8_t *)(uintptr_t)(win_base + RESIDENT_RD_OFFSET);
+				const uint8_t *tail = head + head_len;
+				efi_status ws, rs;
+				const char *why = "the write itself";
+
+				if (bs == 0 || last * bs < tail_len || head_blocks == 0 || tail_blocks == 0) {
+					fb_reply("FAIL", "bad block size");
+					return;
+				}
+				if (resident_rd_size < head_len + tail_len) {
+					fb_reply("FAIL", "stage the table as the ramdisk first");
+					return;
+				}
+				print("gptwrite: disk %d blocks of %d (io align %d), read-only %d\n",
+				    bio->media->last_block + 1, bs, bio->media->io_align, bio->media->read_only);
+				clean_dcache((uint64_t)(uintptr_t)head, (uint64_t)(uintptr_t)(head + head_len + tail_len));
+				ws = bio->write_blocks(bio, bio->media->media_id, 0, head_blocks, (void *)head);
+				if (EFI_ERROR(ws)) {
+					why = "writing the head";
+				} else {
+					ws = bio->write_blocks(bio, bio->media->media_id, last - tail_blocks, tail_blocks, (void *)tail);
+					if (EFI_ERROR(ws)) {
+						why = "writing the tail";
+					}
+				}
+				if (!EFI_ERROR(ws)) {
+					bio->flush_blocks(bio);
+					/* read the two halves back: the table is what the next boot will use.
+					   The reads land in memory the CPU has cached lines for, so the cache
+					   has to go before the comparison means anything. */
+					rs = bio->read_blocks(bio, bio->media->media_id, 0, head_blocks, out_buf);
+					flush_dcache((uint64_t)(uintptr_t)out_buf, (uint64_t)(uintptr_t)(out_buf + head_len));
+					if (EFI_ERROR(rs)) {
+						why = "read back the head";
+						ws = 1;
+					} else if (__builtin_memcmp(out_buf, head, head_len) != 0) {
+						why = "the head did not read back the same";
+						ws = 1;
+					}
+					if (!EFI_ERROR(ws)) {
+						rs = bio->read_blocks(bio, bio->media->media_id, last - tail_blocks, tail_blocks,
+						    out_buf + head_len);
+						flush_dcache((uint64_t)(uintptr_t)(out_buf + head_len),
+						    (uint64_t)(uintptr_t)(out_buf + head_len + tail_len));
+						if (EFI_ERROR(rs)) {
+							why = "read back the tail";
+							ws = 1;
+						} else if (__builtin_memcmp(out_buf + head_len, tail, tail_len) != 0) {
+							why = "the tail did not read back the same";
+							ws = 1;
+						}
+					}
+					if (EFI_ERROR(ws)) {
+						char msg[80];
+						int n = 0;
+						const char *p;
+
+						for (p = why; *p != 0 && n < (int)sizeof(msg) - 1; p++) {
+							msg[n++] = *p;
+						}
+						msg[n] = 0;
+						fb_reply("FAIL", msg);
+						print("gptwrite: %s\n", msg);
+						return;
+					}
+				}
+				if (EFI_ERROR(ws)) {
+					fb_reply("FAIL", why);
+					print("gptwrite: %s (status 0x%llx)\n", why, (uint64_t)ws);
+					/* does any raw write work? the darwin region is still empty, so try there */
+					if (bio->write_blocks(bio, bio->media->media_id, 56601600, head_blocks, (void *)head) == 0) {
+						print("gptwrite: a write at 56601600 DID work, so only LBA 0 is protected\n");
+					} else {
+						print("gptwrite: a write at 56601600 failed too, so raw writes do not work\n");
+					}
+					return;
+				}
+				print("gptwrite: the table is back and reads back the same\n");
+				fb_reply(EFI_ERROR(ws) ? "FAIL" : "OKAY", "");
+			}
 		} else if (starts_with(cmd, "oem ufsdump")) {
 			/*
 			 * "oem ufsdump <partition> <offset in KB> <length in KB>": that much of the partition

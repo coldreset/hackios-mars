@@ -47,6 +47,8 @@ def main():
     ap.add_argument('-o', '--output', help='the boot image (default: hakios-u-boot.img)')
     ap.add_argument('-c', '--container', help='write the HKUB container on its own (for fastboot stage); without -o, only it')
     ap.add_argument('--no-ramdisk', action='store_true', help='U-Boot only: it waits for the loader over fastboot')
+    ap.add_argument('--extra', action='append', default=[],
+                    help='name=file: one more entry for the HKUB container (gptput carries gpt/gptb)')
     ap.add_argument('--env', help='an environment for U-Boot to take with the loader (name=value lines): what the image does')
     ap.add_argument('--install', action='store_true',
                     help='the image for a boot partition: with devices/DEVICE/u-boot/install.env (the menu: Android or HakiOS)')
@@ -97,6 +99,11 @@ def main():
                 sys.exit(f'mkubootimg.py: {env} not found')
             # last: U-Boot takes it once the loader and the payload are in place
             entries.append(('env', open(env, 'rb').read()))
+        for extra in args.extra:
+            name, _, path = extra.partition('=')
+            if not name or not os.path.isfile(path):
+                sys.exit(f'mkubootimg.py: --extra {extra}: name=file, and the file must exist')
+            entries.append((name, open(path, 'rb').read()))
     hkub = container(entries) if entries else b''
     if args.container:
         open(args.container, 'wb').write(hkub)
