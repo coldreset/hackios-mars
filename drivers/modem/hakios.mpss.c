@@ -1516,9 +1516,9 @@ step_survey(void)
 
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
-#define MPSS_MEMORY_DEFAULT     0x8b800000u   /* dt: reserved-memory mpss@..., memory-region of qcom,mss */
+#define MPSS_MEMORY_DEFAULT     0x8f000000u   /* dt: reserved-memory mpss@..., memory-region of qcom,mss */
 static uint32_t mpss_memory = MPSS_MEMORY_DEFAULT;
-#define MPSS_MEMORY_SIZE        0x0f600000u   /* redwood's; soc_mpss_size=0x10000000 for mars, whose own tree says so */
+#define MPSS_MEMORY_SIZE        0x10000000u   /* redwood's; soc_mpss_size=0x10000000 for mars, whose own tree says so */
 static uint32_t mpss_size = MPSS_MEMORY_SIZE;
 static unsigned mpss_setup_image;     /* mpss_setup_image=1: tell TrustZone the image's size, as the DSP's driver does */
 static unsigned mpss_setup_extra;     /* mpss_setup_extra=<bytes>: the claim reaches past the region, over the hash table */
