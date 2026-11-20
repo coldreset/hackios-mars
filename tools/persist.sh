@@ -56,7 +56,9 @@ save() {
 install() {
 	local root=${1:-userland/root.apfs}
 	local payload=out/persist-payload.bin image=out/persist-boot.img
-	local cmdline=${PERSIST_CMDLINE:-cpus=8 rd=md0 loader_return_after=0 sb_delay=8 hakiospcie_wifi=23 hakiospcie_runtime=1 hakiospcie_dma_verified=1 wifi_board_cap=0 wifi_mem_real=6}
+	# loader_return_after=0 means "never hand back", and then the loader feeds the
+	# hypervisor watchdog only for its own 60 s; hv_wdt_pet=1 has the kernel feed it.
+	local cmdline=${PERSIST_CMDLINE:-cpus=8 rd=md0 loader_return_after=0 hv_wdt_pet=1 sb_delay=8 hakiospcie_wifi=23 hakiospcie_runtime=1 hakiospcie_dma_verified=1 wifi_board_cap=0 wifi_mem_real=6}
 	[ -s hakios-kernel ] || die "no hakios-kernel; build one first (make kernel)"
 	[ -s xnuloader/loader.efi ] || die "no xnuloader/loader.efi; build with: make loader"
 	[ -s "$root" ] || die "no root filesystem at $root"
