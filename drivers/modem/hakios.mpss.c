@@ -2398,7 +2398,10 @@ static uint32_t pas_ipa = PAS_IPA_DEFAULT;
  * which starts it, never answered INIT_DRIVER. Should the microcontroller fetch its code from DDR at
  * the address Android uses, this is why. modem_ipa_fw_at=ADDRESS chooses (0x8b700000 allows 0x1a000).
  */
-static uint32_t ipa_fw_memory = 0x8b710000u, ipa_fw_size = 0xa000u;
+/* this phone's DT: reserved-memory/pil_ipa_gsi_region@8e710000, 0xa000 bytes, no-map
+ * (Android: "ipa_fws: loading from 0x8e710000 to 0x8e717000"); yupik's 0x8b710000 is
+ * inside the loader's reserved window here, where the AP's writes do not land. */
+static uint32_t ipa_fw_memory = 0x8e710000u, ipa_fw_size = 0xa000u;
 
 
 /*
@@ -2848,7 +2851,7 @@ ipa_firmware_load(void)
 	PE_parse_boot_argn("modem_ipa_sram", &ipa_sram_base, sizeof(ipa_sram_base));
 	ipa_sram.phys = ipa_sram_base;
 	ipa_sram.base = 0;
-	ipa_fw_size = ipa_fw_memory == 0x8b700000u ? 0x1a000u : 0xa000u;
+	ipa_fw_size = ipa_fw_memory == 0x8e700000u ? 0x1a000u : 0xa000u;
 	{
 		uint64_t given = 0;
 
@@ -2966,6 +2969,14 @@ ipa_firmware_load(void)
 		goto out;
 	}
 	printf("mpss: %u: HANDING TRUSTZONE THE IPA'S HEADER\n", step);
+	if (option("modem_ipa_shutdown_first")) {
+		uint64_t shut = 0;
+		int shut_result = scm("to shut the IPA down before its image is taken", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE,
+		    pas_ipa, 0, 0, 0, &shut);
+
+		printf("mpss: %u: the IPA was asked to be shut down first: the call returns %d, its answer is %#llx\n", step,
+		    shut_result, shut);
+	}
 	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, kvtophys(page), 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S HEADER (%d, %#llx)\n", step, result, answer);
@@ -3009,6 +3020,13 @@ ipa_firmware_load(void)
 		}
 	}
 	settle();
+	{
+		volatile uint32_t *w = (volatile uint32_t *)memory;
+		uint32_t r0 = w[0], r1 = w[1], r2 = w[2], r3 = w[3];
+
+		printf("mpss: %u: the image at %#x reads back %08x %08x %08x %08x; the header begins %02x %02x %02x %02x\n",
+		    step, ipa_fw_memory, r0, r1, r2, r3, header[0], header[1], header[2], header[3]);
+	}
 	ml_io_unmap((vm_offset_t)memory, size);
 	if (option("modem_ipa_no_auth")) {
 		printf("mpss: %u: stopped before the start (modem_ipa_no_auth)\n", step);
