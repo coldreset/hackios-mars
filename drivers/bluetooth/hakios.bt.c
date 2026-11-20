@@ -854,6 +854,29 @@ uart_after_power(void)
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
 		return;
 	}
+	if (bt_dry == 54) {
+		static const unsigned pads[] = { 70, 68, 69, 0 };
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		char what[96];
+
+		bt_engine_up();
+		for (unsigned i = 0; pads[i] != 0; i++) {
+			uint32_t cfg = rd(GPIO_CFG(pads[i]));
+
+			wr(GPIO_CFG(pads[i]), (cfg & ~0x3ffu) | (1u << 2) | 0x300u);
+			snprintf(what, sizeof(what), "54. the tx pad at gpio%u, the hci reset", pads[i]);
+			(void)bt_ask(what, hci_reset, sizeof(hci_reset), 400);
+			snprintf(what, sizeof(what), "54. the tx pad at gpio%u, the version request", pads[i]);
+			{
+				static const uint8_t version[5] = { 0x01, 0x00, 0xfc, 0x01, 0x1c };
+
+				(void)bt_ask(what, version, sizeof(version), 400);
+			}
+			wr(GPIO_CFG(pads[i]), cfg);	/* put the pad back as it was */
+		}
+		say("bt: 54. the pad sweep is done\n");
+		return;
+	}
 	if (bt_dry == 51) {
 		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
 		uint8_t bytes[64];
