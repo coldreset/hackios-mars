@@ -23,7 +23,18 @@ say() { printf '%s\n' "$*"; }
 die() { printf 'persist: %s\n' "$*" >&2; exit 1; }
 
 part_size() {                       # bytes of a GPT partition, read on the phone
-	adb shell su -c "blockdev --getsize64 /dev/block/by-name/$1" 2>/dev/null | tr -d '\r'
+	local size
+	size=$(adb shell su -c "blockdev --getsize64 /dev/block/by-name/$1" 2>/dev/null | tr -d '')
+	case $size in
+	'' | *[!0-9]*)              # no Android to ask: fastboot knows the size too
+		size=$(fastboot getvar "partition-size:$1" 2>&1 | sed -n 's/^partition-size:[a-z0-9_]*: *//p' | tr -d '')
+		case $size in
+		0[xX]*) size=$(( size )) ;;   # fastboot answers 0xC000000, not a number of bytes
+		'' | *[!0-9]*) size=0 ;;
+		esac
+		;;
+	esac
+	printf '%s' "$size"
 }
 
 save() {
