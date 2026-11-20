@@ -425,8 +425,21 @@ uart_send_raw(const uint8_t *bytes, unsigned length)
 	   geni_se_setup_m_cmd writes it. Without it the engine is asked to send nothing. */
 	wr(se + SE_M_CMD0, (length << M_CMD_PARAMS_SHFT) | UART_START_TX_OPCODE);
 	delay(1);
-	for (unsigned i = 0; i < length; i++) {
-		wr(se + SE_TX_FIFO(0), bytes[i]);
+	/* One FIFO word is four bytes: writing five bytes as five writes to word 0 leaves only
+	   the last of them in the engine. */
+	for (unsigned i = 0; i < length; i += 4) {
+		uint32_t word = (uint32_t)bytes[i];
+
+		if (i + 1 < length) {
+			word |= (uint32_t)bytes[i + 1] << 8;
+		}
+		if (i + 2 < length) {
+			word |= (uint32_t)bytes[i + 2] << 16;
+		}
+		if (i + 3 < length) {
+			word |= (uint32_t)bytes[i + 3] << 24;
+		}
+		wr(se + SE_TX_FIFO(0), word);
 	}
 	delay(20);
 }
@@ -451,6 +464,45 @@ uart_send(const uint8_t *bytes, unsigned length)
 	return true;
 }
 
+/* One RX FIFO word carries four bytes; the last word says how many of its bytes are real
+   (RX_LAST bit 31, RX_LAST_BYTE_VALID bits 30..28). Reading one byte per word dropped three of
+   every four bytes and never looked at the flags. */
+static unsigned
+uart_drain(uint8_t *out, unsigned most)
+{
+	uint32_t status = rd(se + SE_RX_FIFO_STATUS);
+	unsigned words = status & FIFO_WORDS_MSK;
+	unsigned bytes = words * 4;
+
+	if (status & (1u << 31)) {			/* RX_LAST: the last word is partial */
+		unsigned partial = (status >> 28) & 7u;
+
+		if (partial != 0) {
+			bytes -= 4 - partial;
+		}
+	}
+	if (bytes > most) {
+		bytes = most;
+	}
+	for (unsigned i = 0; i < bytes; i++) {
+		if ((i & 3) == 0) {
+			uint32_t word = rd(se + SE_RX_FIFO(0));
+
+			out[i] = (uint8_t)(word & 0xff);
+			if (i + 1 < bytes) {
+				out[i + 1] = (uint8_t)((word >> 8) & 0xff);
+			}
+			if (i + 2 < bytes) {
+				out[i + 2] = (uint8_t)((word >> 16) & 0xff);
+			}
+			if (i + 3 < bytes) {
+				out[i + 3] = (uint8_t)((word >> 24) & 0xff);
+			}
+		}
+	}
+	return bytes;
+}
+
 /* Whatever the engine has in its fifo within the time given. */
 static unsigned
 uart_read(uint8_t *out, unsigned most, unsigned milliseconds)
@@ -460,12 +512,12 @@ uart_read(uint8_t *out, unsigned most, unsigned milliseconds)
 
 	wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
 	for (unsigned spent = 0; spent < milliseconds * 100 && got < most; spent++) {
-		status = rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK;
-		while (status != 0 && got < most) {
-			out[got++] = (uint8_t)(rd(se + SE_RX_FIFO(0)) & 0xff);
-			status = rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK;
+		unsigned take = uart_drain(out + got, most - got);
+
+		got += take;
+		if (take == 0) {
+			delay(10);
 		}
-		delay(10);
 	}
 	return got;
 }
@@ -488,9 +540,7 @@ uart_read_irq(uint8_t *out, unsigned most, unsigned milliseconds)
 		s_status = rd(se + SE_S_IRQ_STATUS);
 		wr(se + SE_M_IRQ_CLEAR, m_status);
 		wr(se + SE_S_IRQ_CLEAR, s_status);
-		while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0 && got < most) {
-			out[got++] = (uint8_t)(rd(se + SE_RX_FIFO(0)) & 0xff);
-		}
+		got += uart_drain(out + got, most - got);
 	}
 	return got;
 }
