@@ -53,6 +53,10 @@
  *                  (bt_dry=20 sends the QCA version request 0xfc00/0x19 first -- what the chip
  *                  answers before it will talk HCI at all)
  *   bt_again=<s>   the second look this many seconds later (0: no second look; 30)
+ *   bt_dry=50      level 3, then the antenna switch (gpio153) driven high and low, the two packets after each
+ *   bt_dry=51      level 3, then the rom's wake pulse: five candidate bytes, each sent alone and followed by an
+ *                  HCI Reset, the wire listened to after every one
+ *   bt_dry=52      level 3, then the switch driven high first and 51's sweep after it
  */
 #include <stdint.h>
 #include <kern/clock.h>
@@ -234,8 +238,12 @@ power_thread(void *arg, __unused wait_result_t result)
  *     of them as "the chip answered" were wrong.
  *
  * The next step is therefore not another baud rate: either the chip wants the vendor handshake (the ROM patch,
- * 0xfc00 and its friends) before it answers HCI at all, or it is not running -- its 32 kHz sleep clock is not one
- * of the rails this driver votes on, and the device tree does not say where it comes from.
+ * 0xfc00 and its friends) before it answers HCI at all, or it is not running.
+ *
+ * The sleep clock, asked of the phone's own device tree (devices/mars/prebuilt/device-tree.dtb): it is a
+ * fixed-clock of 32,000 Hz at /soc/clocks/sleep-clk, so the board provides it and nothing in software votes it on.
+ * That leaves the handshake and the switch as the two things not yet reproduced from Android's bring-up
+ * (levels 50 to 52).
  */
 #define SE_PHYS                 0x890000UL
 #define SE_SIZE                 0x4000UL
@@ -629,6 +637,87 @@ readback:
 
 }
 
+/* Levels 50 and up: the switch pin, driven. qcom,bt-sw-ctrl-gpio is gpio153, "the line that tells the radio's
+   switch which half has the antenna". Level 2 reads it and leaves it alone, and the Bluetooth half has never been
+   brought up with it driven -- that is the one piece of Android's bring-up this driver does not reproduce. The pad
+   is set the way the driver sets the reset line's (gpio, pull-up, 10 mA, an output); the device tree gives this pin
+   no state of its own, only the one above. */
+static void
+bt_switch(bool high)
+{
+	uint32_t cfg = rd(GPIO_CFG(153)), io = rd(GPIO_IO(153));
+
+	wr(GPIO_IO(153), io & ~2u);
+	wr(GPIO_CFG(153), (cfg & ~0x3ffu) | 0x303);
+	wait_ms(2);
+	wr(GPIO_IO(153), high ? (io | 2u) : (io & ~2u));
+	wait_ms(2);
+}
+
+/* Whatever the engine has heard within this many milliseconds, the way level 45 learned to hear it: the read
+   command is armed, re-armed whenever the engine closes it, and the placeholder word the read command itself puts
+   in the fifo is not counted as a byte. */
+static unsigned
+bt_listen(const char *what, unsigned milliseconds)
+{
+	uint8_t back[32];
+	unsigned have = 0;
+
+	wr(se + SE_RX_FIFO_STATUS, 0x1ffffffu);	/* the stale word count only */
+	wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+	wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+	for (unsigned spent = 0; spent < milliseconds && have < sizeof(back); spent += 10) {
+		unsigned words = rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK;
+
+		while (words-- != 0 && have < sizeof(back)) {
+			uint32_t word = rd(se + SE_RX_FIFO(0));
+
+			if (have == 0 && (word & 0xffffu) == 0x0080u) {
+				continue;	/* the placeholder, not a byte from the chip */
+			}
+			back[have++] = (uint8_t)(word & 0xff);
+		}
+		if ((rd(se + SE_S_IRQ_STATUS) & S_RX_FIFO_LAST_EN) != 0) {
+			wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+			wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+			wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		}
+		wait_ms(10);
+	}
+	say("bt: %s: %u byte(s)", what, have);
+	for (unsigned i = 0; i < have; i++) {
+		say(" %02x", back[i]);
+	}
+	say("%s\n", have ? "" : " (nothing)");
+	return have;
+}
+
+/* A packet out, then the wire watched. */
+static unsigned
+bt_ask(const char *what, const uint8_t *bytes, unsigned length, unsigned milliseconds)
+{
+	if (!uart_send(bytes, length)) {
+		say("bt: %s: the packet did not go out\n", what);
+	}
+	return bt_listen(what, milliseconds);
+}
+
+/* The pads, the divisor and the engine, exactly as level 20 sets them up. */
+static void
+bt_engine_up(void)
+{
+	uint32_t tx = rd(GPIO_CFG(70)), rx = rd(GPIO_CFG(71));
+
+	wr(GPIO_CFG(70), (tx & ~0x3fu) | (1u << 2) | 3u);
+	wr(GPIO_CFG(71), (rx & ~0x3fu) | (1u << 2) | 0u);
+	wait_ms(2);
+	uart_divisor(7372800, 115200);
+	uart_init();
+	while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+		(void)rd(se + SE_RX_FIFO(0));
+	}
+}
+
 /* Level 3, after the supplies and the reset line are on: the engine's state, then an HCI Reset at each candidate. */
 static void
 uart_after_power(void)
@@ -763,6 +852,91 @@ uart_after_power(void)
 		}
 		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		return;
+	}
+	if (bt_dry == 50) {
+		/* The switch, driven, and then the two packets every level before this has tried: a quiet wire
+		   with the antenna switched to Bluetooth is told apart from a quiet wire whatever the switch does. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[5] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };
+
+		bt_engine_up();
+		say("bt: 50. gpio153 before: cfg %#x io %u\n", rd(GPIO_CFG(153)), rd(GPIO_IO(153)) & 3u);
+		bt_switch(true);
+		say("bt: 50. gpio153 driven high: cfg %#x io %u\n", rd(GPIO_CFG(153)), rd(GPIO_IO(153)) & 3u);
+		(void)bt_ask("50. the switch high, the hci reset", hci_reset, sizeof(hci_reset), 300);
+		(void)bt_ask("50. the switch high, the version request", version, sizeof(version), 300);
+		bt_switch(false);
+		say("bt: 50. gpio153 driven low: cfg %#x io %u\n", rd(GPIO_CFG(153)), rd(GPIO_IO(153)) & 3u);
+		(void)bt_ask("50. the switch low, the hci reset", hci_reset, sizeof(hci_reset), 300);
+		return;
+	}
+	if (bt_dry == 51 || bt_dry == 52) {
+		/* The rom's wake pulse. A Qualcomm controller asleep on its uart is woken with one byte sent
+		   before the packet stream; Linux's hci_qca.c sends one as part of its power pulses, but which
+		   byte is *this* chip's is not written down anywhere in this tree, so the candidates are sent
+		   one at a time and the wire watched after each. A chip that is merely asleep answers one of
+		   them; a chip that is not running answers none. Level 52 does the same with the antenna
+		   switched to Bluetooth first. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t pulses[] = { 0xff, 0xfe, 0xfc, 0xfd, 0x00 };
+
+		bt_engine_up();
+		if (bt_dry == 52) {
+			bt_switch(true);
+			say("bt: 52. gpio153 driven high first: cfg %#x io %u\n", rd(GPIO_CFG(153)),
+			    rd(GPIO_IO(153)) & 3u);
+		}
+		for (unsigned i = 0; i < sizeof(pulses); i++) {
+			char what[80];
+
+			uart_send_raw(&pulses[i], 1);
+			wait_ms(20);
+			snprintf(what, sizeof(what), "%u. a %02x pulse, the wire after it", bt_dry, pulses[i]);
+			(void)bt_listen(what, 100);
+			snprintf(what, sizeof(what), "%u. a %02x pulse, then the hci reset", bt_dry, pulses[i]);
+			(void)bt_ask(what, hci_reset, sizeof(hci_reset), 200);
+		}
+		say("bt: %u. the sweep is done\n", bt_dry);
+		return;
+	}
+	if (bt_dry == 49) {
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const unsigned rates[] = { 115200, 230400, 460800, 921600, 1500000, 1875000, 3000000, 3200000 };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+
+		for (unsigned r = 0; r < sizeof(rates) / sizeof(rates[0]); r++) {
+			unsigned seen = 0;
+
+			uart_divisor(7372800, rates[r]);
+			uart_init();
+			for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+				wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+			}
+			(void)uart_send(hci_reset, sizeof(hci_reset));
+			wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+			wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+			for (unsigned round = 0; round < 8; round++) {
+				while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0 && seen < 12) {
+					uint32_t w = rd(se + SE_RX_FIFO(0));
+
+					if (seen == 0) {
+						say("bt: uart: 49. %u baud: word %08x\n", rates[r], w);
+					}
+					seen++;
+				}
+				if (seen != 0) {
+					break;
+				}
+				wait_ms(40);
+			}
+			wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+			say("bt: uart: 49. %u baud: %u byte(s)\n", rates[r], seen);
+		}
+		(void)uart_clock_set();
+		uart_divisor(7372800, 115200);
+		uart_init();
 		return;
 	}
 	if (bt_dry == 47) {
