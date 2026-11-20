@@ -1694,7 +1694,8 @@ step_firmware(void)
 	if (option("modem_read_probe")) {
 		printf("mpss: reading modem.mdt\n");
 	}
-	header = image_file("modem.mdt", &size);
+	printf("mpss: %u: reading fw/modem.mdt\n", step);
+		header = image_file("modem.mdt", &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -1748,6 +1749,7 @@ step_firmware(void)
 			if (option("modem_read_probe")) {
 				printf("mpss: reading %s (%u of %u)\n", name, i, count);
 			}
+			printf("mpss: %u: reading %s\n", step, name);
 			image.segment[image.segments].file = image_file(name, &file_size);
 			if (image.segment[image.segments].file == NULL) {
 				/* The phone's own image has no file for this one (modem.b09, modem.b16): the header names a
