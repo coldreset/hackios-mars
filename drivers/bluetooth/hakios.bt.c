@@ -854,6 +854,52 @@ uart_after_power(void)
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
 		return;
 	}
+	if (bt_dry == 51) {
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		uint8_t bytes[64];
+		unsigned total = 0;
+
+		{
+			uint32_t sw = rd(GPIO_CFG(153));
+
+			wr(GPIO_CFG(153), (sw & ~0x3ffu) | 0x303u);
+			wr(GPIO_IO(153), 2);
+		}
+		say("bt: uart: 51. the switch drives %u; asking five times\n", rd(GPIO_IO(153)) & 1);
+		wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		for (unsigned round = 0; round < 5; round++) {
+			unsigned got;
+
+			if (!uart_send(hci_reset, sizeof(hci_reset))) {
+				say("bt: uart: 51. round %u: the send did not complete\n", round);
+			}
+			wait_ms(200);
+			got = uart_drain(bytes + total, sizeof(bytes) - total);
+			if (got != 0) {
+				say("bt: uart: 51. round %u: %u byte(s) in the fifo\n", round, got);
+				total += got;
+			}
+			if ((rd(se + SE_S_IRQ_STATUS) & S_RX_FIFO_LAST_EN) != 0) {
+				wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+				wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+				wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+			}
+		}
+		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+		say("bt: uart: 51. %u byte(s) in all; m_cmd %#x s_irq %#x\n", total,
+		    rd(se + SE_M_CMD_CTRL), rd(se + SE_S_IRQ_STATUS));
+		for (unsigned i = 0; i < total && i < 32; i++) {
+			if ((i & 7) == 0) {
+				say("bt: uart: 51. bytes %u: ", i);
+			}
+			say("%02x ", bytes[i]);
+			if ((i & 7) == 7 || i + 1 == total) {
+				say("\n");
+			}
+		}
+		return;
+	}
 	if (bt_dry == 50) {
 		/* The switch, driven, and then the two packets every level before this has tried: a quiet wire
 		   with the antenna switched to Bluetooth is told apart from a quiet wire whatever the switch does. */
