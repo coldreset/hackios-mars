@@ -155,7 +155,9 @@ fi
 
 # --- the small image ------------------------------------------------------------------------------
 rm -rf root
-mkdir -p root/sbin root/bin root/etc root/share root/LaunchDaemons
+# root/flash is where src/init.c mounts the Darwin volume when root_apfs= is given, and it
+# has to exist: the root is read only, so it cannot be made at boot (mount(2) then answers ENOENT).
+mkdir -p root/sbin root/bin root/etc root/share root/LaunchDaemons root/flash
 cp obj/init root/sbin/init
 # The kernel execs /sbin/launchd as process 1, and the small image has no Darwin
 # launchd, so process 1 is our own init: that is what lets a boot with no host

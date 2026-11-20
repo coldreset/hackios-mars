@@ -41,6 +41,7 @@ in_image(const char *path)
 static int flash_root_mode;
 
 static void check(int ok, const char *what);
+static void print_failures(void);
 
 /* dst = a + b + c (each call's result only until the next) */
 static const char *
@@ -172,6 +173,43 @@ mount_cryptex(const char *name, const char *container, const char *flashdev)
 	check(1, what);
 }
 
+/*
+ * "root_pause=<seconds>" on the kernel command line: after the Darwin root attempt, hold the
+ * console for that long, so the lines that say why it failed can be read or photographed.
+ */
+static int
+root_pause_seconds(void)
+{
+	const char *text = boot_arg("root_pause");
+	int seconds = 40;
+
+	seconds = 40;
+	for (const char *p = text; p != NULL && *p >= '0' && *p <= '9'; p++) {
+		if (seconds == 40) {
+			seconds = 0;
+		}
+		seconds = seconds * 10 + (*p - '0');
+		if (seconds > 600) {
+			break;
+		}
+	}
+	if (seconds < 1) {
+		seconds = 1;
+	}
+	if (seconds > 600) {
+		seconds = 600;
+	}
+	return seconds;
+}
+
+/* what the Darwin root attempt did, said again while process 1 idles */
+static int root_tried;
+static char root_dev[48] = "";
+static int root_exists;
+static int root_mount_errno;
+/* the names of the first checks that failed, so they can be listed after the screen scrolled */
+static const char *fail_what[24];
+
 static void
 flash_root(const char *dev)
 {
@@ -184,9 +222,25 @@ flash_root(const char *dev)
 
 	printf("\n-- the Darwin root volume on /dev/%s as the root --\n", dev);
 	strcpy(devpath, join("/dev/", dev, ""));
+	/*
+	 * The mount point has to exist: mount(2) answers ENOENT for a /flash that is not there,
+	 * which is exactly what the first storage boot said while /dev/ufs_darwin was already up.
+	 */
+	if (mkdir("/flash", 0755) != 0 && errno != 17 /* EEXIST */) {
+		printf("  mkdir /flash: %s\n", strerror(errno));
+	}
+	errno = 0;
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	if (!ok) {
-		printf("  mount %s: %s\n", devpath, strerror(errno));
+		int made_up;
+
+		root_mount_errno = errno;
+		printf("  mount %s: %s (%d)\n", devpath, strerror(errno), errno);
+		/* a name no filesystem has: the same errno means the fs-name lookup is what fails */
+		errno = 0;
+		made_up = mount("nosuchfs", "/flash", MNT_RDONLY, devpath) == 0 ? 0 : errno;
+		printf("  a made-up filesystem name answers %d, apfs answered %d\n",
+		    made_up, root_mount_errno);
 	}
 	check(ok, "mount the Darwin volume read only");
 	if (!ok) {
@@ -276,8 +330,31 @@ check(int ok, const char *what)
 	checks++;
 	if (!ok) {
 		failures++;
+		if (failures <= 24) {
+			fail_what[failures - 1] = what;
+		}
 	}
 	printf("[%s] %s\n", ok ? " ok " : "FAIL", what);
+}
+
+/*
+ * The console scrolls, so a failure that scrolled away is a failure nobody can read. Every
+ * failed check is kept and listed once the Darwin root attempt is over: that block is the
+ * last thing on the panel before process 1 idles, so it stays readable.
+ */
+static void
+print_failures(void)
+{
+	int i;
+
+	if (failures == 0) {
+		printf("\n== all %d checks passed ==\n", checks);
+		return;
+	}
+	printf("\n== %d of %d checks failed ==\n", failures, checks);
+	for (i = 0; i < failures && i < 24; i++) {
+		printf("   * %s\n", fail_what[i]);
+	}
 }
 
 /* Same formula as build.sh uses to generate the file. */
@@ -1403,8 +1480,10 @@ run_command(char *line)
 		if (flash_root_mode && strcmp(argv[1], "/sbin/launchd.darwin") == 0) {
 			argv[1] = "/sbin/launchd";      /* the root is Darwin's own volume: its launchd is that */
 		}
+		printf("--- handing process 1 to %s ---\n", argv[1]);
 		execve(argv[1], argv + 1, envp);
-		printf("%s: %s\n", argv[1], strerror(errno));
+		/* stdout, not stderr: with etc/quiet in the image, stderr goes to /dev/null */
+		printf("[exec %s failed: %s]\n", argv[1], strerror(errno));
 		return;
 	}
 
@@ -1614,7 +1693,25 @@ main(int argc, char **argv, char **envp)
 		const char *dev = boot_arg("root_apfs");
 
 		if (dev != NULL) {
+			struct stat st;
+
 			flash_root(dev);
+			root_tried = 1;
+			print_failures();
+			strcpy(root_dev, dev);
+			root_exists = stat(join("/dev/", dev, ""), &st) == 0;
+			if (boot_arg("root_pause") != NULL) {
+				char path[96];
+				struct stat st;
+				int seconds = root_pause_seconds();
+
+				strcpy(path, join("/dev/", dev, ""));
+				printf("\n=== the Darwin root attempt is over: %s %s; holding the panel for %d s ===\n",
+				    path, stat(path, &st) == 0 ? "is there" : "does not exist", seconds);
+				while (seconds-- > 0) {
+					usleep(1000000);
+				}
+			}
 		}
 	}
 
@@ -1640,6 +1737,12 @@ main(int argc, char **argv, char **envp)
 	 * no host to restart anything, so staying here is what keeps HakiOS up.  An rc file
 	 * that wants the old behaviour can still call /sbin/halt. */
 	for (;;) {
+		if (root_tried) {
+			printf("darwin root: /dev/%s %s, mount %s; ufs_shared_pa %s\n", root_dev,
+			    root_exists ? "exists" : "is missing", strerror(root_mount_errno),
+			    boot_arg("ufs_shared_pa") != NULL ? "is in the kernel's arguments"
+			    : "is NOT in the kernel's arguments");
+		}
 		usleep(1000000);
 	}
 	return failures != 0;

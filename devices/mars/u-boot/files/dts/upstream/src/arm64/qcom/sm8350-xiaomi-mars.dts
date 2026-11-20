@@ -171,10 +171,30 @@
 
 &ufs_mem_hc {
 	reset-gpios = <&tlmm 203 GPIO_ACTIVE_LOW>;
+	/*
+	 * This U-Boot has no driver for apps_smmu, and none for the clock controllers this
+	 * node asks for (the probe said "error finding src node" and "failed to initialize
+	 * clocks, err:-19"), so the loader was left with no block device at all. ABL has
+	 * already brought the controller and its PHY up, and the loader only reads: ask for
+	 * nothing this U-Boot cannot give.
+	 */
+	/delete-property/ iommus;
+	/delete-property/ clocks;
+	/delete-property/ clock-names;
+	/delete-property/ power-domains;
+	/delete-property/ resets;
+	/delete-property/ reset-names;
+	/delete-property/ reset-gpios;
 	status = "okay";
 };
 
 &ufs_mem_phy {
+	/* the same for the PHY: nothing to ask a clock controller for, and ABL left it running */
+	/delete-property/ clocks;
+	/delete-property/ clock-names;
+	/delete-property/ power-domains;
+	/delete-property/ resets;
+	/delete-property/ reset-names;
 	status = "okay";
 };
 
