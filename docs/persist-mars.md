@@ -46,3 +46,23 @@ Skyward（<https://github.com/kirklin/skyward>，Rust 从零写的 recovery）�
 ## 与 Wi-Fi/基带的关系
 
 这条线不碰安全世界（TZ/XPU），纯宿主侧，所以不受 Wi-Fi（固件内部崩，见 `HANDOFF-wifi-2026-11-20.md`）和 IPA（`SCM_PAS_AUTH_AND_RESET` 被 TZ 拒）的影响。做完的产出是"重启后还在的 HakiOS"，也是后面所有驱动线调试成本的分母：**再也不用每次上传 2.69 GB**。
+
+## A resident build: two boot arguments that are not optional
+
+`loader_return_after=0` means "never hand control back", which is what a phone that is
+meant to stay in HakiOS wants.  Two things then have to be in the kernel's arguments or
+the result is misleading:
+
+- **`hv_wdt_pet=1`.**  The loader arms Qualcomm's hypervisor watchdog (at most 65 s) and
+  feeds it only while `seconds_since(started) < budget + 60` — with a budget of 0 that is
+  the first minute only.  With `hv_wdt_pet=1` the kernel feeds it itself (`smc #0` with
+  `0x86000007` every 10 s), the same arrangement the ladder runs use to last 240 s.
+- **`-v`.**  Without it the kernel keeps its text off the screen (iBoot's "graphics
+  mode", `v_display` in xnuloader's boot args), so the panel keeps showing the loader's
+  own splash and menu while the system runs underneath: a healthy phone then looks
+  exactly like one stuck at the menu.  With `-v` the kernel console stays on the panel.
+
+Measured on the phone: with the resident arguments but no `-v`, the panel showed the
+loader menu unchanged for well over a minute while the kernel was alive and process 1 was
+idling — the watchdog staying fed is what proves it was alive, because a dead kernel is
+reset inside 65 s.
