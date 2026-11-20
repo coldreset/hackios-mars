@@ -2935,6 +2935,9 @@ ipa_firmware_load(void)
 		loaded++;
 	}
 	size = ((highest + 0xfff) & ~0xfffu) - ipa_fw_memory;
+	if (option("modem_ipa_sizes")) {
+		size = ipa_fw_size;               /* the region the DT gives the IPA's firmware, as pil does */
+	}
 	printf("mpss: %u: the IPA's image: %u segments to load, %#x bytes from %#x\n", step, loaded, size, ipa_fw_memory);
 	if (option("modem_ipa_load_only")) {
 		printf("mpss: %u: the IPA's segments are read; nothing of the IPA is written (modem_ipa_load_only)\n", step);
@@ -2977,7 +2980,8 @@ ipa_firmware_load(void)
 		printf("mpss: %u: the IPA was asked to be shut down first: the call returns %d, its answer is %#llx\n", step,
 		    shut_result, shut);
 	}
-	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, kvtophys(page), 0, 0, &answer);
+	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, kvtophys(page),
+	    option("modem_ipa_sizes") ? (uint32_t)header_size : 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S HEADER (%d, %#llx)\n", step, result, answer);
 		goto out;
@@ -3035,6 +3039,11 @@ ipa_firmware_load(void)
 	if (option("modem_ipa_no_auth")) {
 		printf("mpss: %u: stopped before the start (modem_ipa_no_auth)\n", step);
 		goto out;
+	}
+	if (option("modem_ipa_qdss")) {
+		if (!mailbox_send("{class: clock, res: qdss, val: 1}")) {
+			printf("mpss: %u: the always-on processor did not take the qdss vote; going on all the same\n", step);
+		}
 	}
 	printf("mpss: %u: ASKING TRUSTZONE TO START THE IPA\n", step);
 	result = scm("to authenticate the IPA's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_ipa, 0, 0, 0, &answer);
