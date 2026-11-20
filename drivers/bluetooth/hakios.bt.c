@@ -854,6 +854,23 @@ uart_after_power(void)
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
 		return;
 	}
+	if (bt_dry == 55) {
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[5] = { 0x01, 0x00, 0xfc, 0x01, 0x1c };
+		uint32_t cfg = rd(GPIO_CFG(64));
+
+		bt_engine_up();
+		say("bt: 55. gpio64 (the wi-fi half's enable) is %u before\n", rd(GPIO_IO(64)) & 1u);
+		wr(GPIO_CFG(64), (cfg & ~0x3ffu) | 0x303u);
+		wr(GPIO_IO(64), 2);
+		say("bt: 55. gpio64 raised: cfg %#x io %u\n", rd(GPIO_CFG(64)), rd(GPIO_IO(64)) & 3u);
+		wait_ms(200);
+		(void)bt_ask("55. the hci reset with the wi-fi half enabled", hci_reset, sizeof(hci_reset), 400);
+		(void)bt_ask("55. the version request with the wi-fi half enabled", version, sizeof(version), 400);
+		wait_ms(100);
+		(void)bt_ask("55. the hci reset once more", hci_reset, sizeof(hci_reset), 400);
+		return;
+	}
 	if (bt_dry == 54) {
 		static const unsigned pads[] = { 70, 68, 69, 0 };
 		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
