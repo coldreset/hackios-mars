@@ -2957,16 +2957,40 @@ ipa_firmware_load(void)
 		}
 		ipa_hardware_init();
 	}
+	if (option("modem_ipa_no_init")) {
+		printf("mpss: %u: stopped before TrustZone is handed the IPA's header (modem_ipa_no_init)\n", step);
+		goto out;
+	}
+	if (option("modem_ipa_no_init")) {
+		printf("mpss: %u: stopped before TrustZone is handed the IPA's header (modem_ipa_no_init)\n", step);
+		goto out;
+	}
 	printf("mpss: %u: HANDING TRUSTZONE THE IPA'S HEADER\n", step);
 	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, kvtophys(page), 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S HEADER (%d, %#llx)\n", step, result, answer);
 		goto out;
 	}
+	if (option("modem_ipa_no_mem")) {
+		printf("mpss: %u: stopped after the header was taken (modem_ipa_no_mem)\n", step);
+		goto out;
+	}
+	if (option("modem_ipa_no_mem")) {
+		printf("mpss: %u: stopped after the header was taken (modem_ipa_no_mem)\n", step);
+		goto out;
+	}
 	printf("mpss: %u: TELLING TRUSTZONE WHERE THE IPA'S IMAGE GOES (%#x, %#x)\n", step, ipa_fw_memory, size);
 	result = scm("where the IPA's image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_ipa, ipa_fw_memory, size, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S PLACE (%d, %#llx)\n", step, result, answer);
+		goto out;
+	}
+	if (option("modem_ipa_no_write")) {
+		printf("mpss: %u: stopped after the place was told (modem_ipa_no_write)\n", step);
+		goto out;
+	}
+	if (option("modem_ipa_no_write")) {
+		printf("mpss: %u: stopped after the place was told (modem_ipa_no_write)\n", step);
 		goto out;
 	}
 	printf("mpss: %u: WRITING %#x BYTES INTO %#x\n", step, size, ipa_fw_memory);
@@ -2986,6 +3010,14 @@ ipa_firmware_load(void)
 	}
 	settle();
 	ml_io_unmap((vm_offset_t)memory, size);
+	if (option("modem_ipa_no_auth")) {
+		printf("mpss: %u: stopped before the start (modem_ipa_no_auth)\n", step);
+		goto out;
+	}
+	if (option("modem_ipa_no_auth")) {
+		printf("mpss: %u: stopped before the start (modem_ipa_no_auth)\n", step);
+		goto out;
+	}
 	printf("mpss: %u: ASKING TRUSTZONE TO START THE IPA\n", step);
 	result = scm("to authenticate the IPA's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_ipa, 0, 0, 0, &answer);
 	if (result != 0 || answer != 0) {
@@ -2993,6 +3025,10 @@ ipa_firmware_load(void)
 		goto out;
 	}
 	tell("mpss: %u: THE IPA'S FIRMWARE IS LOADED AND STARTED (image 15, %u segments)\n", step, loaded);
+	if (option("modem_ipa_no_check")) {
+		printf("mpss: %u: the IPA is started; its instruction memory is not read back (modem_ipa_no_check)\n", step);
+		goto out;
+	}
 	if (option("modem_ipa_da")) {
 		/*
 		 * IPA_SRAM_DIRECT_ACCESS_N (vendor ipa_reg.h: 0x4000 + 4 * n), the pair through which Android
