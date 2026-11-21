@@ -66,3 +66,45 @@ Measured on the phone: with the resident arguments but no `-v`, the panel showed
 loader menu unchanged for well over a minute while the kernel was alive and process 1 was
 idling — the watchdog staying fed is what proves it was alive, because a dead kernel is
 reset inside 65 s.
+
+## The boot that worked on 21 November 2026: two images, cryptexes on the flash, no host
+
+Stage A above booted the small image as the root.  The system that draws — SpringBoard,
+backboardd, 34 jobs, the Darwin volume on `sda35` as the root — needs **two** images: a
+resident one (`flashboot.apfs`, the boot volume with stage0 as `/sbin/launchd`) and the
+payload's ramdisk (`root.apfs`, the port's small image, which stage0 mounts on `/redwood`).
+The first attempt carried the two cryptexes in the resident image too, which made it
+984 MB — four times what `boot_a` (192 MiB) holds, so that boot needed a host every time.
+
+What fits, and what the phone now boots by itself:
+
+- `userland/flashboot.apfs` built with **`FLASHBOOT=1 CRYPTEXES=flash`**: the boot volume
+  alone, **22 MB** (23,080,960 B).  The cryptexes are read from the phone's flash instead.
+- the OS cryptex as its own APFS container, built from `sysimage/cryptex` with the dyld
+  shared cache linked in (`System/Library/Caches/com.apple.dyld`, from
+  `sysimage/20F66__iPhone10,3_6`), `mkapfs.py -z`: **1,009,278,976 B** = 246,406 blocks of
+  4096.  Written with `dd` into `darwin` at **block 2,105,921** — the first block after the
+  Darwin volume (8,625,852,416 B = 2,105,921 blocks) — and read back: `NXSB` at 0x20, the
+  same magic at that block.  The kernel's APFS walks containers back to back
+  (`apfs_vfsops.c`, the loop that reads a superblock, takes its block size and count and
+  moves on), so `,c=1` of `/dev/ufs_darwin` is this container, and `init`'s
+  `mount_cryptex()` finds it after `md0` answers `EINVAL` because the resident image is the
+  boot volume alone (`userland/src/init.c:145`).
+- `out/darwin-resident.img`, **56,424,448 B**, flashed to `boot_a`:
+  `mkpayload.py` with `kernel=hakios-kernel resident=userland/flashboot.apfs
+  ramdisk=userland/root.apfs` and **no `--usb`** (a payload with `--usb` waits at the
+  loader's menu for a host; without it the loader takes its one-shot path and boots), then
+  `mkubootimg.py -d mars -l xnuloader/loader.efi -p out/darwin-resident.bin`.
+  The arguments are `cpus=8 bootcpu=7 ufs=2 root_apfs=ufs_darwin rd=md0 touchscreen=1
+  sb_delay=8 loader_return_after=0 hv_wdt_pet=1 -v`.
+
+Consequences worth knowing:
+
+- **With no host there is no USB**: the loader only brings its fastboot interface up when a
+  host talks to it, so on this boot `./xl state` answers `absent`, there is no screenshot
+  and no log.  What is on the panel is the only evidence — and it was the home screen.
+- The phone stays in Darwin: `loader_return_after=0` means the loader never takes control
+  back.  To get Android again, power + volume down to the bootloader and
+  `fastboot flash boot_a out/boot_a.stock.img` (201,326,592 B, `/data` untouched).
+- `-v` keeps the kernel console on the panel over the interface; leave it off for a boot
+  meant to be looked at, on when the panel is the only log there is.
