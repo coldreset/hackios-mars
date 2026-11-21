@@ -2,3 +2,5 @@
 # (`make qemu-open` runs this; a device's defconfig is laid over it: make redwood_defconfig.)
 CONFIG_FIRMWARE="none"
 CONFIG_CPUS=1
+
+# personas: Apple's launchd spawns its system daemons under a persona, and this kernel had none

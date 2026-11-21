@@ -929,6 +929,11 @@ def master_hakios(built, sources):
     for d in DRIVERS:
         what = re.sub(r"[#<>]", "", d.help)        # doconf reads the last `# <attribute>` of a line: nothing in the comment may look like it
         lines.append("options\t\t%-24s # %-48s # <%s>" % (d.symbol, what[:48].rsplit(" ", 1)[0] if len(what) > 48 else what, d.tag))
+    # Persona management: Apple's launchd looks for a persona of type 6 at bootstrap, finds none ("Unable to find persona
+    # with type 6: 3 - No such process"), and every daemon it then spawns through xpcproxy is refused with EACCES
+    # ("posix_spawn(/usr/libexec/logd), error 0xd - Permission denied").  XNU's only switch for it is this option, and
+    # this kernel's configuration never named it, so bsd/kern/kern_persona.c was not compiled in at all.
+    lines.append("options\t\t%-24s # %-48s" % ("CONFIG_PERSONAS", "persona management: what launchd spawns its daemons in"))
     return "\n".join(lines) + "\n"
 
 

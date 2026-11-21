@@ -32,6 +32,7 @@
  *     answered, with that program's layers.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
 #include <time.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -67,6 +68,47 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(say_fd, line, (size_t)n);
+}
+
+/*
+ * A line when this library is loaded: the proof that the kernel inserted it into the program
+ * (kern.exec_inject, /etc/inject.conf), and which process it is in.
+ */
+static void *
+hakios_sb_ticker(void *unused)
+{
+	(void)unused;
+	for (int i = 0; i < 40; i++) {
+		sleep(i == 0 ? 45 : 30);
+		say("hakios.sb: alive %d s, pid %d (a thread of ours, whatever the main loop does)\n", 45 + i * 30, (int)getpid());
+	}
+	return NULL;
+}
+
+static void
+hakios_sb_timer(CFRunLoopTimerRef timer, void *info)
+{
+	(void)timer;
+	(void)info;
+	say("hakios.sb: the main run loop turned, pid %d\n", (int)getpid());
+}
+
+__attribute__((constructor)) static void
+hakios_sb_loaded(void)
+{
+	pthread_t thread;
+
+	say("hakios.sb: loaded in pid %d\n", (int)getpid());
+	/* a thread of ours: proves the library is in the program even if the main loop never turns */
+	if (pthread_create(&thread, NULL, hakios_sb_ticker, NULL) == 0) {
+		pthread_detach(thread);
+	}
+	/* and a timer on the main loop: proves the loop turns, which is what a commit needs */
+	CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 50, 40, 0, 0,
+	    hakios_sb_timer, NULL);
+	if (timer != NULL) {
+		CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+	}
 }
 
 /*

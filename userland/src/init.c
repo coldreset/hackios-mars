@@ -247,6 +247,40 @@ flash_root(const char *dev)
 	if (!ok) {
 		return;
 	}
+	/*
+	 * What Apple's launchd could not do: it spawns /usr/libexec/logd and the spawn answers EACCES (0xd),
+	 * while /usr/sbin/wifid runs. Ask the same question from process 1 and print the answer.
+	 */
+	{
+		struct stat lb;
+		pid_t child;
+
+		if (stat("/flash/usr/libexec/logd", &lb) == 0) {
+			printf("  /flash/usr/libexec/logd: mode %#o uid %d gid %d size %lld\n",
+			    lb.st_mode, lb.st_uid, lb.st_gid, (long long)lb.st_size);
+		} else {
+			printf("  /flash/usr/libexec/logd: %s\n", strerror(errno));
+		}
+		child = fork();
+		if (child == 0) {
+			char *argv[3];
+
+			argv[0] = (char *)"logd";
+			argv[1] = (char *)"-h";
+			argv[2] = (char *)NULL;
+			execve("/flash/usr/libexec/logd", argv, environ);
+			printf("  execve /flash/usr/libexec/logd: %s (%d)\n", strerror(errno), errno);
+			_exit(2);
+		} else if (child > 0) {
+			int st = 0;
+
+			if (wait4(child, &st, 0, (void *)NULL) == child) {
+				printf("  logd child status %#x\n", st);
+			}
+		} else {
+			printf("  fork: %s\n", strerror(errno));
+		}
+	}
 	check(synthetic_dir("/flash/redwood"), "a synthetic /redwood on it, for this image");
 	check(bind_dir(in_image("/LaunchDaemons"), "/flash/System/Library/LaunchDaemons") &&
 	    bind_dir(in_image("/empty"), "/flash/System/Library/NanoLaunchDaemons") &&
@@ -1697,10 +1731,35 @@ main(int argc, char **argv, char **envp)
 		if (dev != NULL) {
 			struct stat st;
 
+			/*
+			 * The library insertions (src/inject*.c) are a kernel setting made from
+			 * /etc/inject.conf; with a volume root this image's /etc is out of reach on the
+			 * paths in_image() uses (the small image comes back at /redwood, but only after
+			 * the switch), so make the setting now.  SpringBoard without our library never
+			 * takes the screen, and the panel stays at the boot logo.
+			 */
+			configure_inject();
+			/*
+			 * The library insertions (src/inject*.c) are a kernel setting made from
+			 * /etc/inject.conf, and the vnode table Darwin's file systems need is another
+			 * (configure_vnodes).  Both have to be made while this image's files are still
+			 * on these paths: once the volume is the root, this image's /etc is out of
+			 * reach (it lives on under /private/preboot), so a boot off the volume used to
+			 * start every program without our libraries -- SpringBoard without ours never
+			 * takes the screen, and the panel stayed at the boot logo.
+			 */
 			flash_root(dev);
 			root_tried = 1;
 			print_failures();
 			if (root_switched) {
+				/*
+				 * Darwin's daemons ask the container manager for their home, and it answers
+				 * USER_HOME_DIRECTORY_MISSING until /private/var is a writable volume with the
+				 * directories of var.skel in it: mount_writable() used to run only after this
+				 * point, on the paths that never switch the root, so on a boot off the volume
+				 * every daemon that came up after launchd aborted (backboardd first of them).
+				 */
+				mount_writable();
 				/*
 				 * The volume is the root now, so this image's /etc/rc is not at /etc/rc any more
 				 * (that is the volume's, and Apple has none): hand process 1 over here instead.

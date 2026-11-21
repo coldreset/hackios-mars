@@ -7,3 +7,8 @@
 # the processors: how many, and -- once the system has settled -- whether they work at the same time
 /redwood/bin/cpu_test
 /redwood/bin/cpu_test 240 &
+
+# the flash volume: Apple's launchd cannot exec the daemons in /usr/libexec (posix_spawn, EACCES)
+# while /usr/sbin/wifid runs, so ask the shell the same question and print what it says
+echo 'rc: exec test of a /usr/libexec daemon on the flash volume'
+/bin/sh -c 'ls -ld /usr/libexec /usr/libexec/logd; id; /usr/libexec/logd; echo "rc: logd exit $?"'

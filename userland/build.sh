@@ -105,6 +105,7 @@ DARWIN_JOBS=${JOBS-"
 	com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd
 	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
+	com.apple.sleepd com.apple.geod com.apple.navd
 	com.apple.SpringBoard
 "}
 # Darwin's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
@@ -782,13 +783,25 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	if [ -d $DARWIN/cryptex-app ]; then linkcopy $DARWIN/cryptex-app sysroot/System/Cryptexes/App; fi
 	D=sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld
 	mkdir -p $D
+	mkdir -p sysroot/System/Library/Caches/com.apple.dyld
 	for f in $CACHE/dyld_shared_cache_arm64*; do
 		case "$f" in *.symbols) continue ;; esac     # symbolication data, never mapped
 		# -f: a cryptex fetched with the cache already in it would otherwise stop the build
 		ln -f "$f" $D/
+		# ... and where dyld's own fallback looks when the kernel gave it no grafted cryptex
+		# (/System/Library/Caches/com.apple.dyld): this image is one APFS container, so the cryptex
+		# mount fails and dyld would otherwise never see the cache and report libSystem missing.
+		ln -f "$f" sysroot/System/Library/Caches/com.apple.dyld/ || exit 1
 	done
 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
 	# files in 2.5 GB, what fits into the phone's RAM beside Darwin
+	# /var is a link to private/var on Darwin's own volume, and the manifest (which appends entries for
+	# links this tree has not got) did not have it: without it /var/mobile does not resolve, getpwuid(501)
+	# points into nothing, and the container manager answers USER_HOME_DIRECTORY_MISSING (102) to every
+	# daemon that asks for its home -- which is what aborted backboardd after the window server started.
+	if ! grep -qx $'120755\t0\t0\tvar\tprivate/var' "$DARWIN/system.manifest"; then
+		printf '120755\t0\t0\tvar\tprivate/var\n' >> "$DARWIN/system.manifest"
+	fi
 	python3 ../tools/apfs/mkapfs.py ${SYSFLAGS--z} -o system.apfs System=sysroot,manifest=$DARWIN/system.manifest | tail -1
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system.apfs System=sysroot,manifest=$DARWIN/system.manifest
 	rm -rf sysroot
