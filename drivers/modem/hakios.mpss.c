@@ -378,8 +378,7 @@ static bool rmtfs_buffer_make(void);
 static bool ipa_firmware_load(void);
 static void ipa_firmware_stop(void);
 static bool ipa_loaded;                 /* the IPA's firmware runs (ipa_firmware_load()) */
-static uint32_t ipa_mem_offset;
-static uint64_t ipa_meta_at;           /* where the IPA's header and hashes were put, if not a heap page */          /* where the IPA's local memory begins, as its register says */
+static uint32_t ipa_mem_offset;          /* where the IPA's local memory begins, as its register says */
 static bool rmtfs_share(bool in);
 static bool rmtfs_start(void);
 static void rmtfs_stop(void);
@@ -3038,15 +3037,7 @@ ipa_firmware_load(void)
 	 * answering when they do not match. The modem's .mdt has its hashes right behind the header, which is
 	 * why one page was enough there and went unnoticed.
 	 */
-	if (option("modem_ipa_meta_low")) {
-		/* The vendor hands TrustZone a buffer at 0xd6882000, inside the first 4 GB; a heap page here can
-		 * come from far above that (0x24ffd4000 was one). Ask for contiguous memory below 4 GB. */
-		if (kmem_alloc_contig(kernel_map, &page, round_page(header_size), 0, 0x100000u, 0,
-		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			printf("mpss: %u: no contiguous memory below 4 GB for the IPA's metadata\n", step);
-			goto out;
-		}
-	} else if (kmem_alloc(kernel_map, &page, round_page(header_size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (kmem_alloc(kernel_map, &page, round_page(header_size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		goto out;
 	}
@@ -3055,28 +3046,6 @@ ipa_firmware_load(void)
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	settle();
-	{
-		uint64_t at = 0;
-
-		/* The vendor hands TrustZone a buffer at 0xd6882000; ours is a heap page, and on this phone that is
-		 * an address above 4 GB. The same window our rmtfs buffer uses (reserved-memory, 30 MB, nothing of
-		 * ours in it beyond the first 3 MB) is a place we know TrustZone can read. */
-		if (PE_parse_boot_argn("modem_ipa_meta_at", &at, sizeof(at)) && at != 0) {
-			volatile uint8_t *w = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)at,
-			    (vm_size_t)round_page(header_size), VM_WIMG_IO);
-
-			if (w == NULL) {
-				printf("mpss: %u: no window at %#llx for the IPA's metadata\n", step, at);
-				goto out;
-			}
-			for (uint32_t i = 0; i < header_size; i++) {
-				w[i] = header[i];
-			}
-			settle();
-			ipa_meta_at = at;
-			printf("mpss: %u: the IPA's header and hashes are copied into its own window at %#llx\n", step, at);
-		}
-	}
 	printf("mpss: %u: the IPA's header and its %u bytes of hashes are in a buffer of %u bytes at %#llx\n", step,
 	    (unsigned)(header_size > 0xd4 ? header_size - 0xd4 : 0), (unsigned)round_page(header_size),
 	    (unsigned long long)kvtophys(page));
@@ -3111,7 +3080,7 @@ ipa_firmware_load(void)
 		    shut_result, shut);
 	}
 	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa,
-	    ipa_meta_at != 0 ? ipa_meta_at : kvtophys(page),
+	    kvtophys(page),
 	    option("modem_ipa_sizes") ? (uint32_t)header_size : 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S HEADER (%d, %#llx)\n", step, result, answer);
@@ -3164,29 +3133,6 @@ ipa_firmware_load(void)
 
 		printf("mpss: %u: the image at %#x reads back %08x %08x %08x %08x; the header begins %02x %02x %02x %02x\n",
 		    step, ipa_fw_memory, r0, r1, r2, r3, header[0], header[1], header[2], header[3]);
-	}
-	{
-		/* TrustZone compares what is in DDR against the hashes at the start; if the two differ it resets
-		 * the SoC instead of answering. So read the window back and compare it with the files. */
-		volatile uint8_t *back = (volatile uint8_t *)ml_io_map_unmappable(ipa_fw_memory, size, VM_WIMG_IO);
-		unsigned long differing = 0;
-
-		if (back != NULL) {
-			for (uint32_t i = 0; i < count; i++) {
-				uint32_t at = segments[i].paddr - ipa_fw_memory;
-
-				if (segments[i].type != 1 || MDT_HASH(segments[i].flags) || segments[i].memory_size == 0) {
-					continue;
-				}
-				for (uint32_t b = 0; b < segments[i].file_size; b++) {
-					if (back[at + b] != segment_file[i][b]) {
-						differing++;
-					}
-				}
-			}
-			ml_io_unmap((vm_offset_t)back, size);
-		}
-		printf("mpss: %u: the image in DDR compared with the files: %lu bytes differ\n", step, differing);
 	}
 	ml_io_unmap((vm_offset_t)memory, size);
 	if (option("modem_ipa_no_auth")) {

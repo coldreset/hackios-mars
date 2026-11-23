@@ -88,7 +88,7 @@ say(const char *format, ...)
 	return printf("%s", line);
 }
 
-#define TLMM_PHYS               0x0f100000UL
+#define TLMM_PHYS               0x0f100000UL	/* the pin array; the vendor reserves 0f000000-0fffffff */	/* the vendor devicetree: pinctrl@f000000, reg = <0xf000000 0x1000000> */
 #define TLMM_SIZE               0x100000UL
 #define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
 #define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
@@ -852,6 +852,316 @@ uart_after_power(void)
 		}
 		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		return;
+	}
+	if (bt_dry == 61) {
+		/* The chip has never answered, while our own loopback works — and a loopback is blind to the engine
+		   clock being what we assume. Sweep the assumed engine clock, the line rate and the oversampling. */
+		static const unsigned clocks[] = { 7372800u, 19200000u, 48000000u, 96000000u, 100000000u };
+		static const unsigned bauds[] = { 115200u, 921600u, 3000000u };
+		static const unsigned overs[] = { 16u, 32u };
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t wake_byte[1] = { 0xfd };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+		uint32_t cfg;
+		char what[96];
+
+#define BT_OUT61(n, fn)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | ((fn) & 7u) | (3u << 3) | 0x200u); } while (0)
+#define BT_IN61(n, fn)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | ((fn) & 7u)); } while (0)
+		/* the vendor's power order, with the encoding the hardware actually uses */
+		cfg = rd(GPIO_CFG(65));
+		wr(GPIO_CFG(65), (cfg & ~0x3ffu) | (3u << 3) | 0x200u);
+		wait_ms(5);
+		BT_OUT61(153, 0);
+		wait_ms(2);
+		BT_OUT61(64, 0);
+		wait_ms(56);
+		BT_OUT61(65, 0);
+		wait_ms(2);
+		BT_OUT61(153, 0);
+		wait_ms(50);
+		say("bt: 61. power: gpio64 %u gpio65 %u gpio153 %u\n", rd(GPIO_IO(64)) & 1u,
+		    rd(GPIO_IO(65)) & 1u, rd(GPIO_IO(153)) & 1u);
+		if (console == NULL) {
+			say("bt: 61. the console engine could not be mapped\n");
+			return;
+		}
+		BT_OUT61(69, 1);
+		BT_IN61(68, 1);
+		for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+			wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		for (unsigned o = 0; o < sizeof(overs) / sizeof(overs[0]); o++) {
+			for (unsigned c = 0; c < sizeof(clocks) / sizeof(clocks[0]); c++) {
+				for (unsigned b = 0; b < sizeof(bauds) / sizeof(bauds[0]); b++) {
+					uart_init();
+					uart_divisor(clocks[c], bauds[b]);
+					wait_ms(2);
+					while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+						(void)rd(se + SE_RX_FIFO(0));
+					}
+					snprintf(what, sizeof(what), "61. clock %u baud %u oversampling %u: the reset",
+					    clocks[c], bauds[b], overs[o]);
+					(void)bt_ask(what, hci_reset, sizeof(hci_reset), 150);
+				}
+			}
+			/* the oversampling is a field inside the serial engine's configuration; try it once per pass */
+			say("bt: 61. pass %u done\n", o);
+		}
+		uart_divisor(7372800u, 115200u);
+		(void)bt_ask("61. the wake byte at the console rate", wake_byte, sizeof(wake_byte), 100);
+		say("bt: 61. done\n");
+		return;
+	}
+	if (bt_dry == 60) {
+		/* The vendor's power order with the hardware's own encoding, then a sweep of the function number
+		   on the transmit pad (gpio69 per the devicetree) against both candidate receive pads. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[3] = { 0x01, 0x10, 0x00 };
+		static const uint8_t wake_byte[1] = { 0xfd };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+		uint32_t cfg;
+		char what[96];
+
+		/* function in [2:0], drive 3 in [5:3], no pull, output enable bit 9 */
+#define BT_OUT(n, fn)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | ((fn) & 7u) | (3u << 3) | 0x200u); } while (0)
+#define BT_OUT_LOW(n)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | (3u << 3) | 0x200u); } while (0)
+#define BT_IN(n, fn)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | ((fn) & 7u)); } while (0)
+		say("bt: 60. before: gpio64 %#x gpio65 %#x gpio153 %#x\n", rd(GPIO_CFG(64)), rd(GPIO_CFG(65)),
+		    rd(GPIO_CFG(153)));
+		BT_OUT_LOW(65);			/* bt-reset low */
+		wait_ms(5);
+		say("bt: 60. bt-reset low: %#x/%#x\n", rd(GPIO_CFG(65)), rd(GPIO_IO(65)));
+		BT_OUT(153, 0);			/* the switch */
+		wait_ms(2);
+		say("bt: 60. the switch high: %#x/%#x\n", rd(GPIO_CFG(153)), rd(GPIO_IO(153)));
+		BT_OUT(64, 0);			/* the wi-fi half's reset */
+		wait_ms(2);
+		say("bt: 60. wl-reset high: %#x/%#x\n", rd(GPIO_CFG(64)), rd(GPIO_IO(64)));
+		wait_ms(56);
+		BT_OUT(65, 0);			/* bt-reset high */
+		wait_ms(2);
+		BT_OUT(153, 0);
+		wait_ms(50);
+		say("bt: 60. settled: gpio64 %u gpio65 %u gpio153 %u\n", rd(GPIO_IO(64)) & 1u,
+		    rd(GPIO_IO(65)) & 1u, rd(GPIO_IO(153)) & 1u);
+		if (console == NULL) {
+			say("bt: 60. the console engine could not be mapped\n");
+			return;
+		}
+		for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+			wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		uart_divisor(7372800, 115200);
+		uart_init();
+		for (unsigned fn = 0; fn <= 7; fn++) {
+			static const unsigned rxs[] = { 68, 71 };
+
+			for (unsigned r = 0; r < 2; r++) {
+				BT_OUT(69, fn);
+				BT_IN(rxs[r], fn);
+				wait_ms(2);
+				while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+					(void)rd(se + SE_RX_FIFO(0));
+				}
+				snprintf(what, sizeof(what), "60. tx gpio69 rx gpio%u function %u: the hci reset",
+				    rxs[r], fn);
+				(void)bt_ask(what, hci_reset, sizeof(hci_reset), 250);
+			}
+		}
+		BT_OUT(69, 1);
+		BT_IN(68, 1);
+		(void)bt_ask("60. the wake byte with function 1", wake_byte, sizeof(wake_byte), 100);
+		(void)bt_ask("60. the version request with function 1", version, sizeof(version), 300);
+		say("bt: 60. done\n");
+		return;
+	}
+	if (bt_dry == 59) {
+		/* Three candidate bases for the pin registers. The one that shows real, varied configuration for the
+		   pins the bootloader set up is the right one; an address that reads zero everywhere is not it. */
+		static const uintptr_t bases[] = { 0x0f000000UL, 0x0f100000UL, 0x0f200000UL };
+		static const unsigned pins[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+			70, 71, 72, 148, 149, 150, 151, 152, 153, 154, 155, 156 };
+
+		for (unsigned b = 0; b < sizeof(bases) / sizeof(bases[0]); b++) {
+			volatile uint8_t *block = (volatile uint8_t *)ml_io_map(bases[b], 0x100000);
+
+			if (block == NULL) {
+				say("bt: 59. base %#lx: could not be mapped\n", (unsigned long)bases[b]);
+				continue;
+			}
+			say("bt: 59. base %#lx\n", (unsigned long)bases[b]);
+			for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+				unsigned n = pins[i];
+
+				say("bt: 59.   pin %u: %#x %#x\n", n, *(volatile uint32_t *)(block + 0x1000UL * n),
+				    *(volatile uint32_t *)(block + 0x1000UL * n + 4));
+			}
+		}
+		say("bt: 59. done\n");
+		return;
+	}
+	if (bt_dry == 58) {
+		/* The same order as 57, but with the pin block at the address the devicetree gives, and with the
+		   configuration bits encoded as the hardware defines them. Every earlier run read pin 64 and pin 153
+		   through 0x0f100000, which is not the pin block at all. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[3] = { 0x01, 0x10, 0x00 };
+		static const uint8_t wake_byte[1] = { 0xfd };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+		uint32_t cfg;
+
+#define BT_GPIO_OUT_HIGH(n)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | 0x280u); } while (0)
+#define BT_GPIO_OUT_LOW(n)	do { cfg = rd(GPIO_CFG(n)); wr(GPIO_CFG(n), (cfg & ~0x3ffu) | 0x200u); } while (0)
+		say("bt: 58. before: gpio64 %#x/%#x gpio65 %#x/%#x gpio153 %#x/%#x\n",
+		    rd(GPIO_CFG(64)), rd(GPIO_IO(64)), rd(GPIO_CFG(65)), rd(GPIO_IO(65)),
+		    rd(GPIO_CFG(153)), rd(GPIO_IO(153)));
+		BT_GPIO_OUT_LOW(65);		/* bt-reset low */
+		wait_ms(5);
+		say("bt: 58. bt-reset low: %#x/%#x\n", rd(GPIO_CFG(65)), rd(GPIO_IO(65)));
+		BT_GPIO_OUT_HIGH(153);		/* the switch */
+		wait_ms(2);
+		say("bt: 58. the switch high: %#x/%#x\n", rd(GPIO_CFG(153)), rd(GPIO_IO(153)));
+		BT_GPIO_OUT_HIGH(64);		/* the wi-fi half's reset */
+		wait_ms(2);
+		say("bt: 58. wl-reset high: %#x/%#x\n", rd(GPIO_CFG(64)), rd(GPIO_IO(64)));
+		wait_ms(56);
+		BT_GPIO_OUT_HIGH(65);		/* bt-reset high */
+		wait_ms(2);
+		say("bt: 58. bt-reset high: %#x/%#x\n", rd(GPIO_CFG(65)), rd(GPIO_IO(65)));
+		BT_GPIO_OUT_HIGH(153);
+		wait_ms(50);
+		say("bt: 58. settled: gpio64 %u gpio65 %u gpio153 %u\n", rd(GPIO_IO(64)) & 1u,
+		    rd(GPIO_IO(65)) & 1u, rd(GPIO_IO(153)) & 1u);
+		if (console == NULL) {
+			say("bt: 58. the console engine could not be mapped\n");
+			return;
+		}
+		/* the uart pads the devicetree names: gpio69 out, gpio68 in, function "qup18" = 1 */
+		cfg = rd(GPIO_CFG(69));
+		wr(GPIO_CFG(69), (cfg & ~0x3ffu) | (1u << 2) | 0x200u);
+		cfg = rd(GPIO_CFG(68));
+		wr(GPIO_CFG(68), (cfg & ~0x3ffu) | (1u << 2) | (2u << 0));
+		wait_ms(2);
+		say("bt: 58. the uart pads: gpio69 %#x gpio68 %#x\n", rd(GPIO_CFG(69)), rd(GPIO_CFG(68)));
+		for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+			wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		uart_divisor(7372800, 115200);
+		uart_init();
+		wait_ms(5);
+		(void)bt_ask("58. the wake byte", wake_byte, sizeof(wake_byte), 100);
+		(void)bt_ask("58. the hci reset after the corrected power order", hci_reset, sizeof(hci_reset), 400);
+		(void)bt_ask("58. the version request", version, sizeof(version), 400);
+		(void)bt_ask("58. the hci reset once more", hci_reset, sizeof(hci_reset), 400);
+		return;
+	}
+	if (bt_dry == 57) {
+		/* The vendor's power order, verbatim from its dmesg: BT_EN low, the switch, the wi-fi half's
+		   reset high, 56 ms, BT_EN high, the switch again, and then the UART with its wake byte. */
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const uint8_t version[3] = { 0x01, 0x10, 0x00 };
+		static const uint8_t wake_byte[1] = { 0xfd };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+		uint32_t cfg;
+
+		/* bt-reset (pin 65) low */
+		cfg = rd(GPIO_CFG(65));
+		wr(GPIO_CFG(65), (cfg & ~0x3ffu) | 0x300u);
+		wait_ms(5);
+		say("bt: 57. bt-reset (gpio65) driven low: cfg %#x io %u\n", rd(GPIO_CFG(65)), rd(GPIO_IO(65)) & 3u);
+		/* the switch (pin 153) high */
+		cfg = rd(GPIO_CFG(153));
+		wr(GPIO_CFG(153), (cfg & ~0x3ffu) | 0x303u);
+		wait_ms(2);
+		say("bt: 57. the switch (gpio153) high: cfg %#x io %u\n", rd(GPIO_CFG(153)), rd(GPIO_IO(153)) & 3u);
+		/* the wi-fi half's reset (pin 64) high */
+		cfg = rd(GPIO_CFG(64));
+		wr(GPIO_CFG(64), (cfg & ~0x3ffu) | 0x303u);
+		wait_ms(2);
+		say("bt: 57. wl-reset (gpio64) high: cfg %#x io %u\n", rd(GPIO_CFG(64)), rd(GPIO_IO(64)) & 3u);
+		/* the vendor waits 56 ms here */
+		wait_ms(56);
+		cfg = rd(GPIO_CFG(65));
+		wr(GPIO_CFG(65), (cfg & ~0x3ffu) | 0x303u);
+		wait_ms(2);
+		say("bt: 57. bt-reset (gpio65) high: cfg %#x io %u\n", rd(GPIO_CFG(65)), rd(GPIO_IO(65)) & 3u);
+		cfg = rd(GPIO_CFG(153));
+		wr(GPIO_CFG(153), (cfg & ~0x3ffu) | 0x303u);
+		wait_ms(50);
+		if (console == NULL) {
+			say("bt: 57. the console engine could not be mapped\n");
+			return;
+		}
+		/* the pads the devicetree names: gpio69 out, gpio68 in, function 1 ("qup18") */
+		cfg = rd(GPIO_CFG(69));
+		wr(GPIO_CFG(69), (cfg & ~0x3ffu) | 0x301u);
+		cfg = rd(GPIO_CFG(68));
+		wr(GPIO_CFG(68), (cfg & ~0x3ffu) | 0x001u);
+		wait_ms(2);
+		say("bt: 57. the uart pads: gpio69 %#x, gpio68 %#x\n", rd(GPIO_CFG(69)), rd(GPIO_CFG(68)));
+		for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+			wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		uart_divisor(7372800, 115200);
+		uart_init();
+		wait_ms(5);
+		(void)bt_ask("57. the wake byte", wake_byte, sizeof(wake_byte), 100);
+		(void)bt_ask("57. the hci reset after the vendor's power order", hci_reset, sizeof(hci_reset), 400);
+		(void)bt_ask("57. the version request", version, sizeof(version), 400);
+		(void)bt_ask("57. the hci reset once more", hci_reset, sizeof(hci_reset), 400);
+		say("bt: 57. done; gpio64 %u gpio65 %u gpio153 %u\n", rd(GPIO_IO(64)) & 1u,
+		    rd(GPIO_IO(65)) & 1u, rd(GPIO_IO(153)) & 1u);
+		return;
+	}
+	if (bt_dry == 56) {
+		/* The vendor's devicetree puts the Bluetooth UART on gpio68, gpio69 and gpio71 with the function
+		   "qup18", and leaves gpio70 a plain GPIO with a pull-up. Every stage so far drove gpio70 as the
+		   transmitter. This sweeps the pad pairs and the function number with the console's configuration
+		   already in place, and asks the chip which combination it answers. */
+		static const unsigned pairs[][2] = { { 69, 68 }, { 68, 69 }, { 69, 71 }, { 68, 71 }, { 70, 71 } };
+		static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
+		static const unsigned config[] = { 0x48, 0x4c, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x284, 0x288, 0x28c };
+		volatile uint8_t *console = (volatile uint8_t *)ml_io_map(0x98c000, 0x4000);
+		char what[96];
+
+		if (console == NULL) {
+			say("bt: 56. the console engine could not be mapped\n");
+			return;
+		}
+		uart_divisor(7372800, 115200);
+		uart_init();
+		for (unsigned i = 0; i < sizeof(config) / sizeof(config[0]); i++) {
+			wr(se + config[i], *(volatile uint32_t *)(console + config[i]));
+		}
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		for (unsigned p = 0; p < sizeof(pairs) / sizeof(pairs[0]); p++) {
+			for (unsigned fn = 1; fn <= 3; fn++) {
+				uint32_t txcfg = rd(GPIO_CFG(pairs[p][0])), rxcfg = rd(GPIO_CFG(pairs[p][1]));
+
+				/* function in the low two bits, the output enable above them, high on the transmitter */
+				wr(GPIO_CFG(pairs[p][0]), (txcfg & ~0x3ffu) | fn | (1u << 2) | 0x300u);
+				wr(GPIO_CFG(pairs[p][1]), (rxcfg & ~0x3ffu) | fn);
+				wait_ms(2);
+				while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+					(void)rd(se + SE_RX_FIFO(0));
+				}
+				snprintf(what, sizeof(what), "56. tx gpio%u rx gpio%u function %u: the hci reset",
+				    pairs[p][0], pairs[p][1], fn);
+				(void)bt_ask(what, hci_reset, sizeof(hci_reset), 300);
+				wr(GPIO_CFG(pairs[p][0]), txcfg);
+				wr(GPIO_CFG(pairs[p][1]), rxcfg);
+			}
+		}
+		say("bt: 56. the pad sweep is done\n");
 		return;
 	}
 	if (bt_dry == 55) {

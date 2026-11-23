@@ -13,11 +13,11 @@ import shutil
 import sys
 
 HASHES = {
-    'core.c': '89f618dc1986bd1e218b38c4555a4dd19c160c3ad38681dfb9f85324a983266f',
+    'core.c': 'a76fcdb954336470f5733fc6d92a7fd066f3ef42bb0c52aa75defcf388fd6f57',
     'core.h': '8e284199835898c9405a904ac25e0b90c946a8748f8e0fb23d19c5e22658e86a',
-    'ce.c': '4e97917f2478531f00377d7ecaabed601021284b9c79635a8216651222aa129e',
+    'ce.c': 'c8bec6cb9a1ce004a2a44a4d6c3fa866b4d1e373c13ba1ef79a7cd6db27dfee8',
     'ce.h': 'b46cc3e5f9bce723b8f500a97dd93ddb2d156a8b6a2dded1bdb45b936929ef9d',
-    'hw.c': 'b84c11bfa5ec3ea12b6908c30453a9c2b8efc09226c2091d3203ae8ac6a7a1df',
+    'hw.c': '90fcd780bd62615833347e8b0074e681268c75bc0fa8d496e91a364442f61ecd',
 }
 
 
@@ -25,7 +25,7 @@ def transform(files):
     out = dict(files)
     # Every line the driver prints goes to this tree's console, which is the only way they are seen on the phone.
     out['core.c'] = out['core.c'].replace('unsigned int ath11k_debug_mask;',
-        'unsigned int ath11k_debug_mask = 0x1;   /* mars: ATH11K_DBG_BOOT, the console is the only log */')
+        'unsigned int ath11k_debug_mask = 0x8066;   /* mars: ATH11K_DBG_BOOT, the console is the only log */')
     out['core.h'] = out['core.h'].replace('enum ath11k_hw_rev {',
         'enum ath11k_hw_rev {\n\tATH11K_HW_QCA6490_HW10 = 100,\n\t/* Preserve upstream revision values. */')
     out['core.h'] = out['core.h'].replace('\tATH11K_HW_IPQ8074,', '\tATH11K_HW_IPQ8074 = 0,', 1)
@@ -50,7 +50,7 @@ def transform(files):
     out['core.c'] = files['core.c'][:start] + profile + files['core.c'][start:]
     # Every line the driver prints goes to this tree's console, which is the only way they are seen on the phone.
     out['core.c'] = out['core.c'].replace('unsigned int ath11k_debug_mask;',
-        'unsigned int ath11k_debug_mask = 0x1;   /* mars: ATH11K_DBG_BOOT, the console is the only log */')
+        'unsigned int ath11k_debug_mask = 0x8066;   /* mars: ATH11K_DBG_BOOT, the console is the only log */')
     for name, symbol, field in (
         ('ce.c', 'ath11k_host_ce_config_qca6390', r'(\.src_sz_max = )2048'),
         ('hw.c', 'ath11k_target_ce_config_wlan_qca6390', r'(\.nbytes_max = __cpu_to_le32\()2048'),

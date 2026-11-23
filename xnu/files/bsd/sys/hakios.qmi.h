@@ -160,6 +160,7 @@ struct qmi_txn {
 	const struct qmi_elem_info *ei; /* the reply's description, and ... */
 	void *dest;                     /* ... the structure it goes into */
 	struct qmi_txn *next;           /* the helpers' */
+	uint16_t message;               /* what was asked */
 	bool done, waiting;
 };
 

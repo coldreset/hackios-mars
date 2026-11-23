@@ -755,7 +755,7 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 			for (struct qmi_txn *p = s->transactions; p != NULL; p = p->next) {
 				if (!p->done) { only = p; waiting++; }
 			}
-			if (waiting == 1 && only != NULL) {
+			if (waiting == 1 && only != NULL && only->message == message) {
 				os_log("QMI in  %#x id %u matched no transaction; the one waiting takes it\n", message, id);
 				{
 					int decoded = hakios_qmi_decode(data, length, only->ei, only->dest);
@@ -941,6 +941,7 @@ qmi_txn_init(struct qmi_handle *qmi, struct qmi_txn *txn, const struct qmi_elem_
 	}
 	s->last_id = id;
 	txn->id = id;
+	txn->message = 0xffff;
 	txn->next = s->transactions;
 	s->transactions = txn;
 	os_unlock(&s->lock);
@@ -976,6 +977,7 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 	if (buffer == NULL) {
 		return -ENOMEM;
 	}
+	txn->message = (uint16_t)msg_id;
 	length = hakios_qmi_encode(QMI_REQUEST, (uint16_t)msg_id, txn->id, ei, structure, buffer, size);
 	if (length < 0) {
 		os_free(buffer, size);
@@ -1028,6 +1030,7 @@ qmi_txn_cancel(struct qmi_txn *txn)
 
 /* The wifi driver's view of the radio's MHI execution environment; weak, so a build without it still links. */
 extern void hakiospcie_wifi_mhi_state(unsigned *, unsigned *, unsigned *) __attribute__((weak));
+extern void hakiospcie_wifi_dump_fault(const char *) __attribute__((weak));
 
 int
 hakios_qmi_txn_wait_ms(struct qmi_txn *txn, uint64_t milliseconds)
@@ -1056,9 +1059,19 @@ hakios_qmi_txn_wait_ms(struct qmi_txn *txn, uint64_t milliseconds)
 			    hakiospcie_wifi_mhi_state != NULL) {
 				unsigned ee = 0, bhi = 0, bhie = 0;
 
+				static unsigned last_ee = 0xffffffffu;
+
 				hakiospcie_wifi_mhi_state(&ee, &bhi, &bhie);
 				printf("QMI probe: %llu ms in: EE %#x BHI %#x BHIE %#x\n",
 				    (i + 1) * 2, ee, bhi, bhie);
+				if (ee != last_ee) {
+					printf("QMI probe: the execution environment changed %#x -> %#x "
+					    "after %llu ms\n", last_ee, ee, (i + 1) * 2);
+					last_ee = ee;
+					if (hakiospcie_wifi_dump_fault != NULL) {
+						hakiospcie_wifi_dump_fault("after the change");
+					}
+				}
 			}
 		}
 		now = os_now_ms();
