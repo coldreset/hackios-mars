@@ -65,6 +65,7 @@ extern lck_mtx_t hakios_smmu_lock;
 static void dma_restore(void);
 static void driver_quiesce(void);
 static bool driver_receive(const uint8_t *, unsigned);
+static void qrtr_grant(uint32_t node, uint32_t to_port, uint32_t from_port);
 static unsigned driver_in_seq, driver_out_seq;
 static LCK_GRP_DECLARE(hakiospcie_wifi_group, "lemonade-wifi");
 static LCK_MTX_DECLARE(hakiospcie_mhi_lock, &hakiospcie_wifi_group);
@@ -72,6 +73,34 @@ static LCK_MTX_DECLARE(hakiospcie_window_lock, &hakiospcie_wifi_group);
 static unsigned wifi_mode;
 /* wifi_mem_empty: answer a memory request with an empty reply */
 static unsigned wifi_mem_empty;
+/* HAKIOS: put segment 0/1 at this address when non-zero. */
+static unsigned wifi_seg0;
+static unsigned wifi_seg1;
+/* HAKIOS: microseconds to hold the memory reply before it leaves. */
+static unsigned wifi_mem_wait;
+/* HAKIOS: the radio stops answering after ten messages. QRTR hands out credit with
+ * a resume packet; try granting a credit for every frame it sends us. */
+static unsigned wifi_qrtr_resume;
+/* HAKIOS: qrtr credit. The radio sends ten frames and then waits, which is
+ * what qrtr does when its per-port window is full: it wants RESUME_TX. */
+static unsigned wifi_credit;
+/* HAKIOS: host_cap feature list (TLV 0x27). 0xffffffff leaves the TLV out. */
+static unsigned wifi_feature_list = 2;
+static unsigned wifi_bdf_elf;
+static unsigned wifi_skip_bdf;
+/* wifi_a24: also write the original board's 0xfd100000 into MHI register 0xa24 */
+static unsigned wifi_a24;
+static unsigned wifi_cal_done = 1;
+static unsigned wifi_ind_extra = 1;
+static unsigned wifi_revive;
+static unsigned wifi_bdf_fixed;
+static unsigned wifi_bdf_support = 1;
+static unsigned wifi_ctxdump;
+static unsigned wifi_skip_cap;
+static unsigned wifi_skip_m3;
+static unsigned wifi_dump_pool;
+static unsigned wifi_board_chunk;
+static unsigned wifi_txn_skip;
 /* wifi_mem_align: round the addresses in a memory reply down to this boundary */
 static unsigned wifi_mem_align;
 /* wifi_mem_build: answer with a reply we compose, inside the window we mapped */
@@ -81,9 +110,13 @@ static unsigned wifi_mem_shift;
 /* wifi_mem_type: the type field to write into each segment of a memory reply */
 static unsigned wifi_mem_type;
 static unsigned wifi_board_type;
+static unsigned wifi_board_strip;
+static unsigned wifi_m3_info;
 /* keep the file id the radio asked for instead of rewriting it to 0 */
 static unsigned board_file_id_keep;
 static unsigned wifi_skip_regdb;
+static unsigned wifi_noregdb;
+static unsigned wifi_noboard;
 static unsigned wifi_ping;
 static unsigned wifi_board_pace = 20;
 static unsigned wifi_board_elf;
@@ -101,8 +134,106 @@ static unsigned wifi_m3;
 static char wifi_fw[32];
 /* the two regions the radio asked for, mapped once before the conversation starts */
 static uint64_t mem_host_iova[2];
+
+
 static vm_offset_t mem_host_memory[2];
 static bool mem_host_ready;
+/* HAKIOS: one pool for the radio.  The SMMU maps exactly this window, so the
+ * firmware's blocks are slices of it, not mappings of their own. */
+static vm_offset_t radio_pool_memory;
+static uint64_t radio_pool_iova;
+static unsigned radio_pool_size;
+
+/* ath11k asks (through qmi.c) for the two blocks the firmware should write into: they are the
+ * ones this driver mapped before the driver thread started, at the addresses stock CNSS uses.
+ * Returning NULL leaves ath11k with its own allocation. */
+void *hakios_qmi_fw_mem(unsigned index, unsigned size, unsigned long long *address);
+static void pause_us(unsigned microseconds);
+
+/* HAKIOS: a busy wait the lx shim can call without taking its own lock. */
+unsigned
+hakios_qmi_feature_list(void)
+{
+    return wifi_feature_list;
+}
+
+unsigned
+hakios_qmi_ind_extra(void)
+{
+	return wifi_ind_extra;
+}
+
+unsigned
+hakios_qmi_bdf_fixed_addr(void)
+{
+	return wifi_bdf_fixed;
+}
+
+unsigned
+hakios_qmi_bdf_support(void)
+{
+	return wifi_bdf_support;
+}
+
+unsigned
+hakios_qmi_skip_cap(void)
+{
+	return wifi_skip_cap;
+}
+
+unsigned
+hakios_qmi_skip_m3(void)
+{
+	return wifi_skip_m3;
+}
+
+unsigned
+hakios_qmi_cal_done(void)
+{
+	return wifi_cal_done;
+}
+
+void
+hakios_qmi_pause(unsigned milliseconds)
+{
+    for (unsigned i = 0; i < milliseconds; i++) { pause_us(1000); }
+}
+
+int hakios_qmi_bdf_elf(void) { return wifi_bdf_elf != 0; }
+int hakios_qmi_noregdb(void)
+{
+	return wifi_noregdb != 0;
+}
+
+int hakios_qmi_noboard(void)
+{
+	return wifi_noboard != 0;
+}
+
+unsigned hakios_qmi_txn_skip(void) {
+        return wifi_txn_skip;
+}
+unsigned hakios_qmi_chunk(unsigned fallback) {
+        return wifi_board_chunk ? wifi_board_chunk : fallback;
+}
+int hakios_qmi_skip_bdf(void) { return wifi_skip_bdf != 0; }
+
+void *
+hakios_qmi_fw_mem(unsigned index, unsigned size, unsigned long long *address)
+{
+	static const unsigned block[2] = { 6160384u, 3801088u };
+
+	if (index >= 2 || !mem_host_ready || !mem_host_iova[index] || !mem_host_memory[index]) {
+		return (NULL);
+	}
+	if (size > block[index]) {
+		hakiospcie_tl("QMI probe: the radio asks %u bytes of block %u, which has %u\n",
+		    size, index, block[index]);
+		return (NULL);
+	}
+	*address = mem_host_iova[index];
+	return ((void *)mem_host_memory[index]);
+}
 struct hakiospcie_packet { struct hakiospcie_packet *next; unsigned length; uint8_t data[]; };
 static struct {
     volatile bool enabled, wanted, running, failed;
@@ -477,14 +608,14 @@ static bool route_endpoint(void) {
 #define WIFI_FSR_FAULT 0xc00001feu /* excludes read-only translation-format bits [10:9] */
 #define WIFI_MHI_IOVA 0xa0200000ull
 #define WIFI_MHI_SIZE (8u * 1024 * 1024)
-/* Everything handed out for rings and buffers starts here, so the two windows
- * the radio asks for (its DDR heap at 0xa1000000, calibration at 0xa1600000)
- * stay free and can be mapped where stock CNSS puts them. Only pool
- * allocations are held below WIFI_DATA_LIMIT; a caller that names its own
- * address, as the radio's two windows do, may sit anywhere this address space
- * reaches, which is why the ceiling is not applied to those.
+/* Everything handed out for rings and buffers starts here. The radio's two
+ * windows are the first slices of this pool, at the addresses stock CNSS hands
+ * them: its DDR heap at 0xa1000000 and its calibration memory at 0xa1600000.
+ * Only pool allocations are held below WIFI_DATA_LIMIT; a caller that names its
+ * own address, as the radio's two windows do, may sit anywhere this address
+ * space reaches, which is why the ceiling is not applied to those.
  */
-#define WIFI_ALLOC_IOVA 0xa6000000ull
+#define WIFI_ALLOC_IOVA 0xa1000000ull
 #define WIFI_DATA_LIMIT 0xb0000000ull
 /* Page 0 is the level-1 table; page 1 is the level-2 table for the 0x80000000
  * gigabyte that holds the transport, the MHI arena and the pool; page 2 is the
@@ -999,7 +1130,10 @@ static struct {
     bool m0_seen, mission_seen;
 } mhi;
 static const unsigned mhi_ring_offset[3] = {0x3000, 0x2000, 0x3200};
-static const unsigned mhi_ring_count[3] = {32, 256, 32};
+/* HAKIOS: the firmware stops driving its receive channel after 10 messages while
+ * the host still has buffers free. Its event ring may be the smaller legacy size,
+ * so try 32 entries for every ring instead of 256 for the middle one. */
+static const unsigned mhi_ring_count[3] = {32, 32, 32};
 static void mhi_write_address(unsigned offset, uint64_t value) {
     wr(bar + offset + 4, value >> 32); wr(bar + offset, value);
 }
@@ -1011,6 +1145,10 @@ static bool mhi_dma_ok(void) {
 }
 #define MHI_IPCR_MTU 32768u
 #define MHI_IPCR_RX 0x600000u
+/* HAKIOS: the radio stops answering after 12 received frames with 32 x 32 KB
+ * receive buffers. Publish more, smaller buffers and see whether that wall moves. */
+#define MHI_IPCR_RX_MTU 16384u
+#define MHI_IPCR_RX_SLOTS 64u
 #define MHI_IPCR_TX 0x700000u
 #define QRTR_CONTROL_PORT 0xfffffffeu
 struct hakiospcie_qrtr_header { uint32_t version, type, source_node, source_port, confirm, size, dest_node, dest_port; };
@@ -1181,6 +1319,12 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
     if (ipcr.rx_packets <= 20) {
         hakiospcie_tl("wifi-pcie: QRTR packet type %u payload %u bytes\n", header.type, header.size);
     }
+    if (wifi_qrtr_resume && header.type == 1 && header.dest_port != QRTR_CONTROL_PORT) {
+        struct hakiospcie_qrtr_control grant = {7, {header.source_node, header.source_port, 0, 0}};
+        hakiospcie_tl("QMI probe: granting the radio a qrtr credit for frame %u\n", ipcr.rx_packets);
+        if (!ipcr_qrtr_send(7, header.dest_port, header.source_node, header.source_port,
+            &grant, sizeof(grant))) { return false; }
+    }
     if (header.confirm) {
         struct hakiospcie_qrtr_control resume = {7, {header.dest_node, header.dest_port, 0, 0}};
         if (!ipcr_qrtr_send(7, header.dest_port, header.source_node, header.source_port, &resume, sizeof(resume))) { return false; }
@@ -1283,7 +1427,8 @@ static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointe
         mhi_write_address(mhi.channel_db + channel * 8, base + index * 16);
         return true;
     }
-    if ((code != 2 && code != 4) || !hakiospcie_mhi_pointer_valid(pointer, base, 32)) {
+    unsigned slots = channel == 20 ? 32u : MHI_IPCR_RX_SLOTS;
+    if ((code != 2 && code != 4) || !hakiospcie_mhi_pointer_valid(pointer, base, slots)) {
         hakiospcie_tl("QMI probe: RX rejected ch %u code %u length %u pointer %#llx\n",
             channel, code, length, (unsigned long long)pointer);
         return false;
@@ -1296,19 +1441,28 @@ static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointe
         ipcr.tx_read = hakiospcie_mhi_next(index, 32); ipcr.tx_completed += done;
         return true;
     }
-    if (index != ipcr.rx_read || !length || length > MHI_IPCR_MTU) {
+    if (index != ipcr.rx_read || !length || length > MHI_IPCR_RX_MTU) {
         hakiospcie_tl("QMI probe: RX out of order ch %u index %u rx_read %u length %u\n",
             channel, index, ipcr.rx_read, length);
         return false;
     }
-    vm_offset_t buffer = dma_space.extra + MHI_IPCR_RX + index * MHI_IPCR_MTU;
+    vm_offset_t buffer = dma_space.extra + MHI_IPCR_RX + index * MHI_IPCR_RX_MTU;
     /* RX buffers are never written by the CPU after initial zero/flush. */
-    dma_flush(buffer, MHI_IPCR_MTU);
+    dma_flush(buffer, MHI_IPCR_RX_MTU);
     bool ok = ipcr_receive((const uint8_t *)buffer, length);
-    dma_flush(buffer, MHI_IPCR_MTU);
+    dma_flush(buffer, MHI_IPCR_RX_MTU);
     if (!ok) { return false; }
-    ipcr.rx_read = hakiospcie_mhi_next(ipcr.rx_read, 32);
-    ipcr.rx_write = hakiospcie_mhi_next(ipcr.rx_write, 32);
+    if (wifi_credit) {
+        uint32_t cnode = ipcr.service_node ? ipcr.service_node : 7u;
+        uint32_t cport = ipcr.service_node ? ipcr.service_port : 1u;
+        struct hakiospcie_qrtr_control resume = {5, {cnode, cport, 0, 0}};
+        if (!ipcr_qrtr_send(5, QRTR_CONTROL_PORT, cnode, QRTR_CONTROL_PORT,
+            &resume, sizeof(resume))) {
+            hakiospcie_tl("QMI probe: the credit for frame %u did not leave\n", ipcr.rx_packets);
+        }
+    }
+    ipcr.rx_read = hakiospcie_mhi_next(ipcr.rx_read, MHI_IPCR_RX_SLOTS);
+    ipcr.rx_write = hakiospcie_mhi_next(ipcr.rx_write, MHI_IPCR_RX_SLOTS);
     if (ipcr.rx_packets <= 40) {
         /* HAKIOS: the radio goes quiet partway through a download; these are
          * the four numbers that say whether the host gave its buffers back. */
@@ -1316,11 +1470,11 @@ static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointe
             rd(dma_space.control + 0x800 + 1 * 44, 28);
         hakiospcie_tl("QMI ring: in %u of %u bytes at index %u; rx read %u write %u; "
             "event read %#llx consumed %u returned %u; rx packets %u\n",
-            length, MHI_IPCR_MTU, index, ipcr.rx_read, ipcr.rx_write,
+            length, MHI_IPCR_RX_MTU, index, ipcr.rx_read, ipcr.rx_write,
             (unsigned long long)ev, mhi.consumed[1], mhi.returned[1], ipcr.rx_packets);
     }
     uint64_t write = base + ipcr.rx_write * 16;
-    mhi_context_address(dma_space.control + 21 * 44, 36, write);
+    mhi_context_address(dma_space.control + 21 * 44, 28, write);
     mhi_write_address(mhi.channel_db + 21 * 8, write);
     return true;
 }
@@ -1482,6 +1636,13 @@ static bool mhi_ready(void) {
     mhi_write_address(0x88, 0xb0000000ull);
     mhi_write_address(0x98, 0xa0000000ull);
     mhi_write_address(0xa0, 0xb0000000ull);
+    if (wifi_a24) { wr(bar + 0xa24, 0xfd100000u); }
+    /* The original board writes the same four window words and one more at
+     * 0xa24 (0xfd100000); read every one of them back, because the firmware
+     * is the party that trusts them. */
+    hakiospcie_tl("wifi-pcie: MHI window readback %#x:%#x %#x:%#x cfg %#x ctrl %#x a24 %#x bhi %#x bhie %#x\n",
+        rd(bar, 0x80), rd(bar, 0x88), rd(bar, 0x98), rd(bar, 0xa0),
+        rd(bar, 0x10), rd(bar, 0x38), rd(bar, 0xa24), rd(bar, 0x100), rd(bar, 0x224));
     if (rd(bar, 0x58) != WIFI_MHI_IOVA || rd(bar, 0x60) != WIFI_MHI_IOVA + 0x800 ||
         ((rd(bar, 0x10) >> 16) & 0xffff) != 3) { return false; }
     for (unsigned i = 0; i < 3; i++) { mhi_write_address(mhi.event_db + i * 8, events[i].write); }
@@ -1549,6 +1710,25 @@ static bool mhi_full_firmware(void) {
     hakiospcie_tl("wifi-pcie: stage 19 full firmware running; mission environment confirmed by event; no SMMU fault\n");
     return true;
 }
+static bool ipcr_stop_command(unsigned channel) {
+    unsigned index = ipcr.command_next;
+    uint64_t address = WIFI_MHI_IOVA + 0x3400 + index * 16;
+    volatile struct hakiospcie_mhi_element *command = (void *)(dma_space.control + 0x3400 + index * 16);
+    command->pointer = 0; command->word0 = 0; command->word1 = (channel << 24) | (0x13u << 16);
+    ipcr.pending_command = address; ipcr.command_code = 0;
+    ipcr.command_next = hakiospcie_mhi_next(index, 32);
+    uint64_t write = WIFI_MHI_IOVA + 0x3400 + ipcr.command_next * 16;
+    mhi_context_address(dma_space.control + 0xc00, 36, write);
+    __asm__ volatile("dsb sy" ::: "memory");
+    mhi_write_address(0x70, write);
+    for (unsigned i = 0; i < 3000 && !ipcr.command_code; i++) {
+        if (!mhi_events()) { return false; }
+        pause_us(1000);
+    }
+    hakiospcie_tl("wifi-pcie: IPCR channel %u STOP completion %u\n", channel, ipcr.command_code);
+    ipcr.pending_command = 0;
+    return ipcr.command_code == 1;
+}
 static bool ipcr_start_command(unsigned channel) {
     unsigned index = ipcr.command_next;
     uint64_t address = WIFI_MHI_IOVA + 0x3400 + index * 16;
@@ -1600,20 +1780,32 @@ static bool ipcr_probe(unsigned step) {
         vm_offset_t context = dma_space.control + channel * 44;
         uint64_t base = WIFI_MHI_IOVA + (channel == 20 ? 0x3600 : 0x3800);
         wr(context, 1u | (2u << 8)); wr(context + 4, channel == 20 ? 1 : 2); wr(context + 8, 1);
-        mhi_context_address(context, 12, base); mhi_context_address(context, 20, 32 * 16);
+        mhi_context_address(context, 12, base); mhi_context_address(context, 20, (channel == 20 ? 32u : MHI_IPCR_RX_SLOTS) * 16);
         mhi_context_address(context, 28, base); mhi_context_address(context, 36, base);
     }
-    for (unsigned i = 0; i < 32; i++) {
+    for (unsigned i = 0; i < MHI_IPCR_RX_SLOTS; i++) {
         volatile struct hakiospcie_mhi_element *tre = (void *)(dma_space.control + 0x3800 + i * 16);
-        tre->pointer = WIFI_MHI_IOVA + MHI_IPCR_RX + i * MHI_IPCR_MTU;
-        tre->word0 = MHI_IPCR_MTU; tre->word1 = (2u << 16) | (1u << 9);
+        tre->pointer = WIFI_MHI_IOVA + MHI_IPCR_RX + i * MHI_IPCR_RX_MTU;
+        tre->word0 = MHI_IPCR_RX_MTU; tre->word1 = (2u << 16) | (1u << 9);
     }
     __asm__ volatile("dsb sy" ::: "memory");
     ipcr.channels = true;
     if (!ipcr_start_command(20) || !ipcr_start_command(21)) { return false; }
-    ipcr.rx_write = 31;
-    mhi_context_address(dma_space.control + 21 * 44, 36, WIFI_MHI_IOVA + 0x3800 + 31 * 16);
-    mhi_write_address(mhi.channel_db + 21 * 8, WIFI_MHI_IOVA + 0x3800 + 31 * 16);
+
+    if (wifi_ctxdump) {
+        for (unsigned c = 20; c <= 21; c++) {
+            volatile uint32_t *ctx = (void *)(dma_space.control + c * 44);
+
+            hakiospcie_tl("ctxdump early ch%u: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
+                          c, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5],
+                          ctx[6], ctx[7], ctx[8], ctx[9], ctx[10]);
+        }
+    }
+    ipcr.rx_write = MHI_IPCR_RX_SLOTS - 1;
+    mhi_context_address(dma_space.control + 21 * 44, 28,
+        WIFI_MHI_IOVA + 0x3800 + (MHI_IPCR_RX_SLOTS - 1) * 16);
+    mhi_write_address(mhi.channel_db + 21 * 8,
+        WIFI_MHI_IOVA + 0x3800 + (MHI_IPCR_RX_SLOTS - 1) * 16);
     struct hakiospcie_qrtr_control hello = {2, {0}};
     if (!ipcr_qrtr_send(2, QRTR_CONTROL_PORT, 0xffffffffu, QRTR_CONTROL_PORT, &hello, sizeof(hello))) { return false; }
     bool ready = false;
@@ -1644,9 +1836,15 @@ static bool ipcr_probe(unsigned step) {
         0x14,1,0,1, /* board data */
         0x16,1,0,1, 0x17,1,0,1, /* original M3 image/cache */
         0x1a,1,0,0, /* calibration not yet done */
-        0x1f,16,0, /* the host window: start 0xa0000000, size 0x10010000 */
-        0x00,0x00,0x00,0xa0, 0x00,0x00,0x00,0x00,
-        0x00,0x00,0x01,0x00, 0x00,0x00,0x00,0x00
+        /* HAKIOS: ddr_range is a STATIC_ARRAY of three in the vendor IDL
+         * (wlan_firmware_service_v01.h), so the tlv carries 48 bytes even when
+         * only the first range is used. */
+        0x1f,48,0, /* the host window: the 44 MB radio window we map */
+        0x00,0x00,0x00,0xa6, 0x00,0x00,0x00,0x00,
+        0x00,0x00,0xc0,0x02, 0x00,0x00,0x00,0x00,  /* 0x02c00000 = 44 MB */
+        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+        0x20,4,0,1,0,0,0  /* host_build_type: primary (1) */
     };
     if (!ipcr_qmi_request(0x20, registration, sizeof(registration)) ||
         !ipcr_qmi_request(0x34, host, sizeof(host))) { return false; }
@@ -1655,6 +1853,9 @@ static bool ipcr_probe(unsigned step) {
         pause_us(1000);
     }
     if (ipcr.memory_count) {
+        /* HAKIOS: the authoritative IDL is cnss2's wlan_firmware_service_v01.h:
+         * wlfw_mem_seg_resp_s_v01 is addr, size, type, restore (17 bytes), and
+         * the vendor leaves restore at 0. */
         uint8_t response[4 + 17 * 8] = {1, 0, 0, 0};
         if (ipcr.memory_count > 8) { return false; }
         unsigned length = 1 + 17 * ipcr.memory_count;
@@ -1663,9 +1864,12 @@ static bool ipcr_probe(unsigned step) {
             vm_offset_t memory = 0;
             if (ipcr.memory[i].configs || (ipcr.memory[i].type != 1 && ipcr.memory[i].type != 4) ||
                 !dma_allocate(ipcr.memory[i].size, false, &memory, &ipcr.memory[i].address)) { return false; }
-            memcpy(response + 4 + 17 * i, &ipcr.memory[i].address, 8);
+            /* HAKIOS A/B: the vendor's radio is given the physical address of its
+             * reserved pool, not an IOVA; try ours the same way. */
+            memcpy(response + 4 + 17 * i, &memory, 8);
             memcpy(response + 12 + 17 * i, &ipcr.memory[i].size, 4);
             memcpy(response + 16 + 17 * i, &ipcr.memory[i].type, 4);
+            response[20 + 17 * i] = 0;
         }
         if (!ipcr_qmi_request(0x36, response, length + 3)) { return false; }
         for (unsigned i = 0; i < 10000 && !ipcr.memory_ready; i++) {
@@ -1706,6 +1910,10 @@ void *hakiospcie_wifi_driver_memory(unsigned long size, unsigned long long *iova
     if (!hakiospcie_wifi_driver_mode()) { hakiospcie_tl("wifi-pcie: radio memory: not in driver mode\n"); return NULL; }
     if (driver_runtime.failed) { hakiospcie_tl("wifi-pcie: radio memory: the driver has already failed\n"); return NULL; }
     if (size > 64u * 1024 * 1024) { hakiospcie_tl("wifi-pcie: radio memory: %lu bytes is over the 64 MB this path gives\n", size); return NULL; }
+    if (radio_pool_size && size <= radio_pool_size) {
+        hakiospcie_tl("wifi-pcie: radio memory: %lu bytes, the window already mapped for the radio\n", size);
+        return ((void *)radio_pool_memory);
+    }
     if (!dma_allocate(size, true, &memory, &address)) {
         hakiospcie_tl("wifi-pcie: radio memory: %lu bytes could not be had (dma_allocate said no)\n", size);
         return NULL;
@@ -1916,19 +2124,31 @@ static bool driver_probe(void) {
     if (wifi_mem_real && !mem_host_ready) {
         /* Stock CNSS gives the firmware a DDR heap at 0xa1000000 and calibration
          * memory at 0xa1600000, and its heap must not be one of our rings. */
-        static const uint64_t at[2] = { 0xa1000000ull, 0xa1600000ull };
+        static const unsigned off[2] = { 0u, 0x800000u };
         static const unsigned size[2] = { 6160384u, 3801088u };
-        vm_offset_t memory = 0;
-        uint64_t iova = 0;
-        bool all = true;
-        for (unsigned i = 0; i < 2; i++) {
-            if (!dma_allocate_at(size[i], true, at[i], &memory, &iova)) { all = false; break; }
-            mem_host_iova[i] = iova;
-            mem_host_memory[i] = memory;
+        bool all = false;
+        if (!radio_pool_size &&
+            !dma_allocate(46137344u, true, &radio_pool_memory, &radio_pool_iova)) {
+            hakiospcie_tl("QMI probe: the radio window could not be had\n");
+        } else {
+            if (!radio_pool_size) { radio_pool_size = 46137344u; }
+            all = true;
+            for (unsigned i = 0; i < 2; i++) {
+                if (off[i] + size[i] > radio_pool_size) { all = false; break; }
+                mem_host_iova[i] = radio_pool_iova + off[i];
+                mem_host_memory[i] = radio_pool_memory + off[i];
+            }
         }
         mem_host_ready = all;
         hakiospcie_tl("QMI probe: host memory for the radio: %s %#llx and %#llx\n",
             all ? "mapped" : "not all mapped", mem_host_iova[0], mem_host_iova[1]);
+        hakiospcie_tl("QMI probe: physical pool %#llx segments %#llx %#llx rings data %#llx extra %#llx tables %#llx\n",
+            (uint64_t)kvtophys(radio_pool_memory),
+            (uint64_t)kvtophys(radio_pool_memory),
+            (uint64_t)kvtophys(radio_pool_memory + 0x800000),
+            dma_space.data ? (uint64_t)kvtophys(dma_space.data) : 0,
+            dma_space.extra ? (uint64_t)kvtophys(dma_space.extra) : 0,
+            dma_space.tables ? (uint64_t)kvtophys(dma_space.tables) : 0);
     }
     driver_runtime.attached = driver_runtime.enabled = driver_runtime.wanted = driver_runtime.running = true;
     if (hakiospcie_lx_os_thread("lemonade-mhi", driver_worker, NULL)) {
@@ -1978,6 +2198,50 @@ static bool driver_probe(void) {
         }
         hakiospcie_tl("QMI probe: after the wait, MHI BHI %#x BHIE %#x EE %#x\n",
             rd(bar, 0x28), rd(bar, 0x224), rd(bar, 0x128));
+        if (wifi_revive) {
+            /* HAKIOS: does the radio come back if the transport is started over?
+               If it does, the ten-frame stop is per-session state, not a dead task. */
+            hakiospcie_tl("QMI probe: revive: stopping both channels first\n");
+            bool stopped21 = ipcr_stop_command(21);
+            bool stopped20 = ipcr_stop_command(20);
+            hakiospcie_tl("QMI probe: revive: stop21 %d stop20 %d\n", stopped21, stopped20);
+            hakiospcie_tl("QMI probe: revive: reprogramming and restarting both channels\n");
+            for (unsigned channel = 20; channel <= 21; channel++) {
+                vm_offset_t context = dma_space.control + channel * 44;
+                uint64_t base = WIFI_MHI_IOVA + (channel == 20 ? 0x3600 : 0x3800);
+                wr(context, 1u | (2u << 8)); wr(context + 4, channel == 20 ? 1 : 2); wr(context + 8, 1);
+                mhi_context_address(context, 12, base);
+                mhi_context_address(context, 20, (channel == 20 ? 32u : MHI_IPCR_RX_SLOTS) * 16);
+                mhi_context_address(context, 28, base);
+                mhi_context_address(context, 36, base);
+            }
+            for (unsigned i = 0; i < MHI_IPCR_RX_SLOTS; i++) {
+                volatile struct hakiospcie_mhi_element *tre = (void *)(dma_space.control + 0x3800 + i * 16);
+                tre->pointer = WIFI_MHI_IOVA + MHI_IPCR_RX + i * MHI_IPCR_RX_MTU;
+                tre->word0 = MHI_IPCR_RX_MTU; tre->word1 = (2u << 16) | (1u << 9);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            ipcr.rx_read = 0; ipcr.rx_write = MHI_IPCR_RX_SLOTS - 1;
+            ipcr.command_next = 0; ipcr.tx_write = 0; ipcr.tx_read = 0;
+            bool started20 = ipcr_start_command(20);
+            bool started21 = ipcr_start_command(21);
+            mhi_context_address(dma_space.control + 21 * 44, 28,
+                WIFI_MHI_IOVA + 0x3800 + (MHI_IPCR_RX_SLOTS - 1) * 16);
+            mhi_write_address(mhi.channel_db + 21 * 8,
+                WIFI_MHI_IOVA + 0x3800 + (MHI_IPCR_RX_SLOTS - 1) * 16);
+            struct hakiospcie_qrtr_control hello = {2, {0}};
+            bool helloed = ipcr_qrtr_send(2, QRTR_CONTROL_PORT, 0xffffffffu,
+                QRTR_CONTROL_PORT, &hello, sizeof(hello));
+            hakiospcie_tl("QMI probe: revive: start20 %d start21 %d hello %d\n",
+                started20, started21, helloed);
+            unsigned before = ipcr.rx_packets;
+            for (unsigned i = 0; i < 20; i++) { if (!mhi_events()) { break; } pause_us(100000); }
+            hakiospcie_tl("QMI probe: revive: after two seconds rx %u (was %u) services %u WLFW %u\n",
+                ipcr.rx_packets, before, ipcr.services, ipcr.service_port != 0);
+            bool answered = ipcr_qmi_request(0x24, NULL, 0);
+            hakiospcie_tl("QMI probe: revive: capability answered %d result %u error %u\n",
+                answered, ipcr.response_result, ipcr.response_error);
+        }
         /* Did the radio write anything into the buffer it was told to use, and
            did the SMMU see a translation fault on the way?  The two addresses
            are the ones ath11k's own reply named (0xa6000000 + 0x11b00 and
@@ -2001,6 +2265,49 @@ static bool driver_probe(void) {
                     volatile const uint32_t *base = (volatile const uint32_t *)cached;
                     hakiospcie_tl("QMI probe: the whole buffer %#llx starts %08x %08x %08x %08x\n",
                         iova, base[0], base[1], base[2], base[3]);
+                    if (wifi_dump_pool) {
+                        unsigned hits = 0;
+                        for (unsigned off = 0; off + 4 <= (8u << 20) && hits < 4; off += 4) {
+                            if (base[off / 4] == 0x464c457fu) {
+                                hakiospcie_tl("QMI probe: the pool holds an ELF header at %#llx\n",
+                                    iova + off);
+                                hits++;
+                            }
+                        }
+                        hakiospcie_tl("QMI probe: the pool scan found %u ELF headers in its first 8 MB\n", hits);
+                        {
+                            unsigned pages = 0, first = 0, last = 0;
+                            for (unsigned page = 0; page < (8u << 20) / 4096; page++) {
+                                unsigned seen = 0;
+                                for (unsigned w = 0; w < 4096 / 4 && !seen; w += 8) {
+                                    if (base[page * 1024 + w]) { seen = 1; }
+                                }
+                                if (seen) {
+                                    if (!first) { first = page; }
+                                    last = page; pages++;
+                                }
+                            }
+                            hakiospcie_tl("QMI probe: pool pages %u of %u dirty, first %u last %u\n",
+                                pages, (8u << 20) / 4096, first, last);
+                            hakiospcie_tl("QMI probe: pool head %08x %08x %08x %08x %08x %08x %08x %08x"
+                                " | %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7],
+                                base[8], base[9], base[10], base[11], base[12], base[13], base[14], base[15]);
+                        }
+                        if (size >= (8u << 20) + 16) {
+                            volatile const uint32_t *cal =
+                                (volatile const uint32_t *)(cached + (8u << 20));
+                            hakiospcie_tl("QMI probe: the calibration window %#llx starts %08x %08x %08x %08x\n",
+                                iova + (8u << 20), cal[0], cal[1], cal[2], cal[3]);
+                            for (unsigned off = 0; off + 4 <= (4u << 20); off += 4) {
+                                if (cal[off / 4] == 0x464c457fu) {
+                                    hakiospcie_tl("QMI probe: the calibration window holds an ELF header at %#llx\n",
+                                        iova + (8u << 20) + off);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (wifi_m3_memory && wifi_m3_size) {
@@ -2011,8 +2318,30 @@ static bool driver_probe(void) {
                 for (unsigned w = 0; w < words; w++) { if (dump[w]) { non_zero++; } }
                 hakiospcie_tl("QMI probe: the dump area holds %u non-zero words of %u\n", non_zero, words);
             }
+            {
+                vm_offset_t c20 = dma_space.control + 20 * 44;
+                vm_offset_t c21 = dma_space.control + 21 * 44;
+                hakiospcie_tl("QMI probe: IPCR ledger ch20 rp %#llx wp %#llx len %u | "
+                    "ch21 rp %#llx wp %#llx len %u | host tx write %u read %u rx read %u write %u\n",
+                    rd64(c20 + 28), rd64(c20 + 36), rd(c20, 20),
+                    rd64(c21 + 28), rd64(c21 + 36), rd(c21, 20),
+                    ipcr.tx_write, ipcr.tx_read, ipcr.rx_read, ipcr.rx_write);
+            }
             hakiospcie_tl("QMI probe: SMMU fault status %#x far %#llx, MHI status %#x EE %#x\n",
                 rd(dma_space.cb, 0x58), rd64(dma_space.cb + 0x60), rd(bar, 0x12c), rd(bar, 0x128));
+            for (unsigned i = 8; i < 20; i++) {
+                volatile struct hakiospcie_mhi_element *tre = (void *)(dma_space.control + 0x3800 + i * 16);
+                hakiospcie_tl("QMI probe: rx ring slot %u word0 %#x word1 %#x pointer %#llx\n",
+                    i, tre->word0, tre->word1, (unsigned long long)tre->pointer);
+            }
+            hakiospcie_tl("QMI probe: rx ring later slot 20 word0 %#x word1 %#x pointer %#llx, "
+                "slot 40 word0 %#x pointer %#llx\n",
+                ((volatile struct hakiospcie_mhi_element *)(void *)(dma_space.control + 0x3800 + 20 * 16))->word0,
+                ((volatile struct hakiospcie_mhi_element *)(void *)(dma_space.control + 0x3800 + 20 * 16))->word1,
+                (unsigned long long)((volatile struct hakiospcie_mhi_element *)(void *)(dma_space.control + 0x3800 + 20 * 16))->pointer,
+                ((volatile struct hakiospcie_mhi_element *)(void *)(dma_space.control + 0x3800 + 40 * 16))->word0,
+                (unsigned long long)((volatile struct hakiospcie_mhi_element *)(void *)(dma_space.control + 0x3800 + 40 * 16))->pointer);
+
         }
     }
     if (ok) { hakiospcie_tl("wifi-pcie: stage 22 QCA6490 major-1 ath11k startup completed\n"); }
@@ -2253,13 +2582,25 @@ void hakiospcie_wifi_init(void) {
             hakiospcie_tl("wifi-pcie: integrated station runtime enabled\n");
     }
     PE_parse_boot_argn("wifi_mem_empty", &wifi_mem_empty, sizeof(wifi_mem_empty));
+    PE_parse_boot_argn("wifi_seg0", &wifi_seg0, sizeof(wifi_seg0));
+    PE_parse_boot_argn("wifi_seg1", &wifi_seg1, sizeof(wifi_seg1));
+    PE_parse_boot_argn("wifi_mem_wait", &wifi_mem_wait, sizeof(wifi_mem_wait));
+    PE_parse_boot_argn("wifi_qrtr_resume", &wifi_qrtr_resume, sizeof(wifi_qrtr_resume));
+	PE_parse_boot_argn("wifi_credit", &wifi_credit, sizeof(wifi_credit));
+    PE_parse_boot_argn("wifi_feature_list", &wifi_feature_list, sizeof(wifi_feature_list));
+    PE_parse_boot_argn("wifi_bdf_elf", &wifi_bdf_elf, sizeof(wifi_bdf_elf));
+    PE_parse_boot_argn("wifi_skip_bdf", &wifi_skip_bdf, sizeof(wifi_skip_bdf));
     PE_parse_boot_argn("wifi_mem_align", &wifi_mem_align, sizeof(wifi_mem_align));
     PE_parse_boot_argn("wifi_mem_build", &wifi_mem_build, sizeof(wifi_mem_build));
     PE_parse_boot_argn("wifi_mem_shift", &wifi_mem_shift, sizeof(wifi_mem_shift));
     PE_parse_boot_argn("wifi_mem_type", &wifi_mem_type, sizeof(wifi_mem_type));
     PE_parse_boot_argn("wifi_board_type", &wifi_board_type, sizeof(wifi_board_type));
     PE_parse_boot_argn("board_file_id_keep", &board_file_id_keep, sizeof(board_file_id_keep));
+    PE_parse_boot_argn("wifi_board_strip", &wifi_board_strip, sizeof(wifi_board_strip));
+    PE_parse_boot_argn("wifi_m3_info", &wifi_m3_info, sizeof(wifi_m3_info));
     PE_parse_boot_argn("wifi_skip_regdb", &wifi_skip_regdb, sizeof(wifi_skip_regdb));
+    PE_parse_boot_argn("wifi_noregdb", &wifi_noregdb, sizeof(wifi_noregdb));
+    PE_parse_boot_argn("wifi_noboard", &wifi_noboard, sizeof(wifi_noboard));
     PE_parse_boot_argn("wifi_ping", &wifi_ping, sizeof(wifi_ping));
     PE_parse_boot_argn("wifi_board_pace", &wifi_board_pace, sizeof(wifi_board_pace));
     PE_parse_boot_argn("wifi_board_elf", &wifi_board_elf, sizeof(wifi_board_elf));
@@ -2268,6 +2609,18 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("board_total_constant", &board_total_constant, sizeof(board_total_constant));
     PE_parse_boot_argn("board_repeat_first", &board_repeat_first, sizeof(board_repeat_first));
     PE_parse_boot_argn("wifi_mem_real", &wifi_mem_real, sizeof(wifi_mem_real));
+    PE_parse_boot_argn("wifi_a24", &wifi_a24, sizeof(wifi_a24));
+	PE_parse_boot_argn("wifi_cal_done", &wifi_cal_done, sizeof(wifi_cal_done));
+	PE_parse_boot_argn("wifi_ind_extra", &wifi_ind_extra, sizeof(wifi_ind_extra));
+	PE_parse_boot_argn("wifi_revive", &wifi_revive, sizeof(wifi_revive));
+	PE_parse_boot_argn("wifi_bdf_fixed", &wifi_bdf_fixed, sizeof(wifi_bdf_fixed));
+	PE_parse_boot_argn("wifi_bdf_support", &wifi_bdf_support, sizeof(wifi_bdf_support));
+	PE_parse_boot_argn("wifi_ctxdump", &wifi_ctxdump, sizeof(wifi_ctxdump));
+	PE_parse_boot_argn("wifi_skip_cap", &wifi_skip_cap, sizeof(wifi_skip_cap));
+	PE_parse_boot_argn("wifi_skip_m3", &wifi_skip_m3, sizeof(wifi_skip_m3));
+        PE_parse_boot_argn("wifi_dump_pool", &wifi_dump_pool, sizeof(wifi_dump_pool));
+        PE_parse_boot_argn("wifi_board_chunk", &wifi_board_chunk, sizeof(wifi_board_chunk));
+        PE_parse_boot_argn("wifi_txn_skip", &wifi_txn_skip, sizeof(wifi_txn_skip));
     PE_parse_boot_argn("wifi_m3", &wifi_m3, sizeof(wifi_m3));
     PE_parse_boot_argn("wifi_fw", wifi_fw, sizeof(wifi_fw));
     hakiospcie_tl("wifi-pcie: begin PCIe/CNSS survey mode %u\n", mode);
@@ -2282,6 +2635,20 @@ void hakiospcie_wifi_init(void) {
                them: a read through an uncached alias of live device memory is the
                one access that can take the machine with it, and it told us
                nothing the addresses do not. */
+    if (wifi_ctxdump) {
+        for (unsigned c = 20; c <= 21; c++) {
+            volatile uint32_t *ctx = (void *)(dma_space.control + c * 44);
+
+            hakiospcie_tl("ctxdump late ch%u: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
+                          c, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5],
+                          ctx[6], ctx[7], ctx[8], ctx[9], ctx[10]);
+        }
+        hakiospcie_tl("ctxdump ipcr tx %u/%u rx %u/%u con %u/%u/%u ret %u/%u/%u\n",
+                      ipcr.tx_write, ipcr.tx_read, ipcr.rx_write, ipcr.rx_read,
+                      mhi.consumed[0], mhi.consumed[1], mhi.consumed[2],
+                      mhi.returned[0], mhi.returned[1], mhi.returned[2]);
+    }
+
             hakiospcie_tl("QMI probe: the heap was at %#llx and the calibration window at %#llx\n",
                 mem_host_iova[0], mem_host_iova[1]);
         }
@@ -2377,6 +2744,32 @@ static struct qrtr_port *qrtr_ports;
 static uint32_t qrtr_next_port = 0x4100;
 static int (*qrtr_send_raw)(const void *, unsigned);
 
+/* HAKIOS: QRTR hands the sender credit back with a RESUME_TX control packet.
+ * The radio stops after a fixed number of frames, so try returning a credit for
+ * every frame it sends us. */
+static void
+qrtr_grant(uint32_t node, uint32_t to_port, uint32_t from_port)
+{
+    uint8_t packet[sizeof(struct hakiospcie_qrtr_header) + sizeof(struct hakiospcie_qrtr_control)];
+    struct hakiospcie_qrtr_header *head = (void *)packet;
+    struct hakiospcie_qrtr_control *control = (void *)(packet + sizeof(*head));
+
+    if (qrtr_send_raw == NULL) { return; }
+    memset(packet, 0, sizeof(packet));
+    head->version = 1;
+    head->type = 7;                       /* QRTR_TYPE_RESUME_TX */
+    head->source_node = 1;
+    head->source_port = from_port;
+    head->size = sizeof(*control);
+    head->dest_node = node;
+    head->dest_port = to_port;
+    control->command = 7;
+    control->words[0] = node;
+    control->words[1] = to_port;
+    qrtr_send_raw(packet, (unsigned)sizeof(packet));
+}
+
+
 static struct hakios_qrtr_port *
 qrtr_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
 {
@@ -2435,6 +2828,35 @@ qmi_board_file_id_zero(uint8_t *data, unsigned length)
 	}
 }
 
+/* HAKIOS: the vendor's board download says nothing about the end of the file and
+ * nothing about the bdf type: the radio works out the end from the byte count it
+ * was given.  Our driver adds 0x14 (end) and 0x15 (bdf type) to every piece, and
+ * the radio stops answering right after the piece that sets end=1.  Rebuild the
+ * frame with only the TLVs the vendor sends.
+ */
+static unsigned
+qmi_board_strip(uint8_t *data, unsigned length)
+{
+    unsigned in = 7;
+    unsigned out = 7;
+
+    while (in + 3 <= length) {
+        unsigned len = (unsigned)data[in + 1] | ((unsigned)data[in + 2] << 8);
+        unsigned whole = 3 + len;
+
+        if (in + whole > length) { return length; }   /* not a clean walk: leave it */
+        if (data[in] != 0x14 && data[in] != 0x15) {
+            if (out != in) { memmove(data + out, data + in, whole); }
+            out += whole;
+        }
+        in += whole;
+    }
+    if (in != length) { return length; }
+    data[5] = (uint8_t)((out - 7) & 0xff);
+    data[6] = (uint8_t)(((out - 7) >> 8) & 0xff);
+    return out;
+}
+
 static int
 qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
 {
@@ -2444,10 +2866,33 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 	if (mine == NULL || qrtr_send_raw == NULL || length == 0 || length > MHI_IPCR_MTU) {
 		return -EINVAL;
 	}
+	if (wifi_m3_info && length >= 18 && ((const uint8_t *)data)[3] == 0x3c) {
+		/* TLV 0x01 len 8: the address the radio should dump its M3 into */
+		uint8_t *edited = (uint8_t *)data;
+		if (edited[7] == 0x01 && edited[8] == 0x08 && edited[9] == 0x00) {
+			edited[10] = (uint8_t)(wifi_m3_info & 0xff);
+			edited[11] = (uint8_t)((wifi_m3_info >> 8) & 0xff);
+			edited[12] = (uint8_t)((wifi_m3_info >> 16) & 0xff);
+			edited[13] = (uint8_t)((wifi_m3_info >> 24) & 0xff);
+			hakiospcie_tl("QMI probe: M3 information points at %#x\n", wifi_m3_info);
+		}
+	}
 	if (length >= 18 && ((const uint8_t *)data)[3] == 0x25) {
 		uint8_t *edited = (uint8_t *)data;
+		if (length >= 24) {
+			const uint8_t *t = edited + length - 24;
+			hakiospcie_tl("QMI probe: board tail %u:%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+			    (unsigned)length, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+			    t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+			    t[16], t[17], t[18], t[19], t[20], t[21], t[22], t[23]);
+		}
 		if (!board_file_id_keep) { qmi_board_file_id_zero(edited, (unsigned)length); }
 		qmi_board_type_claim(edited, (unsigned)length);
+		if (wifi_board_strip) {
+			unsigned was = (unsigned)length;
+			length = qmi_board_strip(edited, was);
+			hakiospcie_tl("QMI probe: board frame stripped %u -> %u bytes\n", was, (unsigned)length);
+		}
 		/* The radio stops answering partway through the board file. Give it
 		 * a moment between pieces: the copy is done by its own firmware, and
 		 * a burst of six kilobyte messages may be more than it can take. */
@@ -2581,7 +3026,9 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		/* the QMI header stays what ath11k wrote: type, transaction, message */
 		memcpy(answered, data, 7);
 		answered[7] = 0x01;
-		answered[10] = (uint8_t)count;
+		/* mem_seg_len is ONE byte on the wire: the vendor's 45-byte reply has
+		 * "01 23 00" then "02", and its first record starts at offset 11. */
+		answered[10] = (uint8_t)(count & 0xff);
 		for (unsigned i = 0; i < count; i++) {
 			uint32_t size = ipcr.memory[i].size;
 			uint32_t type = ipcr.memory[i].type;
@@ -2612,6 +3059,8 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 				    type, addr);
 			}
 
+			if (i == 0 && wifi_seg0) { addr = wifi_seg0; }
+			if (i == 1 && wifi_seg1) { addr = wifi_seg1; }
 			memcpy(answered + at, &addr, 8);
 			memcpy(answered + at + 8, &size, 4);
 			memcpy(answered + at + 12, &type, 4);
@@ -2622,6 +3071,7 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		{
 			unsigned body = at - 7;
 			unsigned tlv = body - 3;
+			/* both lengths follow from at, which now starts at 14 */
 
 			answered[5] = (uint8_t)(body & 0xff);
 			answered[6] = (uint8_t)((body >> 8) & 0xff);
@@ -2732,6 +3182,24 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 				b[end_at] = 1;
 				hakiospcie_tl("QMI probe: last piece of %u bytes: end set to 1\n", total);
 			}
+		}
+	}
+	/* HAKIOS: the vendor's host takes 168 ms to build this reply; the firmware may need that
+	 * time to arm its response handler, and refuse an answer that arrives in microseconds. */
+	if (wifi_mem_wait && length >= 7 && ((const uint8_t *)data)[3] == 0x36 && ((const uint8_t *)data)[4] == 0) {
+		hakiospcie_tl("QMI probe: holding the memory reply %u us before it leaves\n", wifi_mem_wait);
+		delay(wifi_mem_wait);
+	}
+	if (wifi_qrtr_resume) {
+		/* HAKIOS: the radio stops sending after a fixed number of frames. QRTR refills
+		 * its send credit with a RESUME_TX; hand one back with every reply we send. */
+		struct hakiospcie_qrtr_control grant = {7, {node, to_port, 0, 0}};
+
+		if (!ipcr_qrtr_send(7, mine->id, node, to_port, &grant, sizeof(grant))) {
+			hakiospcie_tl("QMI probe: the credit grant did not go out\n");
+		} else {
+			hakiospcie_tl("QMI probe: credit granted to node %u port %#x from port %#x\n",
+			    node, to_port, mine->id);
 		}
 	}
 	return ipcr_qrtr_send(1, mine->id, node, to_port, data, (unsigned)length) ? 0 : -EIO;

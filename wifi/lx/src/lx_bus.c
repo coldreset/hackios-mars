@@ -382,9 +382,9 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 			}
 			printf("lx: PCIe firmware memory segments %u\n", req->mem_seg_len);
 			for (u32 i = 0; i < req->mem_seg_len; i++) {
-				printf("lx: PCIe firmware memory %u address %#llx size %u type %u restore %u\n",
+				printf("lx: PCIe firmware memory %u address %#llx size %u type %u\n",
 				    i, (unsigned long long)req->mem_seg[i].addr, req->mem_seg[i].size,
-				    req->mem_seg[i].type, req->mem_seg[i].restore);
+				    req->mem_seg[i].type);
 			}
 		}
 	}
@@ -400,6 +400,14 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 		}
 		bus.mission = mode == ATH11K_FIRMWARE_MODE_NORMAL;
 		lx_tell("lx: the firmware is asked for mode %u (0: mission, 4: off, 7: calibration)\n", mode);
+	}
+	if (bus.pcie && msg_id == QMI_WLANFW_RESPOND_MEM_REQ_V01) {
+		/* HAKIOS: the vendor answers the memory request in about a millisecond
+		 * (its own 0x36 leaves 76.463 s, two milliseconds after its
+		 * host_cap).  An earlier experiment held this reply back by 800 ms to
+		 * see how the firmware reacts: it answers FAILURE, so the delay is
+		 * gone and the reply leaves now. */
+		printf("lx: the memory reply leaves at once, no pause\n");
 	}
 	return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, structure));
 }

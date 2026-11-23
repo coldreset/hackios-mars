@@ -796,7 +796,10 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 {
 	uint32_t at;
 
-	size = roundup2(size, 64);
+	/* Pages, not 64-byte chunks: the radio is handed these addresses and it
+	 * refuses one that is not on a page boundary (the firmware's own SMMU
+	 * takes the segment base as a page). */
+	size = roundup2(size, 4096);
 	lx_os_lock();
 	at = pool.rings_used;
 	if (pool.memory == NULL || at + size > POOL_RINGS) {

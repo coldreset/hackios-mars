@@ -378,7 +378,8 @@ static bool rmtfs_buffer_make(void);
 static bool ipa_firmware_load(void);
 static void ipa_firmware_stop(void);
 static bool ipa_loaded;                 /* the IPA's firmware runs (ipa_firmware_load()) */
-static uint32_t ipa_mem_offset;          /* where the IPA's local memory begins, as its register says */
+static uint32_t ipa_mem_offset;
+static uint64_t ipa_meta_at;           /* where the IPA's header and hashes were put, if not a heap page */          /* where the IPA's local memory begins, as its register says */
 static bool rmtfs_share(bool in);
 static bool rmtfs_start(void);
 static void rmtfs_stop(void);
@@ -1487,6 +1488,81 @@ ipa_clock(bool on)
 	return ok;
 }
 
+/* ---- breadcrumbs that survive a reset ---------------------------------------------------------------- */
+
+/*
+ * When something resets the SoC in the middle of a run the payload's log goes with it: the loader's staged
+ * log is gone and the next boot starts a new one, so a run that dies at, say, the IPA's authentication
+ * leaves nothing behind to read. These few words go into the ramoops region the bootloader keeps for us
+ * (b0000000, 4 MB of DDR that a warm reset does not clear); the next run prints them at step 1.
+ */
+#define BC_PHYS   0xb03ff000u                  /* (the last page of the ramoops region) */
+#define BC_PHYS2  0x8e7ff000u                  /* (the last page of the IPA's firmware region, reserved) */
+#define BC_MAGIC  0x62637264u                  /* "bcrd" */
+#define BC_WORDS  256u
+
+static void
+bc_one(volatile uint32_t *page, int code)
+{
+	uint32_t count;
+
+	if (page == NULL) {
+		return;
+	}
+	if (page[0] != BC_MAGIC || page[1] >= BC_WORDS - 2) {
+		page[0] = BC_MAGIC;
+		page[1] = 0;
+	}
+	count = page[1];
+	if (count < BC_WORDS - 2) {
+		page[2 + count] = (uint32_t)code;
+		count++;
+		page[1] = count;
+	}
+	page[BC_WORDS - 1] = (uint32_t)(0xbcc00000u | (count & 0xfffu));
+	for (vm_offset_t line = (vm_offset_t)page; line < (vm_offset_t)page + 0x1000; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	settle();
+}
+
+static void
+bc(int code)
+{
+	bc_one((volatile uint32_t *)ml_io_map_unmappable(BC_PHYS, 0x1000, VM_WIMG_IO), code);
+	bc_one((volatile uint32_t *)ml_io_map_unmappable(BC_PHYS2, 0x1000, VM_WIMG_IO), code);
+}
+
+static void
+bc_show_one(const char *where, uint32_t phys)
+{
+	volatile uint32_t *page = (volatile uint32_t *)ml_io_map_unmappable(phys, 0x1000, VM_WIMG_IO);
+	uint32_t n;
+
+	if (page == NULL) {
+		printf("mpss: the breadcrumb page %s (%#x) does not map\n", where, phys);
+		return;
+	}
+	if (page[0] != BC_MAGIC) {
+		printf("mpss: no breadcrumbs survived at %s (%#x); its last word is %#x\n", where, phys, page[BC_WORDS - 1]);
+		return;
+	}
+	n = page[1] < BC_WORDS - 2 ? page[1] : BC_WORDS - 2;
+	printf("mpss: THE PREVIOUS RUN LEFT %u BREADCRUMBS at %s:", n, where);
+	for (uint32_t i = 0; i < n; i++) {
+		printf(" %u", page[2 + i]);
+	}
+	printf("\n");
+	page[0] = 0;
+}
+
+static void
+bc_show(void)
+{
+	bc_show_one("in the ramoops page", BC_PHYS);
+	bc_show_one("in the IPA's region page", BC_PHYS2);
+}
+
 /* ---- step 1: the shared memory --------------------------------------------------------------------- */
 
 static bool
@@ -1495,6 +1571,11 @@ step_survey(void)
 	struct smp2p words;
 	uint32_t size = 0;
 
+	bc_show();
+	bc(1);
+	printf("mpss: the breadcrumb pages are %#x (last word %#x) and %#x (last word %#x)\n", BC_PHYS,
+	    ((volatile uint32_t *)ml_io_map_unmappable(BC_PHYS, 0x1000, VM_WIMG_IO))[BC_WORDS - 1], BC_PHYS2,
+	    ((volatile uint32_t *)ml_io_map_unmappable(BC_PHYS2, 0x1000, VM_WIMG_IO))[BC_WORDS - 1]);
 	announce("read our partition with the modem in the shared memory (0x80900000), and its items");
 	show_partition();
 	if (option("modem_dbdump")) {
@@ -2038,7 +2119,7 @@ step_header(void)
 		printf("mpss: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
-	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
+	announce("hand the image's header to TrustZone to check its signature (image 4), in a buffer of ours, every line of it written back");
 	if (kmem_alloc(kernel_map, &page, round_page(image.header_size), KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT)
 	    != KERN_SUCCESS) {
 		printf("mpss: %u: no memory\n", step);
@@ -2071,7 +2152,9 @@ step_header(void)
 	/* the secure world goes on reading this buffer until AUTH_AND_RESET, so it is not given back here */
 	metadata_page = page;
 	metadata_size = image.header_size;
-	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+	/* every line of it: the hash table sits past the first page, and the secure
+	 * world reads DRAM, not our caches, right up to AUTH_AND_RESET. */
+	for (vm_offset_t line = page; line < page + round_page(image.header_size); line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	settle();
@@ -2082,6 +2165,11 @@ step_header(void)
 		return false;
 	}
 	printf("mpss: %u: TRUSTZONE ACCEPTS THE MODEM'S SIGNATURE FROM THIS KERNEL\n", step);
+
+	if (option("modem_setup_skip")) {
+		announce("skip telling TrustZone where the image will be, as Linux does when the image is not relocatable");
+		return true;
+	}
 
 	uint32_t setup = (mpss_setup_image ? image_span() : mpss_size) + mpss_setup_extra;
 
@@ -2943,14 +3031,55 @@ ipa_firmware_load(void)
 		printf("mpss: %u: the IPA's segments are read; nothing of the IPA is written (modem_ipa_load_only)\n", step);
 		goto out;
 	}
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	/*
+	 * The whole of the metadata, not one page of it: the IPA's .mdt keeps its table of hashes at 0x1000
+	 * (its header is 0xd4 bytes long), so a page's worth holds the header and nothing but zeros where the
+	 * hashes are -- and TrustZone, which hashes the image in DDR against them, resets the SoC instead of
+	 * answering when they do not match. The modem's .mdt has its hashes right behind the header, which is
+	 * why one page was enough there and went unnoticed.
+	 */
+	if (option("modem_ipa_meta_low")) {
+		/* The vendor hands TrustZone a buffer at 0xd6882000, inside the first 4 GB; a heap page here can
+		 * come from far above that (0x24ffd4000 was one). Ask for contiguous memory below 4 GB. */
+		if (kmem_alloc_contig(kernel_map, &page, round_page(header_size), 0, 0x100000u, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			printf("mpss: %u: no contiguous memory below 4 GB for the IPA's metadata\n", step);
+			goto out;
+		}
+	} else if (kmem_alloc(kernel_map, &page, round_page(header_size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		goto out;
 	}
-	memcpy((void *)page, header, header_size < PAGE_SIZE ? header_size : PAGE_SIZE);
-	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+	memcpy((void *)page, header, header_size);
+	for (vm_offset_t line = page; line < page + round_page(header_size); line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	settle();
+	{
+		uint64_t at = 0;
+
+		/* The vendor hands TrustZone a buffer at 0xd6882000; ours is a heap page, and on this phone that is
+		 * an address above 4 GB. The same window our rmtfs buffer uses (reserved-memory, 30 MB, nothing of
+		 * ours in it beyond the first 3 MB) is a place we know TrustZone can read. */
+		if (PE_parse_boot_argn("modem_ipa_meta_at", &at, sizeof(at)) && at != 0) {
+			volatile uint8_t *w = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)at,
+			    (vm_size_t)round_page(header_size), VM_WIMG_IO);
+
+			if (w == NULL) {
+				printf("mpss: %u: no window at %#llx for the IPA's metadata\n", step, at);
+				goto out;
+			}
+			for (uint32_t i = 0; i < header_size; i++) {
+				w[i] = header[i];
+			}
+			settle();
+			ipa_meta_at = at;
+			printf("mpss: %u: the IPA's header and hashes are copied into its own window at %#llx\n", step, at);
+		}
+	}
+	printf("mpss: %u: the IPA's header and its %u bytes of hashes are in a buffer of %u bytes at %#llx\n", step,
+	    (unsigned)(header_size > 0xd4 ? header_size - 0xd4 : 0), (unsigned)round_page(header_size),
+	    (unsigned long long)kvtophys(page));
 	if (!option("modem_ipa_raw") && !option("modem_ipa_after")) {
 		/*
 		 * Before the microcontroller is asked for, as Android does it: its local memory (the canaries, the modem's
@@ -2971,6 +3100,7 @@ ipa_firmware_load(void)
 		printf("mpss: %u: stopped before TrustZone is handed the IPA's header (modem_ipa_no_init)\n", step);
 		goto out;
 	}
+	bc(11);
 	printf("mpss: %u: HANDING TRUSTZONE THE IPA'S HEADER\n", step);
 	if (option("modem_ipa_shutdown_first")) {
 		uint64_t shut = 0;
@@ -2980,7 +3110,8 @@ ipa_firmware_load(void)
 		printf("mpss: %u: the IPA was asked to be shut down first: the call returns %d, its answer is %#llx\n", step,
 		    shut_result, shut);
 	}
-	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, kvtophys(page),
+	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa,
+	    ipa_meta_at != 0 ? ipa_meta_at : kvtophys(page),
 	    option("modem_ipa_sizes") ? (uint32_t)header_size : 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S HEADER (%d, %#llx)\n", step, result, answer);
@@ -2994,6 +3125,7 @@ ipa_firmware_load(void)
 		printf("mpss: %u: stopped after the header was taken (modem_ipa_no_mem)\n", step);
 		goto out;
 	}
+	bc(12);
 	printf("mpss: %u: TELLING TRUSTZONE WHERE THE IPA'S IMAGE GOES (%#x, %#x)\n", step, ipa_fw_memory, size);
 	result = scm("where the IPA's image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_ipa, ipa_fw_memory, size, 0, &answer);
 	if (result != 0 || answer != 0) {
@@ -3008,6 +3140,7 @@ ipa_firmware_load(void)
 		printf("mpss: %u: stopped after the place was told (modem_ipa_no_write)\n", step);
 		goto out;
 	}
+	bc(14);
 	printf("mpss: %u: WRITING %#x BYTES INTO %#x\n", step, size, ipa_fw_memory);
 	memory = (volatile uint8_t *)ml_io_map_unmappable(ipa_fw_memory, size, VM_WIMG_WCOMB);
 	if (memory == NULL) {
@@ -3023,6 +3156,7 @@ ipa_firmware_load(void)
 			memory[at + b] = b < segments[i].file_size ? segment_file[i][b] : 0;
 		}
 	}
+	bc(16);
 	settle();
 	{
 		volatile uint32_t *w = (volatile uint32_t *)memory;
@@ -3030,6 +3164,29 @@ ipa_firmware_load(void)
 
 		printf("mpss: %u: the image at %#x reads back %08x %08x %08x %08x; the header begins %02x %02x %02x %02x\n",
 		    step, ipa_fw_memory, r0, r1, r2, r3, header[0], header[1], header[2], header[3]);
+	}
+	{
+		/* TrustZone compares what is in DDR against the hashes at the start; if the two differ it resets
+		 * the SoC instead of answering. So read the window back and compare it with the files. */
+		volatile uint8_t *back = (volatile uint8_t *)ml_io_map_unmappable(ipa_fw_memory, size, VM_WIMG_IO);
+		unsigned long differing = 0;
+
+		if (back != NULL) {
+			for (uint32_t i = 0; i < count; i++) {
+				uint32_t at = segments[i].paddr - ipa_fw_memory;
+
+				if (segments[i].type != 1 || MDT_HASH(segments[i].flags) || segments[i].memory_size == 0) {
+					continue;
+				}
+				for (uint32_t b = 0; b < segments[i].file_size; b++) {
+					if (back[at + b] != segment_file[i][b]) {
+						differing++;
+					}
+				}
+			}
+			ml_io_unmap((vm_offset_t)back, size);
+		}
+		printf("mpss: %u: the image in DDR compared with the files: %lu bytes differ\n", step, differing);
 	}
 	ml_io_unmap((vm_offset_t)memory, size);
 	if (option("modem_ipa_no_auth")) {
@@ -3045,13 +3202,44 @@ ipa_firmware_load(void)
 			printf("mpss: %u: the always-on processor did not take the qdss vote; going on all the same\n", step);
 		}
 	}
+	bc(17);
+	{
+		/* A wait the runner can see: the log is fetched by polling, and a reset takes the
+		 * loader's buffer with it, so the last lines before the auth would be lost. */
+		unsigned wait_ms = 0;
+
+		if (PE_parse_boot_argn("modem_ipa_wait", &wait_ms, sizeof(wait_ms)) && wait_ms != 0) {
+			if (wait_ms > 60000) {
+				wait_ms = 60000;
+			}
+			printf("mpss: %u: waiting %u ms before the IPA is asked to start (modem_ipa_wait)\n", step, wait_ms);
+			delay(wait_ms * 1000);
+			printf("mpss: %u: the wait is over; the IPA is asked to start now\n", step);
+		}
+	}
 	printf("mpss: %u: ASKING TRUSTZONE TO START THE IPA\n", step);
 	result = scm("to authenticate the IPA's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_ipa, 0, 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT START THE IPA'S FIRMWARE (%d, %#llx)\n", step, result, answer);
 		goto out;
 	}
+	bc(18);
 	tell("mpss: %u: THE IPA'S FIRMWARE IS LOADED AND STARTED (image 15, %u segments)\n", step, loaded);
+	{
+		uint32_t hold = 0;
+
+		/* TrustZone said the IPA is started. If the machine goes down now, it is the IPA's own
+		 * microcontroller (or the bus it is behind) and not anything this driver does afterwards. */
+		if (PE_parse_boot_argn("modem_ipa_hold", &hold, sizeof(hold)) && hold != 0) {
+			uint32_t ms = hold > 60000 ? 60000 : hold;
+
+			printf("mpss: %u: THE IPA IS STARTED; this driver now does nothing at all for %u ms\n", step, ms);
+			for (uint32_t waited = 0; waited < ms; waited += 100) {
+				delay(100000);
+			}
+			printf("mpss: %u: the %u ms of doing nothing after the IPA started are over: the machine lived\n", step, ms);
+		}
+	}
 	if (option("modem_ipa_smmu_after") && !option("modem_ipa_smmu_off")) {
 		printf("mpss: %u: the IPA runs; its streams are put through the SMMU now (modem_ipa_smmu_after)\n", step);
 		ipa_space_on();
@@ -3161,7 +3349,7 @@ out:
 	if (from_root) {
 		uint8_t *gone = __DECONST(uint8_t *, header);
 
-		kfree_data(gone, header_size);
+		kfree_data(gone, round_page(header_size));
 		from_root = false;
 	}
 	for (uint32_t i = 0; i < 8; i++) {
@@ -5526,7 +5714,17 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 			t->borrowed = true;
 		}
 	}
-	if (file == NULL && tftp_file_of(name) == NULL) {
+	if (file == NULL && strcmp(name, "/readwrite/ota_firewall/ruleset") == 0) {
+		/* (the modem reads this right after its server check; refusing it may be what keeps its QMI
+		 *  core services from ever appearing, so serve an empty ruleset instead) */
+		static const char empty_ruleset[] = "# hakios: no firewall rules\n";
+
+		file = (const uint8_t *)empty_ruleset;
+		size = sizeof(empty_ruleset) - 1;
+		t->borrowed = true;             /* (not ours to free) */
+		strlcpy(fwname, "(an empty ruleset of ours)", sizeof(fwname));
+		printf("mpss: tftp: the modem reads \"%s\": served %llu bytes of our own\n", name, size);
+	} else if (file == NULL && tftp_file_of(name) == NULL) {
 		printf("mpss: tftp: the modem reads \"%s\": NOT A PATH SERVED HERE\n", name);
 		tftp_error(tftp_port, node, port, TFTP_ENOENT, "file not found");
 		tftp_refused++;

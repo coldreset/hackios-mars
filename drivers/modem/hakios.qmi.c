@@ -19,6 +19,7 @@
  * The same file is compiled into the kernel and, for its tests, on the machine that builds it
  * (tools/qmi-test): the few things it needs from an operating system are in the first section.
  */
+extern unsigned hakios_qmi_txn_skip(void);
 #include <sys/hakios.wifi_pcie.h>
 #include <sys/hakios.qmi.h>
 #include <sys/hakios.qrtr.h>
@@ -707,12 +708,12 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 	type = header[0];
 	id = (uint16_t)(header[1] | header[2] << 8);
 	message = (uint16_t)(header[3] | header[4] << 8);
-	if (message == 0x35) {
+	if (message == 0x35 || message == 0x24) {
 		unsigned i;
 		char line[3 * 8 + 1];
 		/* The transport has no other way to see this one before ath11k consumes it. */
 		hakiospcie_note_memory_request(header, (unsigned)length);
-		os_log("QMI in 0x35 body, %zu bytes:\n", length);
+		os_log("QMI in %#x body, %zu bytes:\n", message, length);
 		for (i = 0; i < length; i += 8) {
 			unsigned j, n = 0;
 			for (j = 0; j < 8 && i + j < length; j++) {
@@ -722,7 +723,7 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 				line[n++] = ' ';
 			}
 			line[n] = '\0';
-			os_log("QMI in 0x35 +%u: %s\n", i, line);
+			os_log("QMI in %#x +%u: %s\n", message, i, line);
 		}
 	}
 	os_log("QMI in  %#x id %u type %u %zu bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
@@ -838,6 +839,9 @@ hakios_qmi_handle_init_transport(struct qmi_handle *qmi, size_t largest, const s
 	s->transport = transport;
 	s->largest = largest;
 	s->handlers = handlers;
+	/* The vendor's first request carries transaction 0 (its ind_register),
+	 * so the counter has to start one below zero, not at zero. */
+	s->last_id = (uint16_t)(0xffff - hakios_qmi_txn_skip());
 	if (ops != NULL) {
 		s->ops = *ops;
 	}
@@ -983,10 +987,10 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 	    ((const uint8_t *)buffer)[3], ((const uint8_t *)buffer)[4], ((const uint8_t *)buffer)[5],
 	    ((const uint8_t *)buffer)[6], ((const uint8_t *)buffer)[7], ((const uint8_t *)buffer)[8],
 	    ((const uint8_t *)buffer)[9], ((const uint8_t *)buffer)[10], ((const uint8_t *)buffer)[11]);
-	if (msg_id == 0x36) {
+	if (msg_id == 0x20 || msg_id == 0x34 || msg_id == 0x36 || msg_id == 0x3c) {
 		unsigned i;
 		char line[3 * 8 + 1];
-		os_log("QMI out 0x36 body, %zu bytes:\n", (size_t)length);
+		os_log("QMI out %#x body, %zu bytes:\n", msg_id, (size_t)length);
 		for (i = 0; i < (size_t)length; i += 8) {
 			unsigned j, n = 0;
 			for (j = 0; j < 8 && i + j < (size_t)length; j++) {
@@ -996,7 +1000,7 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 				line[n++] = ' ';
 			}
 			line[n] = '\0';
-			os_log("QMI out 0x36 +%u: %s\n", i, line);
+			os_log("QMI out %#x +%u: %s\n", msg_id, i, line);
 		}
 	}
 	error = s->transport->send(s->port, node, port, buffer, (size_t)length);
