@@ -35,6 +35,8 @@ void hakios_qrtr_deliver(const void *packet, unsigned length);
 void hakios_qrtr_poll(void);
 void hakios_qrtr_detach(void);
 static int (*qrtr_send_saved)(const void *, unsigned);
+static bool qrtr_keep_ports;
+extern void hakios_qmi_adopt_peer(uint32_t node, uint32_t port);
 int  hakiospcie_lx_os_thread(const char *name, void (*function)(void *), void *argument);
 
 void hakiospcie_lx_os_wakeup(const void *address);
@@ -3051,6 +3053,7 @@ hakios_qmi_full_restart(void)
         hakiospcie_tl("QMI probe: the pool and its two windows are kept across the re-attach\n");
     }
     hakiospcie_tl("QMI probe: taking the station down for a cold re-attach\n");
+    qrtr_keep_ports = true;
     hakiospcie_wifi_stop();
     /* The SoC core is not power cycled by PERST. WLAN_EN on GPIO 64 is what
      * gates its own supply switch, so drive it low explicitly (stop only
@@ -3161,6 +3164,12 @@ hakiospcie_tl("wifi-pcie: ipcr state cleared for the second boot\n");
     if (qrtr_send_saved != NULL && hakios_qrtr_attach(qrtr_send_saved)) {
         hakiospcie_tl("wifi-pcie: the QRTR router is attached again for the second boot\n");
     }
+    if (ipcr.service_port != 0) {
+        hakios_qmi_adopt_peer(ipcr.service_node, ipcr.service_port);
+        hakiospcie_tl("wifi-pcie: the QMI session follows the radio to node %u port %#x\n",
+            ipcr.service_node, ipcr.service_port);
+    }
+    qrtr_keep_ports = false;
     hakiospcie_tl("QMI probe: the station is up again: EE %#x WLFW %u rx %u\n",
         rd(bar, 0x128), ipcr.service_port != 0, ipcr.rx_packets);
     return 1;
@@ -4667,6 +4676,14 @@ hakios_qrtr_poll(void)
 void
 hakios_qrtr_detach(void)
 {
+	if (qrtr_keep_ports) {
+		/* A cold re-attach is coming: keep the ports (the QMI session holds
+		 * one) and only drop the transport. */
+		qrtr_send_raw = NULL;
+		hakios_qmi_set_transport(NULL);
+		hakiospcie_tl("wifi-pcie: the QRTR ports are kept for the second boot\n");
+		return;
+	}
 	while (qrtr_ports != NULL) {
 		qrtr_close((struct hakios_qrtr_port *)qrtr_ports);
 	}

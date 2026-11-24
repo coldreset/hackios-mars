@@ -619,6 +619,20 @@ hakios_qmi_set_transport(const struct hakios_qrtr_ops *ops)
 	qmi_transport = ops;
 }
 
+/* The radio re-announces its WLFW port on every boot, so a client that
+ * keeps the port it resolved on the first boot talks to nobody after a
+ * restart. Once the station is up again the address is adopted here. */
+static bool qmi_peer_adopted;
+static uint32_t qmi_peer_node_v, qmi_peer_port_v;
+
+void
+hakios_qmi_adopt_peer(uint32_t node, uint32_t port)
+{
+	qmi_peer_node_v = node;
+	qmi_peer_port_v = port;
+	qmi_peer_adopted = (port != 0);
+}
+
 static struct qmi_state *
 state_of(struct qmi_handle *qmi)
 {
@@ -973,6 +987,10 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 		port = sq->sq_port;
 	} else if (!connected) {
 		return -ENOTCONN;
+	}
+	if (sq == NULL && qmi_peer_adopted) {
+		node = qmi_peer_node_v;
+		port = qmi_peer_port_v;
 	}
 	buffer = os_alloc(size);
 	if (buffer == NULL) {
