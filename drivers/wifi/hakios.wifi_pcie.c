@@ -1505,6 +1505,8 @@ static unsigned wifi_msa_try;    /* topaz-style MSA flow: 0x2d after the host ca
 static unsigned msa_try_done, msa_try_sent;
 static unsigned wifi_cfg_topaz, cfg_topaz_done;
 static unsigned wifi_cfg_noshadow, cfg_noshadow_done;
+static unsigned wifi_cfg_add13, cfg_add13_done;
+static unsigned wifi_cfg_dumprd, cfg_dumprd_done;
 static unsigned wifi_cal_download;   /* send QMI 0x27 cal download once a mode answer lands */
 static int cal_download_done;
 static unsigned wifi_cal_report;  /* ask for the cal report before the mode request */
@@ -3756,6 +3758,8 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_msa_try", &wifi_msa_try, sizeof(wifi_msa_try));
 	PE_parse_boot_argn("wifi_cfg_topaz", &wifi_cfg_topaz, sizeof(wifi_cfg_topaz));
 	PE_parse_boot_argn("wifi_cfg_noshadow", &wifi_cfg_noshadow, sizeof(wifi_cfg_noshadow));
+	PE_parse_boot_argn("wifi_cfg_add13", &wifi_cfg_add13, sizeof(wifi_cfg_add13));
+	PE_parse_boot_argn("wifi_cfg_dumprd", &wifi_cfg_dumprd, sizeof(wifi_cfg_dumprd));
 	PE_parse_boot_argn("wifi_cal_download", &wifi_cal_download, sizeof(wifi_cal_download));
 	PE_parse_boot_argn("wifi_cal_report", &wifi_cal_report, sizeof(wifi_cal_report));
 	PE_parse_boot_argn("wifi_cfg_vendor", &wifi_cfg_vendor, sizeof(wifi_cfg_vendor));
@@ -4228,6 +4232,87 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		    (((const uint8_t *)data)[3] == 0x34 ? "host cap" : "ini sync"));
 	}
 
+	if (wifi_cfg_dumprd && !cfg_dumprd_done && length >= 7 &&
+	    ((const uint8_t *)data)[3] == 0x23) {
+		const uint8_t *in = (const uint8_t *)data;
+		unsigned at = 7, i;
+
+		cfg_dumprd_done = 1;
+		while (at + 3 <= (unsigned)length) {
+			unsigned tag = in[at], len = in[at + 1] | (in[at + 2] << 8);
+
+			if (at + 3 + len > (unsigned)length) { break; }
+			if (tag == 0x13 || tag == 0x14) {
+				unsigned n = (len >= 1) ? in[at + 3] : 0;
+				hakiospcie_tl("QMI probe: cfg tlv %#x count %u\n", tag, n);
+				for (i = 0; i < n && 4 + 4 * i + 3 < len; i++) {
+					const uint8_t *e = in + at + 4 + 4 * i;
+					hakiospcie_tl("QMI probe: cfg %#x entry %u id %u addr %#x\n",
+					    tag, i, e[0] | (e[1] << 8), e[2] | (e[3] << 8));
+				}
+			}
+			at += 3 + len;
+		}
+	}
+	if (wifi_cfg_add13 && !cfg_add13_done && length >= 7 &&
+	    ((const uint8_t *)data)[3] == 0x23) {
+		/* the vendor's configuration carries a list of nine target registers
+		 * (TLV 0x13) that ours has never sent; the firmware may find the WMI
+		 * pipe's doorbell through it */
+		static const uint32_t targets[9] = {
+			0x003c0000u, 0x003c0003u, 0x003c0004u, 0x003c0005u, 0x003c0007u,
+			0x00400001u, 0x00400002u, 0x00400007u, 0x00400008u };
+		static uint8_t out[1024];
+		const uint8_t *in = (const uint8_t *)data;
+		unsigned at = 7, used = 7, inserted = 0, i;
+
+		memcpy(out, in, 7);
+		while (at + 3 <= (unsigned)length) {
+			unsigned tag = in[at], len = in[at + 1] | (in[at + 2] << 8);
+
+			if (at + 3 + len > (unsigned)length) { break; }
+			if (!inserted && tag >= 0x14) {
+				unsigned k;
+				out[used++] = 0x13;
+				out[used++] = 37;
+				out[used++] = 0;
+				out[used++] = 9;
+				for (k = 0; k < 9; k++) {
+					out[used++] = (uint8_t)(targets[k] & 0xff);
+					out[used++] = (uint8_t)((targets[k] >> 8) & 0xff);
+					out[used++] = (uint8_t)((targets[k] >> 16) & 0xff);
+					out[used++] = (uint8_t)((targets[k] >> 24) & 0xff);
+				}
+				inserted = 1;
+			}
+			memcpy(out + used, in + at, 3 + len);
+			used += 3 + len;
+			at += 3 + len;
+		}
+		if (!inserted) {
+			unsigned k;
+			out[used++] = 0x13;
+			out[used++] = 37;
+			out[used++] = 0;
+			out[used++] = 9;
+			for (k = 0; k < 9; k++) {
+				out[used++] = (uint8_t)(targets[k] & 0xff);
+				out[used++] = (uint8_t)((targets[k] >> 8) & 0xff);
+				out[used++] = (uint8_t)((targets[k] >> 16) & 0xff);
+				out[used++] = (uint8_t)((targets[k] >> 24) & 0xff);
+			}
+		}
+		out[5] = (uint8_t)((used - 7) & 0xff);
+		out[6] = (uint8_t)(((used - 7) >> 8) & 0xff);
+		cfg_add13_done = 1;
+		hakios_qmi_step(26, (int)used);
+		hakiospcie_tl("QMI probe: the wlan config with the nine target registers (%u bytes) went out\n",
+		    used);
+		if (ipcr_qrtr_send(1, mine->id, node, to_port, out, used)) {
+			return 0;
+		}
+		hakiospcie_tl("QMI probe: the config with 0x13 did not leave\n");
+	}
 	if (wifi_cfg_noshadow && !cfg_noshadow_done && length >= 7 &&
 	    ((const uint8_t *)data)[3] == 0x23) {
 		/* munch's finding: this firmware takes the configuration WITHOUT a list of
