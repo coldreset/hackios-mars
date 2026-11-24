@@ -1362,6 +1362,10 @@ static unsigned wifi_mac = 1;  /* send the mac address request before the wlan c
 static unsigned wifi_msa_ready;
 static unsigned wifi_msa_post;
 static unsigned wifi_scan_kb = 2048;
+static unsigned wifi_rddm = 1;
+static vm_offset_t rddm_memory;
+static uint64_t rddm_iova;
+static unsigned rddm_size;
 static unsigned msa_post_done;
 static unsigned last_qmi_port;  /* declare MSA ready before the mode request */
 static unsigned wifi_msa_first;  /* declare MSA ready before ind_register */
@@ -1512,6 +1516,78 @@ static bool ipcr_qrtr_send(uint32_t type, uint32_t source_port, uint32_t node, u
  * read it back and print the printable runs: the image itself holds few strings,
  * a crash record stands out.
  */
+/*
+ * The firmware's crash record: after it gives up (EE 3) the BHI block still
+ * accepts an image request, and what it writes into that buffer is the RAM dump
+ * that holds the assert text. Try it, then print what came back as text.
+ */
+static void
+scan_buffer_text(const uint8_t *base, unsigned limit, const char *what)
+{
+	unsigned printed = 0;
+
+	for (unsigned i = 0; i + 8 < limit && printed < 60; ) {
+		unsigned n = 0;
+		while (i + n < limit && n < 96) {
+			uint8_t c = base[i + n];
+			if (c < 0x20 || c > 0x7e) { break; }
+			n++;
+		}
+		if (n >= 8) {
+			char line[97];
+			memcpy(line, base + i, n); line[n] = 0;
+			hakiospcie_tl("QMI probe: %s text %#x: %s\n", what, i, line);
+			printed++;
+			i += n;
+		} else {
+			i++;
+		}
+	}
+	hakiospcie_tl("QMI probe: %s: %u lines of text\n", what, printed);
+}
+
+int
+hakiospcie_wifi_rddm_dump(void)
+{
+	unsigned want = 2u << 20;
+
+	if (!wifi_rddm || !dma_space.owned || !bar) { return -1; }
+	if (rd(bar, 0x128) != 3) {
+		hakiospcie_tl("QMI probe: no dump: the execution environment is %#x, not the error state\n", rd(bar, 0x128));
+		return -2;
+	}
+	if (!rddm_memory && !dma_allocate(want, true, &rddm_memory, &rddm_iova)) {
+		hakiospcie_tl("QMI probe: no memory for the crash record\n");
+		return -3;
+	}
+	rddm_size = want;
+	memset((void *)rddm_memory, 0, want);
+	dma_flush(rddm_memory, want);
+	hakiospcie_tl("QMI probe: asking for the crash record at %#llx, %u bytes (BHI %#x %#x %#x)\n",
+	    rddm_iova, want, rd(bar, 0x12c), rd(bar, 0x100), rd(bar, 0x118));
+	wr(bar + 0x12c, 0);
+	wr(bar + 0x10c, rddm_iova >> 32);
+	wr(bar + 0x108, rddm_iova);
+	wr(bar + 0x110, want);
+	/* BHICR bit 1 is the RDDM session bit in the MHI boot interface. */
+	wr(bar + 0x100, rd(bar, 0x100) | 2u);
+	wr(bar + 0x118, 1);
+	for (unsigned i = 0; i < 300; i++) {
+		if (!(rd(bar, 0x100) & 2u)) { break; }
+		pause_us(10000);
+	}
+	hakiospcie_tl("QMI probe: after the request: BHI %#x %#x %#x EE %#x\n",
+	    rd(bar, 0x12c), rd(bar, 0x100), rd(bar, 0x118), rd(bar, 0x128));
+	{
+		const uint32_t *w = (const uint32_t *)rddm_memory;
+		hakiospcie_tl("QMI probe: crash record head: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+		hakiospcie_tl("QMI probe: crash record tail: %08x %08x %08x %08x\n",
+		    w[(want >> 2) - 1], w[(want >> 2) - 2], w[(want >> 2) - 3], w[(want >> 2) - 4]);
+	}
+	scan_buffer_text((const uint8_t *)rddm_memory, want, "crash record");
+	return 0;
+}
 static void
 scan_pool_text(const char *why)
 {
@@ -3303,6 +3379,7 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_msa_ready", &wifi_msa_ready, sizeof(wifi_msa_ready));
     PE_parse_boot_argn("wifi_msa_post", &wifi_msa_post, sizeof(wifi_msa_post));
     PE_parse_boot_argn("wifi_scan_kb", &wifi_scan_kb, sizeof(wifi_scan_kb));
+    PE_parse_boot_argn("wifi_rddm", &wifi_rddm, sizeof(wifi_rddm));
 	PE_parse_boot_argn("wifi_msa_first", &wifi_msa_first, sizeof(wifi_msa_first));
 	PE_parse_boot_argn("wifi_msa_info", &wifi_msa_info, sizeof(wifi_msa_info));
 	PE_parse_boot_argn("wifi_cal_report", &wifi_cal_report, sizeof(wifi_cal_report));
@@ -4529,6 +4606,7 @@ scan_radio_words(unsigned limit)
 void
 hakiospcie_wifi_dump_fault(const char *why)
 {
+	if (rd(bar, 0x128) == 3) { hakiospcie_wifi_rddm_dump(); }
 	scan_pool_text(why);
     if (!dma_space.owned) {
         return;
