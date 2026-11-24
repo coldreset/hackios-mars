@@ -34,6 +34,7 @@ bool hakios_qrtr_attach(int (*send)(const void *, unsigned));
 void hakios_qrtr_deliver(const void *packet, unsigned length);
 void hakios_qrtr_poll(void);
 void hakios_qrtr_detach(void);
+static int (*qrtr_send_saved)(const void *, unsigned);
 int  hakiospcie_lx_os_thread(const char *name, void (*function)(void *), void *argument);
 
 void hakiospcie_lx_os_wakeup(const void *address);
@@ -92,6 +93,8 @@ static unsigned wifi_cal_first;
 static unsigned wifi_cal_delay;
 static unsigned wifi_rereg_delay;
 static unsigned wifi_full_restart;
+static unsigned restart_keep;
+static unsigned wifi_boot2_wait;
 static unsigned wifi_relaunch;
 static unsigned wifi_keep_pool;
 static unsigned wifi_rail_cycle;  /* drop the WLAN rails for a real power cycle */   /* MHICTRL 0x402 relaunch instead of PERST */
@@ -902,13 +905,13 @@ static void dma_restore(void) {
         hakiospcie_tl("wifi-pcie: DMA context/stream release %s; translation registers restored after endpoint reset\n", restored ? "verified" : "failed");
         if (!restored) { dma_space.retain_pages = true; return; }
     }
-    if (dma_space.control && !wifi_full_restart) { ml_io_unmap(dma_space.control, PAGE_SIZE); dma_space.control = 0; }
+    if (dma_space.control && !(wifi_full_restart || restart_keep)) { ml_io_unmap(dma_space.control, PAGE_SIZE); dma_space.control = 0; }
     while (dma_space.allocation_count) {
         unsigned n = --dma_space.allocation_count;
         if (dma_space.allocations[n].uncached) { ml_io_unmap(dma_space.allocations[n].uncached, dma_space.allocations[n].size); }
         kmem_free(kernel_map, dma_space.allocations[n].cached, dma_space.allocations[n].size);
     }
-    if (dma_space.extra && !wifi_full_restart) {
+    if (dma_space.extra && !(wifi_full_restart || restart_keep)) {
         kmem_free(kernel_map, dma_space.extra, round_page(WIFI_MHI_SIZE)); dma_space.extra = 0;
     } else if (dma_space.extra) {
         hakiospcie_tl("wifi-pcie: MHI arena kept for the re-attach at %#llx\n", kvtophys(dma_space.extra));
@@ -1527,7 +1530,12 @@ static bool ipcr_send_parts(const void *head, unsigned head_length, const void *
     unsigned body_length, unsigned length) {
     unsigned next = hakiospcie_mhi_next(ipcr.tx_write, 32);
     if (!ipcr.channels || !length || length > MHI_IPCR_MTU || length < head_length + body_length ||
-        next == ipcr.tx_read) { return false; }
+        next == ipcr.tx_read) {
+        hakiospcie_tl("wifi-pcie: send_parts refused: channels %d len %u mtu %u tx_write %u tx_read %u next %u extra %#llx\n",
+            ipcr.channels ? 1 : 0, length, (unsigned)MHI_IPCR_MTU, ipcr.tx_write, ipcr.tx_read, next,
+            (unsigned long long)kvtophys(dma_space.extra));
+        return false;
+    }
     unsigned index = ipcr.tx_write;
     vm_offset_t buffer = dma_space.extra + MHI_IPCR_TX + index * MHI_IPCR_MTU;
     memcpy((void *)buffer, head, head_length);
@@ -3010,6 +3018,7 @@ hakios_qmi_full_restart_wanted(void)
 int
 hakios_qmi_full_restart(void)
 {
+    restart_keep = 1;
     if (!dma_space.owned) { return 0; }
     if (wifi_relaunch) {
         /* The vendor stack never touches PERST between its two firmware boots:
@@ -3076,7 +3085,12 @@ hakios_qmi_full_restart(void)
     wifi_forced_relink = 0;
     hakiospcie_tl("QMI probe: the cold re-attach came back %u\n", up);
     if (!up) { return 0; }
+    restart_keep = 0;
 after_power:
+/* the second boot must not inherit the first session's cursors */
+memset(&ipcr, 0, sizeof(ipcr));
+hakiospcie_tl("wifi-pcie: ipcr state cleared for the second boot\n");
+
     /* a freshly powered endpoint is at EE 0; the 512 KB BHI prefix is what
      * moves it to EE 1 (SBL), which mhi_ready() insists on */
     /* stage 16's guard probe leaves a deliberate translation fault recorded
@@ -3141,6 +3155,11 @@ after_power:
     if (!reattached) {
         hakiospcie_tl("QMI probe: the firmware load or the IPCR handshake failed\n");
         return 0;
+    }
+    /* The stop path detaches the QRTR router and the QMI transport; the second
+     * boot needs them back before anything can be sent. */
+    if (qrtr_send_saved != NULL && hakios_qrtr_attach(qrtr_send_saved)) {
+        hakiospcie_tl("wifi-pcie: the QRTR router is attached again for the second boot\n");
     }
     hakiospcie_tl("QMI probe: the station is up again: EE %#x WLFW %u rx %u\n",
         rd(bar, 0x128), ipcr.service_port != 0, ipcr.rx_packets);
@@ -3230,6 +3249,17 @@ static bool mhi_probe(unsigned step) {
     if (step == 18) { return true; }
     if (!mhi_full_firmware()) { return false; }
     if (step == 19) { return true; }
+    if (wifi_boot2_wait) {
+        unsigned waited = 0;
+        while (waited <= wifi_boot2_wait) {
+            hakiospcie_tl("wifi-pcie: second boot settle +%u ms: EE %#x MHI %#x BHIE %#x\n",
+                waited, rd(bar, 0x128), rd(bar, 0x48), rd(bar, 0x224));
+            if ((rd(bar, 0x128) & 0x3fu) != 2u) { break; }
+            hakios_qmi_pause(100);
+            waited += 100;
+        }
+    }
+
     if (!ipcr_probe(step)) { return false; }
     return step < 22 || driver_probe();
 }
@@ -3477,6 +3507,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_feature_list", &wifi_feature_list, sizeof(wifi_feature_list));
     PE_parse_boot_argn("wifi_mode_nowait", &wifi_mode_nowait, sizeof(wifi_mode_nowait));
     PE_parse_boot_argn("wifi_cal_first", &wifi_cal_first, sizeof(wifi_cal_first));
+    PE_parse_boot_argn("wifi_boot2_wait", &wifi_boot2_wait, sizeof(wifi_boot2_wait));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
 	PE_parse_boot_argn("wifi_full_restart", &wifi_full_restart, sizeof(wifi_full_restart));
@@ -3971,6 +4002,8 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 	struct qrtr_port *mine = (struct qrtr_port *)port;
 
 	if (mine == NULL || qrtr_send_raw == NULL || length == 0 || length > MHI_IPCR_MTU) {
+		hakiospcie_tl("wifi-pcie: qrtr_send refused after the re-attach: mine %p raw %p len %u mtu %u\n",
+		    (void *)mine, (void *)qrtr_send_raw, (unsigned)length, (unsigned)MHI_IPCR_MTU);
 		return -EINVAL;
 	}
 	if (wifi_tlv_report && length >= 7 &&
@@ -4561,6 +4594,7 @@ bool
 hakios_qrtr_attach(int (*send)(const void *, unsigned))
 {
 	qrtr_send_raw = send;
+	qrtr_send_saved = send;
 	hakios_qmi_set_transport(&qrtr_ops);
 	hakiospcie_tl("wifi-pcie: the QRTR router is up (one node of our own, ports 0x%x and up)\n", qrtr_next_port);
 	return true;
