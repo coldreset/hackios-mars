@@ -93,6 +93,7 @@ static unsigned wifi_cal_delay;
 static unsigned wifi_rereg_delay;
 static unsigned wifi_full_restart;
 static unsigned wifi_relaunch;
+static unsigned wifi_keep_pool;
 static unsigned wifi_rail_cycle;  /* drop the WLAN rails for a real power cycle */   /* MHICTRL 0x402 relaunch instead of PERST */
 static unsigned wifi_pool_zero;  /* zero the firmware DDR windows before the second boot */
 static unsigned wifi_mission_reinit;
@@ -457,6 +458,71 @@ void hakiospcie_wifi_quiesce(void) {
     __asm__ volatile("dsb sy" ::: "memory");
     hakiospcie_tl("wifi-pcie: emergency endpoint reset; DMA pages retained; Android reboot required\n");
 }
+
+/* ---- the firmware's own milestones, kept for the end of the run ---------------------------------- */
+
+#define HAKIOS_STEPS 8
+
+static struct {
+	int ret;
+	unsigned ee;
+	unsigned long long ms;
+	bool valid;
+} qmi_steps[HAKIOS_STEPS];
+
+static unsigned qmi_cal_done_frames;
+
+unsigned
+hakios_qmi_cal_done_frames(void)
+{
+	return (qmi_cal_done_frames);
+}
+
+unsigned
+hakios_qmi_keep_pool(void)
+{
+	return (radio_pool_iova != 0 && wifi_keep_pool != 0);
+}
+
+unsigned
+hakios_qmi_ee(void)
+{
+	if (bar == 0) {
+		return (0xffffffffu);
+	}
+	return ((unsigned)(rd(bar, 0x128) & 0x3fu));
+}
+
+void
+hakios_qmi_step(int idx, int ret)
+{
+	uint64_t ns;
+
+	if (idx < 0 || idx >= HAKIOS_STEPS) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	qmi_steps[idx].ret = ret;
+	qmi_steps[idx].ee = hakios_qmi_ee();
+	qmi_steps[idx].ms = ns / 1000000ull;
+	qmi_steps[idx].valid = true;
+}
+
+void
+hakios_qmi_step_dump(void)
+{
+	int i;
+
+	for (i = 0; i < HAKIOS_STEPS; i++) {
+		if (!qmi_steps[i].valid) {
+			continue;
+		}
+		hakiospcie_tl("QMI probe: dp step %d ret %d EE %#x at %llu ms\n",
+		    i, qmi_steps[i].ret, qmi_steps[i].ee, qmi_steps[i].ms);
+	}
+	hakiospcie_tl("QMI probe: dp end EE %#x\n", hakios_qmi_ee());
+}
+
 void hakiospcie_wifi_stop(void) {
     driver_quiesce();
     if (!saved_count && !parf_count && !perst_saved) { return; }
@@ -1491,6 +1557,11 @@ hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node
 		0x01, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
 		0x10, 0x04, 0x00, 0xff, 0xff, 0xff, 0x7f };
 
+	if (length >= 7 && qmi[0] == 4 && qmi[3] == 0x3e) {
+		qmi_cal_done_frames++;
+		hakiospcie_tl("QMI probe: the firmware reports CAL DONE (%u so far)\n",
+		    qmi_cal_done_frames);
+	}
 	if (wifi_cal_download) {
 		hakiospcie_tl("QMI probe: cal triage len %u type %u id %#x port %#x node %#x done %d\n",
 		    length, length > 0 ? qmi[0] : 0u,
@@ -2957,6 +3028,10 @@ hakios_qmi_full_restart(void)
             rd(bar, 0x38), rd(bar, 0x48), rd(bar, 0x128), rd(bar, 0x100));
         goto after_power;
     }
+    if (wifi_keep_pool) {
+        dma_space.retain_pages = true;
+        hakiospcie_tl("QMI probe: the pool and its two windows are kept across the re-attach\n");
+    }
     hakiospcie_tl("QMI probe: taking the station down for a cold re-attach\n");
     hakiospcie_wifi_stop();
     /* The SoC core is not power cycled by PERST. WLAN_EN on GPIO 64 is what
@@ -3011,11 +3086,17 @@ after_power:
     /* The stop freed every DMA allocation, the 44 MB radio pool included, so
      * the firmware's DDR windows are unmapped and the pool pointer dangles.
      * Give the second boot its own fresh pool at the same two windows. */
-    radio_pool_size = 0; mem_host_ready = 0;
-    radio_pool_memory = 0; radio_pool_iova = 0;
-    bool windows = radio_windows_prepare();
-    hakiospcie_tl("QMI probe: the radio windows after the re-attach: %s\n",
-        windows ? "fresh" : "failed");
+    bool windows = true;
+    if (wifi_keep_pool) {
+        hakiospcie_tl("QMI probe: the radio windows after the re-attach: kept at %#llx\n",
+            (unsigned long long)radio_pool_iova);
+    } else {
+        radio_pool_size = 0; mem_host_ready = 0;
+        radio_pool_memory = 0; radio_pool_iova = 0;
+        windows = radio_windows_prepare();
+        hakiospcie_tl("QMI probe: the radio windows after the re-attach: %s\n",
+            windows ? "fresh" : "failed");
+    }
     if (dma_space.extra) {
         memset((void *)dma_space.extra, 0, WIFI_MHI_SIZE);
         dma_flush(dma_space.extra, WIFI_MHI_SIZE);
@@ -3386,6 +3467,7 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
 	PE_parse_boot_argn("wifi_full_restart", &wifi_full_restart, sizeof(wifi_full_restart));
     PE_parse_boot_argn("wifi_relaunch", &wifi_relaunch, sizeof(wifi_relaunch));
+    PE_parse_boot_argn("wifi_keep_pool", &wifi_keep_pool, sizeof(wifi_keep_pool));
     PE_parse_boot_argn("wifi_rail_cycle", &wifi_rail_cycle, sizeof(wifi_rail_cycle));
 	PE_parse_boot_argn("wifi_pool_zero", &wifi_pool_zero, sizeof(wifi_pool_zero));
 	PE_parse_boot_argn("wifi_mission_reinit", &wifi_mission_reinit, sizeof(wifi_mission_reinit));
@@ -3466,6 +3548,7 @@ void hakiospcie_wifi_init(void) {
         hakiospcie_tl("wifi-pcie: stage %u %s; networking not yet verified\n", mode, ok ? "passed" : "failed");
 	hakiospcie_tl("QMI probe: vendor four record: cal %d calibration download %d ini %d cfg %d mission %d\n",
 	    vs4[0], vs4[1], vs4[2], vs4[3], vs4[4]);
+	hakios_qmi_step_dump();
         if (!ok && mem_host_ready && mem_host_memory[0]) {
             /* The heap was handed over, so name the two windows rather than read
                them: a read through an uncached alias of live device memory is the

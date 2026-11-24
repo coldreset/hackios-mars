@@ -16,3 +16,10 @@ void *hakiospcie_wifi_driver_bar(void);
 uint32_t hakiospcie_wifi_register_read(uint32_t offset);
 void hakiospcie_wifi_register_write(uint32_t offset, uint32_t value);
 #endif
+
+unsigned hakios_qmi_ee(void);
+void hakios_qmi_step(int idx, int ret);
+void hakios_qmi_step_dump(void);
+
+unsigned hakios_qmi_cal_done_frames(void);
+unsigned hakios_qmi_keep_pool(void);
