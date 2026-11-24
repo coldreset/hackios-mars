@@ -99,6 +99,7 @@ static unsigned restart_keep;
 static unsigned wifi_boot2_wait;
 static unsigned wifi_boot2_bare;
 static unsigned wifi_vendor_windows;
+static unsigned wifi_cal_restore;
 static unsigned wifi_relaunch;
 static unsigned wifi_keep_pool;
 static unsigned wifi_rail_cycle;  /* drop the WLAN rails for a real power cycle */   /* MHICTRL 0x402 relaunch instead of PERST */
@@ -1585,6 +1586,70 @@ static bool ipcr_send(const void *packet, unsigned length) {
  * ath11k never sends them, so do it here, once, when the mission reply lands.
  */
 static bool ipcr_qrtr_send(uint32_t type, uint32_t source_port, uint32_t node, uint32_t port, const void *payload, unsigned size);
+
+/* HAKIOS: the calibration data the firmware writes into its second DDR window.
+ * The vendor keeps that window at the same address across its power cycle, so
+ * its firmware finds its calibration again on the second boot.  Copy it aside
+ * when the firmware reports CAL DONE and put it back into the fresh pool just
+ * before the mission request. */
+static vm_offset_t cal_snapshot;
+static unsigned cal_snapshot_state;
+
+static vm_offset_t
+radio_pool_kva(void)
+{
+	unsigned i;
+
+	for (i = 0; i < dma_space.allocation_count; i++) {
+		if (radio_pool_iova && dma_space.allocations[i].iova == radio_pool_iova) {
+			return dma_space.allocations[i].cached;
+		}
+	}
+	return 0;
+}
+
+static void
+cal_snapshot_take(void)
+{
+	vm_offset_t kva;
+
+	if (cal_snapshot_state || !wifi_cal_restore || !radio_pool_iova ||
+	    radio_pool_size < (unsigned)(8388608 + 3801088)) {
+		return;
+	}
+	kva = radio_pool_kva();
+	if (!kva) {
+		return;
+	}
+	if (kmem_alloc(kernel_map, &cal_snapshot, 3801088, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		hakiospcie_tl("QMI probe: the calibration window could not be copied aside\n");
+		cal_snapshot_state = 2;
+		return;
+	}
+	memcpy((void *)cal_snapshot, (void *)(kva + 8388608), 3801088);
+	cal_snapshot_state = 1;
+	hakiospcie_tl("QMI probe: the calibration window is copied aside (3801088 bytes)\n", 3801088);
+}
+
+bool
+hakios_qmi_cal_restore(void)
+{
+	vm_offset_t kva;
+
+	if (cal_snapshot_state != 1 || !radio_pool_iova ||
+	    radio_pool_size < (unsigned)(8388608 + 3801088)) {
+		return false;
+	}
+	kva = radio_pool_kva();
+	if (!kva) {
+		return false;
+	}
+	memcpy((void *)(kva + 8388608), (void *)cal_snapshot, 3801088);
+	dma_flush(kva, 3801088);
+	hakiospcie_tl("QMI probe: the calibration window is put back before the mission request\n");
+	return true;
+}
+
 void
 hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node, unsigned port)
 {
@@ -1595,6 +1660,7 @@ hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node
 		0x10, 0x04, 0x00, 0xff, 0xff, 0xff, 0x7f };
 
 	if (length >= 7 && qmi[0] == 4 && qmi[3] == 0x3e) {
+		cal_snapshot_take();
 		qmi_cal_done_frames++;
 		hakiospcie_tl("QMI probe: the firmware reports CAL DONE (%u so far)\n",
 		    qmi_cal_done_frames);
@@ -3564,6 +3630,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_boot2_wait", &wifi_boot2_wait, sizeof(wifi_boot2_wait));
     PE_parse_boot_argn("wifi_boot2_bare", &wifi_boot2_bare, sizeof(wifi_boot2_bare));
     PE_parse_boot_argn("wifi_vendor_windows", &wifi_vendor_windows, sizeof(wifi_vendor_windows));
+    PE_parse_boot_argn("wifi_cal_restore", &wifi_cal_restore, sizeof(wifi_cal_restore));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
 	PE_parse_boot_argn("wifi_full_restart", &wifi_full_restart, sizeof(wifi_full_restart));
