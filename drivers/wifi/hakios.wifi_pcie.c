@@ -482,6 +482,8 @@ static struct {
 
 static unsigned qmi_cal_done_frames;
 static unsigned qmi_fw_ready_frames;
+static uint16_t cfg_rd_pairs[48];
+static unsigned cfg_rd_count;
 
 unsigned
 hakios_qmi_cal_done_frames(void)
@@ -541,6 +543,47 @@ hakios_qmi_step(int idx, int ret)
 	qmi_steps[idx].ee = hakios_qmi_ee();
 	qmi_steps[idx].ms = ns / 1000000ull;
 	qmi_steps[idx].valid = true;
+}
+
+void
+hakios_qmi_ce_survey(void)
+{
+	unsigned p;
+
+	for (p = 0; p < 12; p++) {
+		unsigned long base = 0x1b80000ul + p * 0x2000ul;
+		uint32_t sl = hakiospcie_wifi_register_read(base + 0x00ul);
+		uint32_t sh = hakiospcie_wifi_register_read(base + 0x04ul);
+		uint32_t si = hakiospcie_wifi_register_read(base + 0x08ul);
+		uint32_t dl = hakiospcie_wifi_register_read(base + 0x400ul);
+		uint32_t dh = hakiospcie_wifi_register_read(base + 0x404ul);
+		uint32_t di = hakiospcie_wifi_register_read(base + 0x408ul);
+
+		if (!sl && !sh && !dl && !dh && !si && !di) {
+			continue;
+		}
+		hakiospcie_tl("QMI probe: ce survey pipe %u src %#x%08x hp %u tp %u dst %#x%08x dhp %u dtp %u\n",
+		    p, sh, sl, si & 0xffffu, (si >> 16) & 0xffffu,
+		    dh, dl, di & 0xffffu, (di >> 16) & 0xffffu);
+	}
+}
+
+void
+hakios_qmi_cfg_dump(void)
+{
+	unsigned i, at = 0;
+	char line[160];
+
+	if (!cfg_rd_count) {
+		return;
+	}
+	for (i = 0; i < cfg_rd_count; i++) {
+		at += snprintf(line + at, sizeof(line) - at, "%u ", (unsigned)cfg_rd_pairs[i]);
+		if (at > 120 || i + 1 == cfg_rd_count) {
+			hakiospcie_tl("QMI probe: cfg 0x14 ids (%u): %s\n", cfg_rd_count, line);
+			at = 0;
+		}
+	}
 }
 
 void
@@ -3812,6 +3855,8 @@ void hakiospcie_wifi_init(void) {
 	hakiospcie_tl("QMI probe: vendor four record: cal %d calibration download %d ini %d cfg %d mission %d\n",
 	    vs4[0], vs4[1], vs4[2], vs4[3], vs4[4]);
 	hakios_qmi_step_dump();
+	hakios_qmi_cfg_dump();
+	hakios_qmi_ce_survey();
         if (!ok && mem_host_ready && mem_host_memory[0]) {
             /* The heap was handed over, so name the two windows rather than read
                them: a read through an uncached alias of live device memory is the
@@ -4249,6 +4294,10 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 					const uint8_t *e = in + at + 4 + 4 * i;
 					hakiospcie_tl("QMI probe: cfg %#x entry %u id %u addr %#x\n",
 					    tag, i, e[0] | (e[1] << 8), e[2] | (e[3] << 8));
+					if (tag == 0x14 && cfg_rd_count < 48) {
+						cfg_rd_pairs[cfg_rd_count++] = (uint16_t)
+						    ((e[0] | (e[1] << 8)) << 0);
+					}
 				}
 			}
 			at += 3 + len;
