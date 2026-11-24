@@ -104,7 +104,17 @@ static unsigned wifi_wmi_init_first;
 static unsigned wifi_wmi_nowait;
 static unsigned wifi_relink;	/* allow the PCIe root to be re-initialised */
 static unsigned wifi_forced_relink;	/* let the re-download raise PERST */
-static unsigned wifi_m3_at;	/* where in the radio pool the M3 image goes */	/* ask for the wlan mode after the copy engines */
+static unsigned wifi_m3_at;
+static int vs4[5] = { -999, -999, -999, -999, -999 };
+
+void hakios_qmi_vs4_record(int cal, int cdl, int ini, int cfg, int mission)
+{
+	vs4[0] = cal;
+	vs4[1] = cdl;
+	vs4[2] = ini;
+	vs4[3] = cfg;
+	vs4[4] = mission;
+}	/* where in the radio pool the M3 image goes */	/* ask for the wlan mode after the copy engines */
 static unsigned wifi_bdf_elf;
 static unsigned wifi_skip_bdf;
 /* wifi_a24: also write the original board's 0xfd100000 into MHI register 0xa24 */
@@ -3454,6 +3464,8 @@ void hakiospcie_wifi_init(void) {
     if (ok && mode >= 2) {
         ok = power_root(mode);
         hakiospcie_tl("wifi-pcie: stage %u %s; networking not yet verified\n", mode, ok ? "passed" : "failed");
+	hakiospcie_tl("QMI probe: vendor four record: cal %d calibration download %d ini %d cfg %d mission %d\n",
+	    vs4[0], vs4[1], vs4[2], vs4[3], vs4[4]);
         if (!ok && mem_host_ready && mem_host_memory[0]) {
             /* The heap was handed over, so name the two windows rather than read
                them: a read through an uncached alias of live device memory is the

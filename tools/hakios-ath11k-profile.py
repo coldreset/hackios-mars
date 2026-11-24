@@ -13,7 +13,7 @@ import shutil
 import sys
 
 HASHES = {
-    'core.c': '004ebdc021221584d95d647142708361936d175f121155cac757463cb399e47f',
+    'core.c': '5e542b19baed2f9bb39f93a34d3cab0dcd93685a4a56c833a2ba0c34bb9b21da',
     'core.h': '8e284199835898c9405a904ac25e0b90c946a8748f8e0fb23d19c5e22658e86a',
     'ce.c': 'e2a766f47c74ebbcfeea1f766397bf8871c9e0b2678a6c5acfc7328b6947edfb',
     'ce.h': 'b46cc3e5f9bce723b8f500a97dd93ddb2d156a8b6a2dded1bdb45b936929ef9d',
