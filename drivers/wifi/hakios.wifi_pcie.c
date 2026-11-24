@@ -492,10 +492,10 @@ hakios_qmi_keep_pool(void)
 	return (radio_pool_iova != 0 && wifi_keep_pool != 0);
 }
 
-bool
+unsigned
 hakios_qmi_boot2_bare(void)
 {
-    return wifi_boot2_bare != 0;
+    return wifi_boot2_bare;
 }
 
 unsigned
