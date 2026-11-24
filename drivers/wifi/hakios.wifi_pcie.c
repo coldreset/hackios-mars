@@ -97,6 +97,7 @@ static unsigned wifi_rereg_delay;
 static unsigned wifi_full_restart;
 static unsigned restart_keep;
 static unsigned wifi_boot2_wait;
+static unsigned wifi_vendor_windows;
 static unsigned wifi_relaunch;
 static unsigned wifi_keep_pool;
 static unsigned wifi_rail_cycle;  /* drop the WLAN rails for a real power cycle */   /* MHICTRL 0x402 relaunch instead of PERST */
@@ -1976,6 +1977,9 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
             hakiospcie_tl("wifi-pcie: WLFW firmware memory ready indication\n");
         }
     }
+    /* The worker that normally routes packets is gone after a cold re-attach;
+     * hand the frame to the router here so the QMI session sees it. */
+    hakios_qrtr_deliver(data, size);
     return true;
 }
 static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointer, unsigned length) {
@@ -2778,7 +2782,9 @@ static bool radio_windows_prepare(void) {
     static const unsigned size[2] = { 6160384u, 3801088u };
     bool all = false;
     if (!radio_pool_size &&
-        !dma_allocate(46137344u, true, &radio_pool_memory, &radio_pool_iova)) {
+        !(wifi_vendor_windows ?
+          dma_allocate_at(46137344u, true, 0xa1000000ull, &radio_pool_memory, &radio_pool_iova) :
+          dma_allocate(46137344u, true, &radio_pool_memory, &radio_pool_iova))) {
         hakiospcie_tl("QMI probe: the radio window could not be had\n");
     } else {
         if (!radio_pool_size) { radio_pool_size = 46137344u; }
@@ -3540,6 +3546,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_mode_nowait", &wifi_mode_nowait, sizeof(wifi_mode_nowait));
     PE_parse_boot_argn("wifi_cal_first", &wifi_cal_first, sizeof(wifi_cal_first));
     PE_parse_boot_argn("wifi_boot2_wait", &wifi_boot2_wait, sizeof(wifi_boot2_wait));
+    PE_parse_boot_argn("wifi_vendor_windows", &wifi_vendor_windows, sizeof(wifi_vendor_windows));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
 	PE_parse_boot_argn("wifi_full_restart", &wifi_full_restart, sizeof(wifi_full_restart));
