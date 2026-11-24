@@ -1191,6 +1191,8 @@ static bool dma_prepare(bool extended) {
         if (!used[i] && !(rd(cb, 0) & 1) && !(rd(cb, 0x58) & WIFI_FSR_FAULT)) { dma_space.context = i; dma_space.cb = cb; break; }
     }
     if (collision || dma_space.match == matches || dma_space.context == contexts) {
+        hakiospcie_tl("wifi-pcie: SMMU claim refused: collision %d match %u/%u context %u/%u s2contexts %u\n",
+            (int)collision, dma_space.match, matches, dma_space.context, contexts, s2contexts);
         lck_mtx_unlock(&hakios_smmu_lock); return false;
     }
     unsigned match = dma_space.match, context = dma_space.context;
