@@ -1866,8 +1866,10 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
     } else { hakiospcie_tl("wifi-pcie: IPCR packet has unsupported QRTR version/length\n"); return false; }
     if (offset > size || !header.size || header.size > size - offset) { return false; }
     ipcr.rx_packets++;
-    if (ipcr.rx_packets <= 20) {
-        hakiospcie_tl("wifi-pcie: QRTR packet type %u payload %u bytes\n", header.type, header.size);
+    if (ipcr.rx_packets <= 40) {
+        hakiospcie_tl("wifi-pcie: QRTR packet type %u payload %u bytes from node %u port %#x to node %u port %#x\n",
+            header.type, header.size, header.source_node, header.source_port,
+            header.dest_node, header.dest_port);
     }
     if (wifi_qrtr_resume && header.type == 1 && header.dest_port != QRTR_CONTROL_PORT) {
         struct hakiospcie_qrtr_control grant = {7, {header.source_node, header.source_port, 0, 0}};
@@ -1901,8 +1903,16 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
                 }
             }
         }
-    } else if (header.type == 1 && header.dest_port == 0x4000 &&
-        header.source_node == ipcr.service_node && header.source_port == ipcr.service_port) {
+    } else if (header.type == 1 && (header.dest_port == 0x4000 ||
+        header.dest_port == 0x4100)) {
+        /* The radio re-announces its ports on every boot; follow the address its
+         * answers actually come from instead of dropping the frame. */
+        if (header.source_node != ipcr.service_node || header.source_port != ipcr.service_port) {
+            hakiospcie_tl("wifi-pcie: QMI reply from node %u port %#x (adopted; was node %u port %#x)\n",
+                header.source_node, header.source_port, ipcr.service_node, ipcr.service_port);
+            ipcr.service_node = header.source_node;
+            ipcr.service_port = header.source_port;
+        }
         const uint8_t *qmi = data + offset;
         if (header.size < 7) { return false; }
         unsigned transaction = qmi[1] | (qmi[2] << 8), message = qmi[3] | (qmi[4] << 8);
@@ -2718,6 +2728,10 @@ static void driver_worker(void *unused) {
 }
 static void driver_quiesce(void) {
     if (driver_runtime.called) { hakios_lx_stop(); driver_runtime.called = false; }
+    /* the worker is gone once the lx runtime stops; say so, otherwise a */
+    /* cold re-attach believes it is still pumping the event ring. */
+    driver_runtime.wanted = false;
+    driver_runtime.running = false;
     driver_runtime.wanted = false;
     hakiospcie_lx_os_wakeup(&driver_runtime.wanted);
     for (unsigned n = 0; driver_runtime.running && n < 2000; n++) { driver_wait(); }
@@ -3159,7 +3173,8 @@ hakiospcie_tl("wifi-pcie: ipcr state cleared for the second boot\n");
         hakiospcie_tl("QMI probe: the firmware load or the IPCR handshake failed\n");
         return 0;
     }
-    if (!driver_runtime.running) {
+    /* start a pump thread unconditionally: the teardown leaves the flag set. */
+    {
         driver_runtime.wanted = true;
         driver_runtime.failed = false;
         driver_runtime.running = true;
