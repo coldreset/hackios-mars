@@ -3235,6 +3235,7 @@ static bool mhi_probe(unsigned step) {
 }
 
 static bool power_root(unsigned step) {
+    printf("wifi-pcie: POWERROOT step %u forced %u\n", step, wifi_forced_relink);
     /* Do not reset a root complex inherited in use, unless a warm restart
      * after the calibration off asked for exactly that. */
     if (!(rd(gcc, 0x6b024) & (1u << 31)) && !wifi_forced_relink) {
@@ -3416,10 +3417,14 @@ static bool power_root(unsigned step) {
     hakiospcie_tl("wifi-pcie: stage 13 SMMU survey complete; %u/%u matches used, %u cover endpoint; SMMU writes=0\n", valid, matches, covering);
     if (step == 13) { return true; }
     if (covering || !route_endpoint()) { return false; }
+    hakiospcie_tl("wifi-pcie: power_root step %u at the SMMU decision (covering %u)\n", step, covering);
     if (step == 14) { return true; }
     /* a re-attach needs the extended (MHI arena + uncached control alias) DMA
      * setup even though it stops at stage 15, because the stop released it */
-    if (!dma_prepare(step >= 18 || wifi_forced_relink != 0)) { return false; }
+    bool dma_ok = dma_prepare(step >= 18 || wifi_forced_relink != 0);
+    hakiospcie_tl("wifi-pcie: power_root step %u dma_prepare %d (extended %d)\n",
+        step, (int)dma_ok, (int)(step >= 18 || wifi_forced_relink != 0));
+    if (!dma_ok) { return false; }
     if (step == 15) { return true; }
     if (step == 16) { return dma_fault_probe(); }
     if (!firmware_probe()) { return false; }
