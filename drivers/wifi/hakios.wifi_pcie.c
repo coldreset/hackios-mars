@@ -118,6 +118,8 @@ static unsigned wifi_relink;	/* allow the PCIe root to be re-initialised */
 static unsigned wifi_forced_relink;	/* let the re-download raise PERST */
 static unsigned wifi_m3_at;
 static unsigned wifi_ceq40;
+static unsigned wifi_mac_cal;
+static unsigned mac_cal_done;
 static int vs4[5] = { -999, -999, -999, -999, -999 };
 
 void hakios_qmi_vs4_record(int cal, int cdl, int ini, int cfg, int mission)
@@ -1756,6 +1758,20 @@ hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node
 		    qmi_cal_done_frames);
 	}
 
+	if (wifi_mac_cal && !mac_cal_done && length >= 7 && qmi[0] == 2 &&
+	    qmi[3] == 0x22 && port != 0) {
+		static const uint8_t mac[16] = { 0x00, 0x40, 0x00, 0x33, 0x00, 0x09, 0x00,
+			0x10, 0x06, 0x00, 0x8c, 0xaa, 0xce, 0xb0, 0x93, 0x1c };
+		mac_cal_done = 1;
+		hakios_qmi_step(32, 1);
+		if (ipcr.channels &&
+		    ipcr_qrtr_send(1, last_qmi_port ? last_qmi_port : 0x4000, node, port,
+			mac, sizeof(mac))) {
+			hakiospcie_tl("QMI probe: the mac address request went out right after the calibration answer\n");
+		} else {
+			hakiospcie_tl("QMI probe: the mac address request did not leave\n");
+		}
+	}
 	if (wifi_msa_try && length >= 7 && qmi[0] == 2 && qmi[3] == 0x34 && !msa_try_done) {
 		static const uint8_t msa_info[25] = {
 			0x00, 0x19, 0x00, 0x2d, 0x00, 0x12, 0x00,
@@ -3793,6 +3809,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_off_before", &wifi_off_before, sizeof(wifi_off_before));
     PE_parse_boot_argn("wifi_mission_retry", &wifi_mission_retry, sizeof(wifi_mission_retry));
     PE_parse_boot_argn("wifi_ceq40", &wifi_ceq40, sizeof(wifi_ceq40));
+    PE_parse_boot_argn("wifi_mac_cal", &wifi_mac_cal, sizeof(wifi_mac_cal));
     PE_parse_boot_argn("wifi_boot2_cal", &wifi_boot2_cal, sizeof(wifi_boot2_cal));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
