@@ -1104,19 +1104,26 @@ static void dma_low_probe(void) {
 
 static bool dma_prepare(bool extended) {
     dma_low_probe();
-    if ((rd(config, 4) | rd(dbi, 4)) & 4) { return false; }
+    if ((rd(config, 4) | rd(dbi, 4)) & 4) {
+        hakiospcie_tl("wifi-pcie: dma_prepare refused: bus master %#x/%#x\n", rd(config, 4), rd(dbi, 4));
+        return false; }
     dma_space.mmio = ml_io_map_unmappable(0x15000000, 0x100000, VM_WIMG_IO);
-    if (!dma_space.mmio) { return false; }
+    if (!dma_space.mmio) { hakiospcie_tl("wifi-pcie: dma_prepare refused: no SMMU mapping\n"); return false; }
     uint32_t scr = rd(dma_space.mmio, 0), id0 = rd(dma_space.mmio, 0x20), id1 = rd(dma_space.mmio, 0x24);
     unsigned matches = id0 & 255, contexts = id1 & 255, s2contexts = (id1 >> 16) & 255;
     /* This probe supports only the exact MMU-500 register geometry observed. */
     if ((scr & 9) || !(scr & (1u << 10)) || !(id0 & (1u << 30)) ||
         (id1 & 0xf0000000u) != 0x60000000u || matches > 255 || !matches || contexts > 128 || !contexts ||
-        rd(dma_space.mmio, 0x48)) { return false; }
+        rd(dma_space.mmio, 0x48)) {
+        hakiospcie_tl("wifi-pcie: dma_prepare refused: geometry scr %#x id0 %#x id1 %#x gfsr %#x\n",
+            scr, id0, id1, rd(dma_space.mmio, 0x48));
+        return false; }
     if (kmem_alloc(kernel_map, &dma_space.tables, round_page(WIFI_TABLE_SIZE), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
         VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
         kmem_alloc(kernel_map, &dma_space.data, round_page(WIFI_DMA_SIZE), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
-        VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) { return false; }
+        VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+        hakiospcie_tl("wifi-pcie: dma_prepare refused: tables %#lx data %#lx\n", (unsigned long)dma_space.tables, (unsigned long)dma_space.data);
+        return false; }
     uint64_t *l1 = (void *)dma_space.tables, *l2 = (void *)(dma_space.tables + 4096), *l3 = (void *)(dma_space.tables + 8192);
     dma_space.leaf_next = WIFI_LEAF_FIRST;
     l1[WIFI_L2_HIGH_GB] = kvtophys((vm_offset_t)(dma_space.tables + WIFI_L2_HIGH_PAGE * 4096)) | 3;
@@ -1146,7 +1153,7 @@ static bool dma_prepare(bool extended) {
             hakiospcie_tl("wifi-pcie: MHI arena landed above 4 GB at %#llx; retrying\n", phys);
             kmem_free(kernel_map, mem, round_page(WIFI_MHI_SIZE));
         }
-        if (!dma_space.extra) { return false; }
+        if (!dma_space.extra) { hakiospcie_tl("wifi-pcie: dma_prepare refused: no MHI arena below 4 GB\n"); return false; }
         hakiospcie_tl("wifi-pcie: MHI arena chosen at %#llx\n", kvtophys(dma_space.extra));
         }
         for (unsigned n = 0; n < 4; n++) {
