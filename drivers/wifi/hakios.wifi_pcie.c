@@ -481,11 +481,18 @@ static struct {
 } qmi_steps[HAKIOS_STEPS];
 
 static unsigned qmi_cal_done_frames;
+static unsigned qmi_fw_ready_frames;
 
 unsigned
 hakios_qmi_cal_done_frames(void)
 {
 	return (qmi_cal_done_frames);
+}
+
+unsigned
+hakios_qmi_fw_ready_frames(void)
+{
+	return (qmi_fw_ready_frames);
 }
 
 unsigned
@@ -1497,6 +1504,7 @@ static const uint8_t topaz_cfg[571] = { 0x00,0x00,0x00,0x23,0x00,0x34,0x02,0x10,
 static unsigned wifi_msa_try;    /* topaz-style MSA flow: 0x2d after the host cap answers */
 static unsigned msa_try_done, msa_try_sent;
 static unsigned wifi_cfg_topaz, cfg_topaz_done;
+static unsigned wifi_cfg_noshadow, cfg_noshadow_done;
 static unsigned wifi_cal_download;   /* send QMI 0x27 cal download once a mode answer lands */
 static int cal_download_done;
 static unsigned wifi_cal_report;  /* ask for the cal report before the mode request */
@@ -1676,6 +1684,12 @@ hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node
 	static const uint8_t info[25] = { 0x00, 0x52, 0x00, 0x2d, 0x00, 0x12, 0x00,
 		0x01, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
 		0x10, 0x04, 0x00, 0xff, 0xff, 0xff, 0x7f };
+
+	if (length >= 7 && qmi[0] == 4 && qmi[3] == 0x21) {
+		qmi_fw_ready_frames++;
+		hakiospcie_tl("QMI probe: the firmware is ready (%u so far)\n",
+		    qmi_fw_ready_frames);
+	}
 
 	if (length >= 7 && qmi[0] == 4 && qmi[3] == 0x3e) {
 		cal_snapshot_take();
@@ -3741,6 +3755,7 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_msa_info", &wifi_msa_info, sizeof(wifi_msa_info));
 	PE_parse_boot_argn("wifi_msa_try", &wifi_msa_try, sizeof(wifi_msa_try));
 	PE_parse_boot_argn("wifi_cfg_topaz", &wifi_cfg_topaz, sizeof(wifi_cfg_topaz));
+	PE_parse_boot_argn("wifi_cfg_noshadow", &wifi_cfg_noshadow, sizeof(wifi_cfg_noshadow));
 	PE_parse_boot_argn("wifi_cal_download", &wifi_cal_download, sizeof(wifi_cal_download));
 	PE_parse_boot_argn("wifi_cal_report", &wifi_cal_report, sizeof(wifi_cal_report));
 	PE_parse_boot_argn("wifi_cfg_vendor", &wifi_cfg_vendor, sizeof(wifi_cfg_vendor));
@@ -4213,6 +4228,34 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		    (((const uint8_t *)data)[3] == 0x34 ? "host cap" : "ini sync"));
 	}
 
+	if (wifi_cfg_noshadow && !cfg_noshadow_done && length >= 7 &&
+	    ((const uint8_t *)data)[3] == 0x23) {
+		/* munch's finding: this firmware takes the configuration WITHOUT a list of
+		 * shadow registers (0x13/0x14), and then takes the mode "mission" */
+		static uint8_t out[1024];
+		const uint8_t *in = (const uint8_t *)data;
+		unsigned at = 7, used = 7;
+
+		memcpy(out, in, 7);
+		while (at + 3 <= (unsigned)length) {
+			unsigned tag = in[at], len = in[at + 1] | (in[at + 2] << 8);
+			if (at + 3 + len > (unsigned)length) { break; }
+			if (tag == 0x10 || tag == 0x11 || tag == 0x12) {
+				memcpy(out + used, in + at, 3 + len);
+				used += 3 + len;
+			}
+			at += 3 + len;
+		}
+		out[5] = (uint8_t)((used - 7) & 0xff);
+		out[6] = (uint8_t)(((used - 7) >> 8) & 0xff);
+		cfg_noshadow_done = 1;
+		hakios_qmi_step(25, (int)used);
+		hakiospcie_tl("QMI probe: the wlan config without shadow registers (%u bytes) went out\n", used);
+		if (ipcr_qrtr_send(1, mine->id, node, to_port, out, used)) {
+			return 0;
+		}
+		hakiospcie_tl("QMI probe: the shadow-less wlan config did not leave\n");
+	}
 	if (wifi_cfg_topaz && !cfg_topaz_done && length >= 7 &&
 	    ((const uint8_t *)data)[3] == 0x23) {
 		/* topaz's own wlan config: version string, 12 CE pipes, 21 service
