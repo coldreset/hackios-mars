@@ -3278,6 +3278,16 @@ hakios_qmi_full_restart(void)
         pause_us(1000);
         hakiospcie_tl("QMI probe: after the BHICTRL clear: ctrl %#x status %#x ee %#x BHI %#x\n",
             rd(bar, 0x38), rd(bar, 0x48), rd(bar, 0x128), rd(bar, 0x100));
+        /* The reset bit written above must be released, otherwise the device
+         * never leaves the reset state: the vendor's own trace ends its
+         * relaunch by writing 0x200 into MHICTRL. */
+        wr(bar + 0x38, 0x200u);
+        for (unsigned r = 0; r < 300; r++) {
+            if (rd(bar, 0x48) & 1u) { break; }
+            pause_us(1000);
+        }
+        hakiospcie_tl("QMI probe: after the reset release: ctrl %#x status %#x ee %#x BHI %#x\n",
+            rd(bar, 0x38), rd(bar, 0x48), rd(bar, 0x128), rd(bar, 0x100));
         goto after_power;
     }
     if (wifi_keep_pool) {
