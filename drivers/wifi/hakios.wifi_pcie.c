@@ -101,6 +101,7 @@ static unsigned wifi_boot2_bare;
 static unsigned wifi_vendor_windows;
 static unsigned wifi_cal_restore;
 static unsigned wifi_off_before;
+static unsigned wifi_mission_retry;
 static unsigned wifi_relaunch;
 static unsigned wifi_keep_pool;
 static unsigned wifi_rail_cycle;  /* drop the WLAN rails for a real power cycle */   /* MHICTRL 0x402 relaunch instead of PERST */
@@ -491,6 +492,12 @@ unsigned
 hakios_qmi_keep_pool(void)
 {
 	return (radio_pool_iova != 0 && wifi_keep_pool != 0);
+}
+
+unsigned
+hakios_qmi_mission_retry(void)
+{
+	return wifi_mission_retry;
 }
 
 unsigned
@@ -3647,6 +3654,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_vendor_windows", &wifi_vendor_windows, sizeof(wifi_vendor_windows));
     PE_parse_boot_argn("wifi_cal_restore", &wifi_cal_restore, sizeof(wifi_cal_restore));
     PE_parse_boot_argn("wifi_off_before", &wifi_off_before, sizeof(wifi_off_before));
+    PE_parse_boot_argn("wifi_mission_retry", &wifi_mission_retry, sizeof(wifi_mission_retry));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
 	PE_parse_boot_argn("wifi_full_restart", &wifi_full_restart, sizeof(wifi_full_restart));
