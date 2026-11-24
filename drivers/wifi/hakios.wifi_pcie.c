@@ -1370,6 +1370,8 @@ static unsigned msa_post_done;
 static unsigned last_qmi_port;  /* declare MSA ready before the mode request */
 static unsigned wifi_msa_first;  /* declare MSA ready before ind_register */
 static unsigned wifi_msa_info;   /* send QMI 0x2d MSA info before the mode request */
+static unsigned wifi_cal_download;   /* send QMI 0x27 cal download once a mode answer lands */
+static int cal_download_done;
 static unsigned wifi_cal_report;  /* ask for the cal report before the mode request */
 static int calrep_done;
 static int msa_done;
@@ -1479,6 +1481,27 @@ hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node
 		0x01, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
 		0x10, 0x04, 0x00, 0xff, 0xff, 0xff, 0x7f };
 
+	if (wifi_cal_download) {
+		hakiospcie_tl("QMI probe: cal triage len %u type %u id %#x port %#x node %#x done %d\n",
+		    length, length > 0 ? qmi[0] : 0u,
+		    length >= 5 ? (unsigned)(qmi[3] | (qmi[4] << 8)) : 0u,
+		    port, node, cal_download_done);
+	}
+	if (wifi_cal_download && !cal_download_done && length >= 7 && qmi[0] == 2 && qmi[3] == 0x22) {
+		static const uint8_t cal[36] = {
+			0x00, 0x30, 0x00, 0x27, 0x00, 0x1d, 0x00,
+			0x01, 0x01, 0x00, 0x01,
+			0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x06, 0x01, 0x00, 0x01 };
+		if (ipcr.channels && port && ipcr_qrtr_send(1, last_qmi_port ? last_qmi_port : 0x4000,
+		    node, port, cal, sizeof(cal))) {
+			cal_download_done = 1;
+			hakiospcie_tl("QMI probe: the calibration download (%u bytes) went out after the mode answer\n",
+			    (unsigned)sizeof(cal));
+		}
+	}
 	if (!wifi_msa_post || msa_post_done) { return; }
 	if (length < 7 || qmi[0] != 2 || qmi[3] != 0x22) { return; }
 	msa_post_done = 1;
@@ -3382,6 +3405,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_rddm", &wifi_rddm, sizeof(wifi_rddm));
 	PE_parse_boot_argn("wifi_msa_first", &wifi_msa_first, sizeof(wifi_msa_first));
 	PE_parse_boot_argn("wifi_msa_info", &wifi_msa_info, sizeof(wifi_msa_info));
+	PE_parse_boot_argn("wifi_cal_download", &wifi_cal_download, sizeof(wifi_cal_download));
 	PE_parse_boot_argn("wifi_cal_report", &wifi_cal_report, sizeof(wifi_cal_report));
 	PE_parse_boot_argn("wifi_cfg_vendor", &wifi_cfg_vendor, sizeof(wifi_cfg_vendor));
 	PE_parse_boot_argn("wifi_cfg_shadow", &wifi_cfg_shadow, sizeof(wifi_cfg_shadow));
