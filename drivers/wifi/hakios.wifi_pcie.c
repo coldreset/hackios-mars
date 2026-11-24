@@ -117,6 +117,7 @@ static unsigned wifi_wmi_nowait;
 static unsigned wifi_relink;	/* allow the PCIe root to be re-initialised */
 static unsigned wifi_forced_relink;	/* let the re-download raise PERST */
 static unsigned wifi_m3_at;
+static unsigned wifi_ceq40;
 static int vs4[5] = { -999, -999, -999, -999, -999 };
 
 void hakios_qmi_vs4_record(int cal, int cdl, int ini, int cfg, int mission)
@@ -513,6 +514,12 @@ unsigned
 hakios_qmi_mission_retry(void)
 {
 	return wifi_mission_retry;
+}
+
+unsigned
+hakios_qmi_ceq40(void)
+{
+	return wifi_ceq40;
 }
 
 unsigned
@@ -3785,6 +3792,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_cal_restore", &wifi_cal_restore, sizeof(wifi_cal_restore));
     PE_parse_boot_argn("wifi_off_before", &wifi_off_before, sizeof(wifi_off_before));
     PE_parse_boot_argn("wifi_mission_retry", &wifi_mission_retry, sizeof(wifi_mission_retry));
+    PE_parse_boot_argn("wifi_ceq40", &wifi_ceq40, sizeof(wifi_ceq40));
     PE_parse_boot_argn("wifi_boot2_cal", &wifi_boot2_cal, sizeof(wifi_boot2_cal));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
