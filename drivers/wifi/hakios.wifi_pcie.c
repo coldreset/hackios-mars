@@ -3195,6 +3195,14 @@ after_power:
 /* the second boot must not inherit the first session's cursors */
 memset(&ipcr, 0, sizeof(ipcr));
 hakiospcie_tl("wifi-pcie: ipcr state cleared for the second boot\n");
+	/* Every one-shot extra below fired on the first boot; the second boot needs
+	 * its own copy (the vendor sends MSA ready/info again on its second cycle). */
+	msa_first_done = 0;
+	msa_info_done = 0;
+	msa_done = 0;
+	calrep_done = 0;
+	cal_download_done = 0;
+	hakiospcie_tl("wifi-pcie: the one-shot QMI extras are armed again for the second boot\n");
 
     /* a freshly powered endpoint is at EE 0; the 512 KB BHI prefix is what
      * moves it to EE 1 (SBL), which mhi_ready() insists on */
