@@ -97,6 +97,8 @@ static unsigned wifi_init_cmdid;   /* 0: ATH11K's own id, else this one */
 static unsigned wifi_mode_after;
 static unsigned wifi_wmi_init_first;
 static unsigned wifi_wmi_nowait;
+static unsigned wifi_relink;	/* allow the PCIe root to be re-initialised */
+static unsigned wifi_forced_relink;	/* let the re-download raise PERST */
 static unsigned wifi_m3_at;	/* where in the radio pool the M3 image goes */	/* ask for the wlan mode after the copy engines */
 static unsigned wifi_bdf_elf;
 static unsigned wifi_skip_bdf;
@@ -2698,6 +2700,8 @@ static bool driver_probe(void) {
  * channel rebuild cannot bring it back. Do what the cold boot does in stages
  * 17-20, without touching PCIe, PHY or power: MHI reset, BHI prefix transfer,
  * MHI contexts and M0, BHIE full image, then the IPCR handshake. */
+static bool power_root(unsigned step);
+
 int
 hakios_qmi_redownload(void)
 {
@@ -2719,6 +2723,37 @@ hakios_qmi_redownload(void)
 	wr(bar + 0x38, rd(bar, 0x38) & ~2u);
 	pause_us(2000);
 	REVIVE_STATE("after the resets");
+	if (rd(bar, 0x128) != 0 && wifi_relink && perst_saved) {
+		/* The execution environment only clears on a PERST, and after a PERST
+		 * the root complex has to be brought up again from stage 5. Replay
+		 * the root bring-up with the two safety guards lifted, stop at
+		 * stage 10 (link up), then redo the firmware load as stages 17-20 do. */
+		hakiospcie_tl("QMI probe: raising PERST and replaying the root bring-up\n");
+		wr(pins + 94 * 0x1000 + 4, perst_io & ~2u);
+		pause_us(20000);
+		wifi_forced_relink = 1;
+		bool relinked = power_root(10);
+		if (!relinked) {
+			/* Stage 10 only waits half a second for the link. Give the
+			 * endpoint longer and nudge the LTSSM enable as we go. */
+			for (unsigned i = 0; i < 200; i++) {
+				change_parf(0x1b0, rd(parf, 0x1b0) | (1u << 8));
+				pause_us(10000);
+				if ((rd(dbi, 0xf28) & (1u << 10)) && (rd(dbi, 0x80) & (1u << 29))) {
+					relinked = true; break;
+				}
+			}
+			hakiospcie_tl("QMI probe: the long link wait came back %u ELBI %#x status %#x\n",
+			    relinked, rd(dbi, 0xf28), rd(dbi, 0x80));
+		}
+		hakiospcie_tl("QMI probe: the root bring-up came back %u: EE %#x chip %#x link %#x\n",
+		    relinked, rd(bar, 0x128), rd(bar, 0x224), rd(dbi, 0x80));
+		wifi_forced_relink = 0;
+		if (!relinked) {
+			hakiospcie_tl("QMI probe: the root did not come back after the PERST\n");
+			return 0;
+		}
+	}
 	if (rd(bar, 0x128) != 0) {
 		hakiospcie_tl("QMI probe: the firmware did not fall back into the boot loader\n");
 		return 0;
@@ -2755,8 +2790,9 @@ static bool mhi_probe(unsigned step) {
 }
 
 static bool power_root(unsigned step) {
-    /* Do not reset a root complex inherited in use. */
-    if (!(rd(gcc, 0x6b024) & (1u << 31))) {
+    /* Do not reset a root complex inherited in use, unless a warm restart
+     * after the calibration off asked for exactly that. */
+    if (!(rd(gcc, 0x6b024) & (1u << 31)) && !wifi_forced_relink) {
         hakiospcie_tl("wifi-pcie: root already clocked; refusing reset/power experiment\n");
         return false;
     }
@@ -2830,7 +2866,7 @@ static bool power_root(unsigned step) {
     if (id != 0x010c17cb) { return false; }
     if (step == 8) { return true; }
     /* CNSS QCA6490: keep BT unchanged; refuse to disturb an enabled radio. */
-    if ((rd(pins, 64 * 0x1000 + 4) | rd(pins, 65 * 0x1000 + 4)) & 1) {
+    if (((rd(pins, 64 * 0x1000 + 4) | rd(pins, 65 * 0x1000 + 4)) & 1) && !wifi_forced_relink) {
         hakiospcie_tl("wifi-pcie: radio already enabled; refusing shared power experiment\n");
         return false;
     }
@@ -2998,6 +3034,8 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_wmi_init_first", &wifi_wmi_init_first, sizeof(wifi_wmi_init_first));
 	PE_parse_boot_argn("wifi_wmi_nowait", &wifi_wmi_nowait, sizeof(wifi_wmi_nowait));
 	PE_parse_boot_argn("wifi_m3_at", &wifi_m3_at, sizeof(wifi_m3_at));
+    PE_parse_boot_argn("wifi_relink", &wifi_relink, sizeof(wifi_relink));
+    PE_parse_boot_argn("wifi_forced_relink", &wifi_forced_relink, sizeof(wifi_forced_relink));
     PE_parse_boot_argn("wifi_bdf_elf", &wifi_bdf_elf, sizeof(wifi_bdf_elf));
     PE_parse_boot_argn("wifi_skip_bdf", &wifi_skip_bdf, sizeof(wifi_skip_bdf));
     PE_parse_boot_argn("wifi_mem_align", &wifi_mem_align, sizeof(wifi_mem_align));
