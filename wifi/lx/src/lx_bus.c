@@ -27,6 +27,8 @@
 #define LX_QMI_AS_IT_IS				/* (this file is where the driver's requests go past) */
 #include <linux/kernel.h>
 #include <linux/device.h>
+
+extern bool hakios_qmi_cal_download(void);
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
@@ -408,6 +410,14 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 		 * see how the firmware reacts: it answers FAILURE, so the delay is
 		 * gone and the reply leaves now. */
 		printf("lx: the memory reply leaves at once, no pause\n");
+	}
+	if (msg_id == QMI_WLANFW_WLAN_MODE_REQ_V01) {
+		u32 m = ((const struct qmi_wlanfw_wlan_mode_req_msg_v01 *)structure)->mode;
+
+		if (m == ATH11K_FIRMWARE_MODE_NORMAL) {
+			printf("lx: the calibration download leaves before the mission request: %d\n",
+			    hakios_qmi_cal_download() ? 1 : 0);
+		}
 	}
 	return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, structure));
 }

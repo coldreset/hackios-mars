@@ -3817,10 +3817,48 @@ qmi_tlv_report(const uint8_t *data, unsigned length, const char *what)
 	hakiospcie_tl("QMI probe: %s %u bytes: %s\n", what, length, line);
 }
 
+bool
+hakios_qmi_cal_download(void)
+{
+	/* the vendor's calibration upload: valid, sizes zero, end */
+	static const uint8_t cal[36] = {
+		0x00, 0x30, 0x00, 0x27, 0x00, 0x1d, 0x00,
+		0x01, 0x01, 0x00, 0x01,
+		0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x06, 0x01, 0x00, 0x01 };
+	if (!ipcr.channels || !ipcr.service_port) {
+		return (false);
+	}
+	return (ipcr_qrtr_send(1, 0x4000, ipcr.service_node, ipcr.service_port, cal, sizeof(cal)));
+}
+
 static int
 qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
 {
 	hakiospcie_tl("wifi-pcie: QMI send %u bytes to node %u port %#x\n", (unsigned)length, node, to_port);
+	hakiospcie_tl("QMI probe: qrtr_send entry %u bytes id %#x caldl %u done %d\n", (unsigned)length, length >= 7 ? ((const uint8_t *)data)[3] : 0u, wifi_cal_download, (int)cal_download_done);
+	if (wifi_cal_download && length >= 7 &&
+	    ((const uint8_t *)data)[3] == 0x22) {
+		static const uint8_t cal[36] = {
+			0x00, 0x30, 0x00, 0x27, 0x00, 0x1d, 0x00,
+			0x01, 0x01, 0x00, 0x01,
+			0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x06, 0x01, 0x00, 0x01 };
+		struct qrtr_port *mine0 = (struct qrtr_port *)port;
+		cal_download_done = 1;
+		hakiospcie_tl("QMI probe: cal download gate passed; mine %p channels %d\n", (void *)mine0, ipcr.channels ? 1 : 0);
+		if (mine0 != NULL &&
+		    ipcr_qrtr_send(1, mine0->id, node, to_port, cal, sizeof(cal)))
+			hakiospcie_tl("QMI probe: the calibration download (36 bytes) went out to node %u port %#x\n", node, to_port);
+		else {
+			cal_download_done = 0;
+			hakiospcie_tl("QMI probe: the calibration download did not leave\n");
+		}
+	}
 	struct qrtr_port *mine = (struct qrtr_port *)port;
 
 	if (mine == NULL || qrtr_send_raw == NULL || length == 0 || length > MHI_IPCR_MTU) {
@@ -3893,6 +3931,7 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		}
 	}
 	if (length >= 7 && ((const uint8_t *)data)[3] == 0x22) { last_qmi_port = mine->id; }
+
 	if (wifi_cal_report && !calrep_done && length >= 7 && ((const uint8_t *)data)[3] == 0x22) {
 		static const uint8_t calreq[7] = { 0x00, 0x42, 0x00, 0x26, 0x00, 0x00, 0x00 };
 		calrep_done = 1;
