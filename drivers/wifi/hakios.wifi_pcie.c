@@ -97,6 +97,7 @@ static unsigned wifi_rereg_delay;
 static unsigned wifi_full_restart;
 static unsigned restart_keep;
 static unsigned wifi_boot2_wait;
+static unsigned wifi_boot2_bare;
 static unsigned wifi_vendor_windows;
 static unsigned wifi_relaunch;
 static unsigned wifi_keep_pool;
@@ -488,6 +489,12 @@ unsigned
 hakios_qmi_keep_pool(void)
 {
 	return (radio_pool_iova != 0 && wifi_keep_pool != 0);
+}
+
+bool
+hakios_qmi_boot2_bare(void)
+{
+    return wifi_boot2_bare != 0;
 }
 
 unsigned
@@ -909,10 +916,20 @@ static void dma_restore(void) {
         if (!restored) { dma_space.retain_pages = true; return; }
     }
     if (dma_space.control && !(wifi_full_restart || restart_keep)) { ml_io_unmap(dma_space.control, PAGE_SIZE); dma_space.control = 0; }
-    while (dma_space.allocation_count) {
-        unsigned n = --dma_space.allocation_count;
-        if (dma_space.allocations[n].uncached) { ml_io_unmap(dma_space.allocations[n].uncached, dma_space.allocations[n].size); }
-        kmem_free(kernel_map, dma_space.allocations[n].cached, dma_space.allocations[n].size);
+    unsigned kept = 0;
+    for (unsigned i = 0; i < dma_space.allocation_count; i++) {
+        if (wifi_keep_pool && radio_pool_iova &&
+            dma_space.allocations[i].iova == radio_pool_iova) {
+            dma_space.allocations[kept++] = dma_space.allocations[i];
+            continue;
+        }
+        if (dma_space.allocations[i].uncached) { ml_io_unmap(dma_space.allocations[i].uncached, dma_space.allocations[i].size); }
+        kmem_free(kernel_map, dma_space.allocations[i].cached, dma_space.allocations[i].size);
+    }
+    dma_space.allocation_count = kept;
+    if (kept) {
+        hakiospcie_tl("wifi-pcie: the radio pool stays at %#llx across the re-attach\n",
+            (unsigned long long)dma_space.allocations[0].iova);
     }
     if (dma_space.extra && !(wifi_full_restart || restart_keep)) {
         kmem_free(kernel_map, dma_space.extra, round_page(WIFI_MHI_SIZE)); dma_space.extra = 0;
@@ -3069,7 +3086,6 @@ hakios_qmi_full_restart(void)
         goto after_power;
     }
     if (wifi_keep_pool) {
-        dma_space.retain_pages = true;
         hakiospcie_tl("QMI probe: the pool and its two windows are kept across the re-attach\n");
     }
     hakiospcie_tl("QMI probe: taking the station down for a cold re-attach\n");
@@ -3546,6 +3562,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_mode_nowait", &wifi_mode_nowait, sizeof(wifi_mode_nowait));
     PE_parse_boot_argn("wifi_cal_first", &wifi_cal_first, sizeof(wifi_cal_first));
     PE_parse_boot_argn("wifi_boot2_wait", &wifi_boot2_wait, sizeof(wifi_boot2_wait));
+    PE_parse_boot_argn("wifi_boot2_bare", &wifi_boot2_bare, sizeof(wifi_boot2_bare));
     PE_parse_boot_argn("wifi_vendor_windows", &wifi_vendor_windows, sizeof(wifi_vendor_windows));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
 	PE_parse_boot_argn("wifi_rereg_delay", &wifi_rereg_delay, sizeof(wifi_rereg_delay));
