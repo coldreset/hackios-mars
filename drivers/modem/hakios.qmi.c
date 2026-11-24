@@ -726,6 +726,7 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 			os_log("QMI in %#x +%u: %s\n", message, i, line);
 		}
 	}
+	hakiospcie_qmi_after_response(header, (unsigned)length, node, port);
 	os_log("QMI in  %#x id %u type %u %zu bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
 	    message, id, type, length,
 	    header[0], header[1], header[2], header[3], header[4], header[5],

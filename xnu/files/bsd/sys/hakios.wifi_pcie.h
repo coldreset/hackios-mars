@@ -7,6 +7,7 @@
 void hakiospcie_wifi_stop(void);
 /* Read a QMI memory request wherever the transport hands it over, before ath11k decodes it. */
 void hakiospcie_note_memory_request(const uint8_t *data, unsigned size);
+void hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node, unsigned port);
 unsigned hakiospcie_wifi_driver_mode(void);
 void *hakiospcie_wifi_driver_memory(unsigned long size, unsigned long long *iova);
 int hakiospcie_wifi_regdb_skipped(const char *bare_name);
