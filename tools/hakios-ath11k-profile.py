@@ -15,7 +15,7 @@ import sys
 HASHES = {
     'core.c': 'a76fcdb954336470f5733fc6d92a7fd066f3ef42bb0c52aa75defcf388fd6f57',
     'core.h': '8e284199835898c9405a904ac25e0b90c946a8748f8e0fb23d19c5e22658e86a',
-    'ce.c': 'c8bec6cb9a1ce004a2a44a4d6c3fa866b4d1e373c13ba1ef79a7cd6db27dfee8',
+    'ce.c': 'e2a766f47c74ebbcfeea1f766397bf8871c9e0b2678a6c5acfc7328b6947edfb',
     'ce.h': 'b46cc3e5f9bce723b8f500a97dd93ddb2d156a8b6a2dded1bdb45b936929ef9d',
     'hw.c': '90fcd780bd62615833347e8b0074e681268c75bc0fa8d496e91a364442f61ecd',
 }

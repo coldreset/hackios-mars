@@ -1361,6 +1361,7 @@ static const uint8_t hakios_vendor_shadow[176] = {
 static unsigned wifi_mac = 1;  /* send the mac address request before the wlan config */
 static unsigned wifi_msa_ready;
 static unsigned wifi_msa_post;
+static unsigned wifi_scan_kb = 2048;
 static unsigned msa_post_done;
 static unsigned last_qmi_port;  /* declare MSA ready before the mode request */
 static unsigned wifi_msa_first;  /* declare MSA ready before ind_register */
@@ -1505,6 +1506,40 @@ static bool ipcr_qrtr_send(uint32_t type, uint32_t source_port, uint32_t node, u
  * still has somewhere to write its last words: QMI_WLANFW_M3_INFO_REQ_V01
  * (0x3C), TLV 1 the address (u64), TLV 2 the size (u32).
  */
+/*
+ * When the firmware gives up it is supposed to write its last words into the
+ * area the host announced in the M3 message. That memory is the radio pool, so
+ * read it back and print the printable runs: the image itself holds few strings,
+ * a crash record stands out.
+ */
+static void
+scan_pool_text(const char *why)
+{
+	const uint8_t *base = (const uint8_t *)radio_pool_memory;
+	unsigned limit = wifi_scan_kb << 10, printed = 0;
+
+	if (!base || !radio_pool_size) { return; }
+	if (limit > radio_pool_size) { limit = radio_pool_size; }
+	hakiospcie_tl("QMI probe: reading the radio's first %u KB after %s\n", limit >> 10, why);
+	for (unsigned i = 0; i + 4 < limit && printed < 40; ) {
+		unsigned n = 0;
+		while (i + n < limit && n < 96) {
+			uint8_t c = base[i + n];
+			if (c < 0x20 || c > 0x7e) { break; }
+			n++;
+		}
+		if (n >= 8) {
+			char line[97];
+			memcpy(line, base + i, n); line[n] = 0;
+			hakiospcie_tl("QMI probe: radio text %#x: %s\n", i, line);
+			printed++;
+			i += n;
+		} else {
+			i++;
+		}
+	}
+	hakiospcie_tl("QMI probe: %u lines of text in that window\n", printed);
+}
 static vm_offset_t wifi_m3_memory;
 static uint64_t wifi_m3_address;
 static unsigned wifi_m3_size;
@@ -3267,6 +3302,7 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_mac", &wifi_mac, sizeof(wifi_mac));
 	PE_parse_boot_argn("wifi_msa_ready", &wifi_msa_ready, sizeof(wifi_msa_ready));
     PE_parse_boot_argn("wifi_msa_post", &wifi_msa_post, sizeof(wifi_msa_post));
+    PE_parse_boot_argn("wifi_scan_kb", &wifi_scan_kb, sizeof(wifi_scan_kb));
 	PE_parse_boot_argn("wifi_msa_first", &wifi_msa_first, sizeof(wifi_msa_first));
 	PE_parse_boot_argn("wifi_msa_info", &wifi_msa_info, sizeof(wifi_msa_info));
 	PE_parse_boot_argn("wifi_cal_report", &wifi_cal_report, sizeof(wifi_cal_report));
@@ -4493,6 +4529,7 @@ scan_radio_words(unsigned limit)
 void
 hakiospcie_wifi_dump_fault(const char *why)
 {
+	scan_pool_text(why);
     if (!dma_space.owned) {
         return;
     }
