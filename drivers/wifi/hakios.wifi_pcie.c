@@ -119,6 +119,8 @@ static unsigned wifi_forced_relink;	/* let the re-download raise PERST */
 static unsigned wifi_m3_at;
 static unsigned wifi_ceq40;
 static unsigned wifi_mac_cal;
+static uint8_t hakios_rm_frame[64];
+static unsigned hakios_rm_len;
 static unsigned mac_cal_done;
 static int vs4[5] = { -999, -999, -999, -999, -999 };
 
@@ -586,6 +588,15 @@ hakios_qmi_ce_survey(void)
 void
 hakios_qmi_cfg_dump(void)
 {
+	if (hakios_rm_len) {
+		char line[256];
+		unsigned k, at = 0;
+		at += snprintf(line + at, sizeof(line) - at, "QMI probe: respond_mem %u:", hakios_rm_len);
+		for (k = 0; k < hakios_rm_len && at + 4 < sizeof(line); k++)
+			at += snprintf(line + at, sizeof(line) - at, " %02x", hakios_rm_frame[k]);
+		hakiospcie_tl("%s\n", line);
+	}
+
 	unsigned i, at = 0;
 	char line[160];
 
@@ -4564,6 +4575,11 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		else
 			hakiospcie_tl("QMI probe: the MSA ready did not leave\n");
 		delay(20000);
+	}
+	if (length >= 7 && length <= sizeof(hakios_rm_frame) &&
+	    ((const uint8_t *)data)[3] == 0x36) {
+		memcpy(hakios_rm_frame, data, length);
+		hakios_rm_len = length;
 	}
 	if (wifi_mac && !mac_done && length >= 7 && ((const uint8_t *)data)[3] == 0x23) {
 		static const uint8_t mac[16] = { 0x00, 0x40, 0x00, 0x33, 0x00, 0x09, 0x00,
