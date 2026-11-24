@@ -3331,6 +3331,11 @@ hakios_qmi_full_restart(void)
     if (!up) { return 0; }
     restart_keep = 0;
 after_power:
+    /* The vendor's second cycle runs a fresh QMI session: the one-shot
+     * injections must be armed again, otherwise the firmware never sees
+     * its 0x33 before the wlan config (mission was refused without it on
+     * the first boot). */
+    mac_done = 0;   /* re-armed for the second boot */
 /* the second boot must not inherit the first session's cursors */
 memset(&ipcr, 0, sizeof(ipcr));
 hakiospcie_tl("wifi-pcie: ipcr state cleared for the second boot\n");
