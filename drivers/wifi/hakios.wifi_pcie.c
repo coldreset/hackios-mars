@@ -3159,6 +3159,14 @@ hakiospcie_tl("wifi-pcie: ipcr state cleared for the second boot\n");
         hakiospcie_tl("QMI probe: the firmware load or the IPCR handshake failed\n");
         return 0;
     }
+    if (!driver_runtime.running) {
+        driver_runtime.wanted = true;
+        driver_runtime.failed = false;
+        driver_runtime.running = true;
+        if (hakiospcie_lx_os_thread("wifi-mhi-again", driver_worker, NULL)) {
+            hakiospcie_tl("wifi-pcie: the MHI event pump runs again for the second boot\n");
+        }
+    }
     /* The stop path detaches the QRTR router and the QMI transport; the second
      * boot needs them back before anything can be sent. */
     if (qrtr_send_saved != NULL && hakios_qrtr_attach(qrtr_send_saved)) {
