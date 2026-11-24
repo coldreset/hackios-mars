@@ -22,4 +22,10 @@ void hakios_qmi_step(int idx, int ret);
 void hakios_qmi_step_dump(void);
 
 unsigned hakios_qmi_cal_done_frames(void);
+unsigned hakios_qmi_fw_ready_frames(void);
 unsigned hakios_qmi_keep_pool(void);
+unsigned hakios_qmi_boot2_bare(void);
+unsigned hakios_qmi_off_before(void);
+unsigned hakios_qmi_mission_retry(void);
+bool hakios_qmi_cal_restore(void);
+bool hakios_qmi_cal_restore(void);
