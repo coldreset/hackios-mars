@@ -403,7 +403,12 @@ static uint32_t __attribute__((noinline)) rd(vm_offset_t base, unsigned offset) 
     __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(base + offset) : "memory");
     return value;
 }
+static int reg_log_all;                 /* hakios-reglog: log the restart's own register writes */
+static unsigned reg_log_writes;
 static void __attribute__((noinline)) wr(vm_offset_t address, uint32_t value) {
+    if (reg_log_all && bar && address >= bar && (address - bar) < 0x80000u && reg_log_writes < 4000u) {
+        hakiospcie_tl("bar write %#x = %#x (%u)\n", (unsigned)(address - bar), value, reg_log_writes++);
+    }
     __asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(address) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -3343,6 +3348,8 @@ int
 hakios_qmi_full_restart(void)
 {
     restart_keep = 1;
+    reg_log_all = 1; reg_log_writes = 0;   /* hakios-reglog: the second boot's register traffic */
+    hakiospcie_tl("QMI probe: the second boot's register log begins (EE %#x)\n", rd(bar, 0x128));
     if (!dma_space.owned) { return 0; }
     if (wifi_relaunch) {
         /* The vendor stack never touches PERST between its two firmware boots:
@@ -4455,6 +4462,14 @@ qmi_tlv_report(const uint8_t *data, unsigned length, const char *what)
 bool
 hakios_qmi_cal_download(void)
 {
+	/* HAKIOS: the phone's own second boot sends no calibration download at all
+	 * (the trace carries only the three 0x22 frames and no 0x27), so this frame
+	 * is ours alone.  It goes out a millisecond before the mission request and
+	 * the mission is then never answered, so it is off by default and can be
+	 * asked for with wifi_cal_download=1.  (hakios-nocaldl) */
+	if (!wifi_cal_download) {
+		return (false);
+	}
 	/* the vendor's calibration upload: valid, sizes zero, end */
 	/* the IDL's own ids: 01 valid, 10 file_id, 11 total_size, 12 seg_id,
 	 * 13 data (u16 count + bytes), 14 end */
@@ -4706,6 +4721,23 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		}
 	}
 	if (length >= 7 && ((const uint8_t *)data)[3] == 0x22) { last_qmi_port = mine->id; }
+
+	/* hakios-missionlog: is the radio alive when the mission frame leaves? */
+	if (length >= 18 && ((const uint8_t *)data)[3] == 0x22 && ((const uint8_t *)data)[10] == 0x00) {
+		hakiospcie_tl("QMI probe: the mission frame leaves: EE %#x BHI %#x 224 %#x 28 %#x 38 %#x\n",
+		    rd(bar, 0x128), rd(bar, 0x12c), rd(bar, 0x224), rd(bar, 0x28), rd(bar, 0x38));
+		delay(100000);
+		hakiospcie_tl("QMI probe: 100 ms after the mission frame: EE %#x BHI %#x 224 %#x 28 %#x\n",
+		    rd(bar, 0x128), rd(bar, 0x12c), rd(bar, 0x224), rd(bar, 0x28));
+		delay(900000);
+		hakiospcie_tl("QMI probe: 1 s after the mission frame: EE %#x BHI %#x 224 %#x 28 %#x\n",
+		    rd(bar, 0x128), rd(bar, 0x12c), rd(bar, 0x224), rd(bar, 0x28));
+		hakiospcie_tl("QMI probe: asking for mission mode a second time by hand\n");
+		if (hakios_qmi_mode_send(0) == 0)
+			hakiospcie_tl("QMI probe: the second mission frame went out\n");
+		else
+			hakiospcie_tl("QMI probe: the second mission frame did not leave\n");
+	}
 	if (wifi_mode_raw && mode_raw_done == 0 && length >= 18 && ((const uint8_t *)data)[3] == 0x22
 	    && ((const uint8_t *)data)[10] == 0x00) {
 		mode_raw_done = 1;
