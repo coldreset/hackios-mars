@@ -109,6 +109,7 @@ static unsigned wifi_rail_cycle;  /* drop the WLAN rails for a real power cycle 
 static unsigned wifi_pool_zero;  /* zero the firmware DDR windows before the second boot */
 static unsigned wifi_mission_reinit;
 static unsigned wifi_vendor_seq;
+static unsigned wifi_vayu_seq;  /* hakios-vayu-seq: 1 their connect order, 2 their WMI_INIT body */
 static unsigned wifi_vendor_init;  /* send the vendor's own WMI_INIT body */
 static unsigned wifi_init_cmdid;   /* 0: ATH11K's own id, else this one */
 static unsigned wifi_mode_after;
@@ -239,6 +240,12 @@ bool
 hakios_qmi_vendor_seq(void)
 {
     return wifi_vendor_seq;
+}
+
+unsigned
+hakios_qmi_vayu_seq(void)
+{
+    return (wifi_vayu_seq);
 }
 
 bool
@@ -3837,6 +3844,7 @@ void hakiospcie_wifi_init(void) {
 	PE_parse_boot_argn("wifi_pool_zero", &wifi_pool_zero, sizeof(wifi_pool_zero));
 	PE_parse_boot_argn("wifi_mission_reinit", &wifi_mission_reinit, sizeof(wifi_mission_reinit));
     PE_parse_boot_argn("wifi_vendor_seq", &wifi_vendor_seq, sizeof(wifi_vendor_seq));
+    PE_parse_boot_argn("wifi_vayu_seq", &wifi_vayu_seq, sizeof(wifi_vayu_seq));
 	PE_parse_boot_argn("wifi_vendor_init", &wifi_vendor_init, sizeof(wifi_vendor_init));
 	PE_parse_boot_argn("wifi_init_cmdid", &wifi_init_cmdid, sizeof(wifi_init_cmdid));
     PE_parse_boot_argn("wifi_mode_after", &wifi_mode_after, sizeof(wifi_mode_after));
