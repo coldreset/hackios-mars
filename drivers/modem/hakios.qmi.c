@@ -37,6 +37,9 @@ extern unsigned hakios_qmi_txn_skip(void);
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/time.h>
+extern unsigned hakios_qmi_qdss(void);
+extern void hakiospcie_tl(const char *, ...) __printflike(1, 2);
+extern void hakios_qdss_request(uint32_t node, uint32_t to_port, const uint8_t *body, unsigned length);
 
 static LCK_GRP_DECLARE(qmi_lck_grp, "hakios-qmi");
 
@@ -722,7 +725,13 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 	type = header[0];
 	id = (uint16_t)(header[1] | header[2] << 8);
 	message = (uint16_t)(header[3] | header[4] << 8);
-	if (message == 0x35 || message == 0x24) {
+	if (message == 0x3f && hakios_qmi_qdss()) {
+		/* The firmware's request for trace memory.  Answered on the way in, because no client
+		   here registered for it and it would otherwise be decoded into nothing. */
+		hakios_qdss_request(node, port, header + QMI_HEADER_SIZE,
+		    length > QMI_HEADER_SIZE ? (unsigned)(length - QMI_HEADER_SIZE) : 0);
+	}
+	if (message == 0x35 || message == 0x24 || message == 0x30) {
 		unsigned i;
 		char line[3 * 8 + 1];
 		/* The transport has no other way to see this one before ath11k consumes it. */
@@ -924,6 +933,8 @@ hakios_qmi_connect(struct socket *sock, uint32_t node, uint32_t port)
 	s->peer_port = port;
 	s->connected = true;
 	os_unlock(&s->lock);
+	hakiospcie_tl("wifi-pcie: QMI connect to node %u port %u (%s)\n", node, port,
+	    port == 1 ? "the name service port, suspicious" : "a service port");
 	return 0;
 }
 

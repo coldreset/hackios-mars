@@ -141,6 +141,10 @@ static unsigned wifi_qdss;                      /* wifi_qdss: ask for the radio'
 static unsigned wifi_qdss_at = 0xa1c00000u;     /* wifi_qdss_at: where the trace buffer sits (pool IOVA) */
 static unsigned wifi_qdss_size = 0x100000u;     /* wifi_qdss_size: and how big it is */
 static int qdss_asked;
+static vm_offset_t qdss_memory;                 /* the buffer the radio traces into, and where ... */
+static uint64_t qdss_iova;                      /* ... it is on the bus (an address it may write) */
+static unsigned qdss_bytes;
+static void qmi_athdiag_read(uint32_t node, uint32_t to_port, uint32_t offset, uint32_t type, uint32_t length);
 static void qmi_qdss_ask(uint32_t node, uint32_t to_port);
 static void qmi_qdss_dump(void);
 static unsigned wifi_cal_done = 1;
@@ -1765,6 +1769,21 @@ hakiospcie_qmi_after_response(const uint8_t *qmi, unsigned length, unsigned node
 		0x01, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
 		0x10, 0x04, 0x00, 0xff, 0xff, 0xff, 0x7f };
 
+	if ((wifi_qdss & 8u) && length >= 7 && qmi[0] == 2 && qmi[3] == 0x22) {
+		qmi_athdiag_read(node, port, 0, 3, 1024);
+	}
+
+	if ((wifi_qdss & 4u) && !qdss_asked && length >= 7 && qmi[0] == 2 && qmi[3] == 0x22) {
+		hakiospcie_tl("QMI probe: the mode request is answered, so QDSS is armed now\n");
+		qmi_qdss_ask(node, port);
+	}
+
+	if ((wifi_qdss & 2u) && !qdss_asked && length >= 7) {
+		hakiospcie_tl("QMI probe: an answer came from node %u port %u, so QDSS is armed there\n",
+		    node, port);
+		qmi_qdss_ask(node, port);
+	}
+
 	if (length >= 7 && qmi[0] == 4 && qmi[3] == 0x21) {
 		qmi_fw_ready_frames++;
 		hakiospcie_tl("QMI probe: the firmware is ready (%u so far)\n",
@@ -2109,7 +2128,23 @@ static void qrtr_grant_for(const uint8_t *data, unsigned size)
 static bool ipcr_receive(const uint8_t *data, unsigned size) {
 	if (wifi_grant) { qrtr_grant_for(data, size); }
     hakiospcie_note_memory_request(data, size);
-    if (driver_runtime.enabled) { ipcr.rx_packets++; return driver_receive(data, size); }
+    if (driver_runtime.enabled) {
+        ipcr.rx_packets++;
+        if (ipcr.rx_packets <= 40) {
+            static const char hex[] = "0123456789abcdef";
+            char line[3 * 32 + 1];
+            unsigned shown = size < 32 ? size : 32;
+            unsigned n = 0;
+            for (unsigned i = 0; i < shown; i++) {
+                line[n++] = hex[(data[i] >> 4) & 0xf];
+                line[n++] = hex[data[i] & 0xf];
+                line[n++] = ' ';
+            }
+            line[n] = '\0';
+            hakiospcie_tl("wifi-pcie: runtime inbound %u bytes (packet %u): %s\n", size, ipcr.rx_packets, line);
+        }
+        return driver_receive(data, size);
+    }
     struct hakiospcie_qrtr_header header = {0};
     unsigned offset;
     if (size >= sizeof(header) && data[0] == 1) {
@@ -2152,8 +2187,9 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
             }
         } else if (control.command == 4 && header.size >= sizeof(control)) {
             ipcr.services++;
-            hakiospcie_tl("wifi-pcie: QRTR service %#x version %u instance %u announced\n",
-                control.words[0], control.words[1] & 255, control.words[1] >> 8);
+            hakiospcie_tl("wifi-pcie: QRTR service %#x version %u instance %u announced at node %u port %#x\n",
+                control.words[0], control.words[1] & 255, control.words[1] >> 8,
+                control.words[2], control.words[3]);
             if (control.words[0] == 0x45 && (control.words[1] & 255) == 1) {
                 ipcr.service_node = control.words[2]; ipcr.service_port = control.words[3];
                 ipcr.service_instance = control.words[1] >> 8;
@@ -3085,6 +3121,14 @@ static bool driver_probe(void) {
     /* ath11k waits for the firmware inside lx_start(); on this machine that wait can be endless, and the boot thread
        must not go with it. Ninety seconds is more than the driver's own sixty-second deadline. */
     driver_start_result = -1;
+    /* HAKIOS: ask the radio to trace before the driver runs.  Whatever it says about the WMI that
+       never starts is then in the buffer by the time this stage gives up at 40 s, which is the only
+       place it can be heard: its HTC accepts our frames and its WMI never answers. */
+    if (wifi_qdss) {
+        hakiospcie_tl("wifi-pcie: QDSS is wanted (%u): the WLFW service is at node %u port %u\n",
+            wifi_qdss, ipcr.service_node, ipcr.service_port);
+        if (wifi_qdss & 1u) { qmi_qdss_ask(ipcr.service_node, ipcr.service_port); }
+    }
     hakiospcie_tl("wifi-pcie: starting ath11k on a thread of its own\n");
     if (hakiospcie_lx_os_thread("ath11k-start", driver_start_thread, NULL)) {
         hakiospcie_tl("wifi-pcie: the thread could not be made; the stage stops here\n");
@@ -4188,36 +4232,150 @@ qmi_probe_send(uint32_t node, uint32_t to_port, uint8_t transaction, uint8_t mes
     qrtr_send_raw(packet, total);
 }
 
+/* HAKIOS: non-zero when the firmware's own trace (QDSS) is wanted.  It is the only place the firmware
+ * says anything in its own words once its WMI never starts, so it is what a stage asks for when it
+ * wants reasons: wifi_qdss=1 arms it before ath11k runs, wifi_qdss=2 also answers the firmware's own
+ * request for trace memory (0x3f) if it makes one, wifi_qdss=3 does both. */
+unsigned
+hakios_qmi_qdss(void)
+{
+    return wifi_qdss;
+}
+
+/* HAKIOS: the memory the radio traces into.  It has to be memory the radio can write to, so an
+ * allocation with a bus address of its own -- not a window of the pool: the pool is what the memory
+ * exchange hands the firmware as its heap, and its tail is the firmware's to use as it likes. */
+bool
+hakios_qdss_memory(uint64_t *address, uint32_t *size)
+{
+    if (qdss_memory == 0 && (wifi_qdss & 16u)) {
+        unsigned want = wifi_qdss_size;
+        vm_offset_t kva;
+
+        if (want < 0x10000u) { want = 0x10000u; }
+        kva = radio_pool_kva();
+        if (kva != 0 && radio_pool_iova != 0 && wifi_qdss_at >= radio_pool_iova &&
+            (uint64_t)(wifi_qdss_at - radio_pool_iova) + want <= (uint64_t)radio_pool_size) {
+            qdss_memory = kva + (wifi_qdss_at - radio_pool_iova);
+            qdss_iova = wifi_qdss_at;
+            qdss_bytes = want;
+            memset((void *)qdss_memory, 0, want);
+            dma_flush(qdss_memory, want);
+            hakiospcie_tl("QMI probe: QDSS: %u bytes taken from the radio's own pool at %#llx "
+                "(the window the radio can reach)\n", want, (unsigned long long)qdss_iova);
+        } else {
+            hakiospcie_tl("QMI probe: QDSS: %#x is not inside the radio's pool (base %#llx, %u bytes)\n",
+                wifi_qdss_at, (unsigned long long)radio_pool_iova, radio_pool_size);
+        }
+    }
+    if (qdss_memory == 0) {
+        unsigned want = wifi_qdss_size;
+
+        if (want < 0x10000u) { want = 0x10000u; }
+        if (!dma_allocate(want, true, &qdss_memory, &qdss_iova)) {
+            hakiospcie_tl("QMI probe: QDSS: no %u bytes of trace memory could be had\n", want);
+            return false;
+        }
+        qdss_bytes = want;
+        hakiospcie_tl("QMI probe: QDSS: %u bytes of trace memory of our own at %#llx (the old window "
+            "was %#x, a piece of the pool)\n", want, (unsigned long long)qdss_iova, wifi_qdss_at);
+    }
+    if (address != NULL) { *address = qdss_iova; }
+    if (size != NULL) { *size = qdss_bytes; }
+    return true;
+}
+
+/* HAKIOS: the firmware's request for trace memory (QDSS 0x3f).  Its request names a size and a type
+ * for each segment and never an address: the host is the one that knows where the memory is.  Said
+ * out loud, because what it asks for is itself a word from the firmware, then answered. */
+void
+hakios_qdss_request(uint32_t node, uint32_t to_port, const uint8_t *body, unsigned length)
+{
+    unsigned at = 3, count = 0, tlv = 0;
+
+    if (!wifi_qdss || body == NULL || length < 7) { return; }
+    if (body[0] == 0x01) {                      /* TLV 1: the segments, with no _valid field */
+        tlv = (unsigned)body[1] | ((unsigned)body[2] << 8);
+        if (3 + tlv > length) { tlv = length - 3; }
+        if (tlv >= 4) {
+            count = (unsigned)body[at] | ((unsigned)body[at + 1] << 8) |
+                ((unsigned)body[at + 2] << 16) | ((unsigned)body[at + 3] << 24);
+            at += 4;
+        }
+        hakiospcie_tl("QMI probe: THE FIRMWARE ASKS FOR TRACE MEMORY (0x3f): %u segments\n", count);
+        for (unsigned n = 0; n < count && n < 8 && at + 12 <= 3 + tlv; n++) {
+            unsigned size = (unsigned)body[at] | ((unsigned)body[at + 1] << 8) |
+                ((unsigned)body[at + 2] << 16) | ((unsigned)body[at + 3] << 24);
+            unsigned type = (unsigned)body[at + 4] | ((unsigned)body[at + 5] << 8) |
+                ((unsigned)body[at + 6] << 16) | ((unsigned)body[at + 7] << 24);
+            unsigned cfg = (unsigned)body[at + 8] | ((unsigned)body[at + 9] << 8) |
+                ((unsigned)body[at + 10] << 16) | ((unsigned)body[at + 11] << 24);
+            hakiospcie_tl("QMI probe:   segment %u: type %u, %u bytes, %u configuration words\n",
+                n, type, size, cfg);
+            at += 12 + (cfg < 16 ? cfg * 8 : 0);
+        }
+    }
+    qmi_qdss_ask(node, to_port);
+}
+
 /* HAKIOS: hand the radio a trace buffer, an empty configuration, and the order to start tracing. */
+/* WLFW athdiag: read the firmware's own memory.  The request is one mandatory TLV holding
+   offset, memory type (1 io, 2 ahb, 3 ddr) and length; the answer carries the bytes. */
+static void
+qmi_athdiag_read(uint32_t node, uint32_t to_port, uint32_t offset, uint32_t type, uint32_t length)
+{
+	uint8_t body[24];
+	unsigned at = 0;
+	static unsigned athdiag_asked;
+
+	if (athdiag_asked) { return; }
+	athdiag_asked = 1;
+	body[at++] = 0x01; body[at++] = 12; body[at++] = 0x00;
+	for (unsigned i = 0; i < 4; i++) { body[at++] = (uint8_t)((offset >> (8 * i)) & 0xff); }
+	for (unsigned i = 0; i < 4; i++) { body[at++] = (uint8_t)((type >> (8 * i)) & 0xff); }
+	for (unsigned i = 0; i < 4; i++) { body[at++] = (uint8_t)((length >> (8 * i)) & 0xff); }
+	qmi_probe_send(node, to_port, 0x30, 0x30, body, at);
+	hakiospcie_tl("QMI probe: athdiag read asked: %u bytes at %#x, memory type %u, node %u port %u\n",
+	    length, offset, type, node, to_port);
+}
+
 static void
 qmi_qdss_ask(uint32_t node, uint32_t to_port)
 {
-    uint8_t body[40];
+    uint8_t body[64];
+    uint64_t address = 0;
+    uint32_t size = 0;
     unsigned at = 0;
 
     if (qdss_asked || !wifi_qdss) { return; }
+    if (!hakios_qdss_memory(&address, &size)) { return; }
     qdss_asked = 1;
-    /* 0x40 qdss trace mem info: TLV 0x01 = one byte of count, then 17-byte records */
-    body[at++] = 0x01; body[at++] = 18; body[at++] = 0x00;
-    body[at++] = 1;                             /* one segment */
-    for (unsigned i = 0; i < 8; i++) { body[at++] = (uint8_t)((wifi_qdss_at >> (8 * i)) & 0xff); }
-    for (unsigned i = 0; i < 4; i++) { body[at++] = (uint8_t)((wifi_qdss_size >> (8 * i)) & 0xff); }
+    /* 0x40 qdss trace mem info: TLV 1 = a four-byte count, then 17-byte records of {address, size,
+       type, restore}.  The firmware asked for a size; the address is the host's to name. */
+    body[at++] = 0x01; body[at++] = 21; body[at++] = 0x00;
+    body[at++] = 1; body[at++] = 0; body[at++] = 0; body[at++] = 0;          /* one segment */
+    for (unsigned i = 0; i < 8; i++) { body[at++] = (uint8_t)((address >> (8 * i)) & 0xff); }
+    for (unsigned i = 0; i < 4; i++) { body[at++] = (uint8_t)((size >> (8 * i)) & 0xff); }
     for (unsigned i = 0; i < 4; i++) { body[at++] = (uint8_t)((6u >> (8 * i)) & 0xff); }   /* type 6: QDSS */
-    body[at++] = 0;                             /* restore */
+    body[at++] = 0;                             /* restore: no */
     qmi_probe_send(node, to_port, 0x40, 0x40, body, at);
-    hakiospcie_tl("QMI probe: QDSS memory offered at %#x, %u bytes\n", wifi_qdss_at, wifi_qdss_size);
+    hakiospcie_tl("QMI probe: QDSS memory offered: %#llx, %u bytes, to node %u port %u\n",
+        (unsigned long long)address, size, node, to_port);
 
-    /* 0x44 qdss trace config download: total size 0, segment 0, no data, end */
+    /* 0x44 qdss trace config download: total size 0, segment 0, no data, end.  There is no
+       configuration file here, so one segment that says it is the end: the firmware then traces with
+       its own defaults, which is what a trace of "why did WMI not start" wants anyway. */
     at = 0;
-    body[at++] = 0x10; body[at++] = 4; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0;
-    body[at++] = 0x11; body[at++] = 4; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0;
-    body[at++] = 0x13; body[at++] = 1; body[at++] = 0; body[at++] = 1;
+    body[at++] = 0x01; body[at++] = 4; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0;
+    body[at++] = 0x02; body[at++] = 4; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0;
+    body[at++] = 0x03; body[at++] = 4; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0; body[at++] = 0;
+    body[at++] = 0x04; body[at++] = 1; body[at++] = 0; body[at++] = 1;
     qmi_probe_send(node, to_port, 0x41, 0x44, body, at);
     hakiospcie_tl("QMI probe: QDSS configuration sent empty, marked end\n");
 
     /* 0x45 qdss trace mode: on */
     at = 0;
-    body[at++] = 0x10; body[at++] = 4; body[at++] = 0; body[at++] = 1; body[at++] = 0; body[at++] = 0; body[at++] = 0;
+    body[at++] = 0x01; body[at++] = 4; body[at++] = 0; body[at++] = 1; body[at++] = 0; body[at++] = 0; body[at++] = 0;
     qmi_probe_send(node, to_port, 0x42, 0x45, body, at);
     hakiospcie_tl("QMI probe: QDSS tracing asked to start\n");
 }
@@ -4226,21 +4384,23 @@ qmi_qdss_ask(uint32_t node, uint32_t to_port)
 static void
 qmi_qdss_dump(void)
 {
-    unsigned offset, words = 0, shown = 0;
+    unsigned words = 0, shown = 0;
     volatile const uint32_t *base;
 
-    if (!wifi_qdss || radio_pool_memory == 0 || wifi_qdss_at < radio_pool_iova) { return; }
-    offset = (unsigned)(wifi_qdss_at - radio_pool_iova);
-    if (offset + wifi_qdss_size > radio_pool_size) { return; }
-    base = (volatile const uint32_t *)((vm_offset_t)radio_pool_memory + offset);
-    dma_flush((vm_offset_t)base, wifi_qdss_size);
-    for (unsigned i = 0; i < wifi_qdss_size / 4; i++) { if (base[i]) { words++; } }
-    hakiospcie_tl("QMI probe: the trace buffer at %#x holds %u non-zero words of %u\n",
-        wifi_qdss_at, words, wifi_qdss_size / 4);
-    for (unsigned i = 0; i < wifi_qdss_size / 4 && shown < 8; i += 4) {
+    if (!wifi_qdss) { return; }
+    if (qdss_memory == 0) {
+        hakiospcie_tl("QMI probe: the trace buffer never reached the radio (nothing was asked)\n");
+        return;
+    }
+    base = (volatile const uint32_t *)qdss_memory;
+    dma_flush(qdss_memory, qdss_bytes);
+    for (unsigned i = 0; i < qdss_bytes / 4; i++) { if (base[i]) { words++; } }
+    hakiospcie_tl("QMI probe: the trace buffer at %#llx holds %u non-zero words of %u\n",
+        (unsigned long long)qdss_iova, words, qdss_bytes / 4);
+    for (unsigned i = 0; i < qdss_bytes / 4 && shown < 8; i += 4) {
         if (base[i] || base[i + 1] || base[i + 2] || base[i + 3]) {
-            hakiospcie_tl("QMI probe: tracing %#x: %08x %08x %08x %08x\n",
-                wifi_qdss_at + i * 4, base[i], base[i + 1], base[i + 2], base[i + 3]);
+            hakiospcie_tl("QMI probe: tracing %#llx: %08x %08x %08x %08x\n",
+                (unsigned long long)qdss_iova + i * 4, base[i], base[i + 1], base[i + 2], base[i + 3]);
             shown++;
         }
     }
@@ -4248,7 +4408,7 @@ qmi_qdss_dump(void)
     {
         const char *text = (const char *)base;
         unsigned run = 0, at_start = 0, printed = 0;
-        for (unsigned i = 0; i < wifi_qdss_size && printed < 12; i++) {
+        for (unsigned i = 0; i < qdss_bytes && printed < 12; i++) {
             char c = text[i];
             bool ok = (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t';
             if (ok) {
@@ -4256,16 +4416,16 @@ qmi_qdss_dump(void)
                 run++;
             } else {
                 if (run >= 8) {
-                    hakiospcie_tl("QMI probe: trace text at %#x: %.*s\n",
-                        wifi_qdss_at + at_start, run > 120 ? 120 : (int)run, text + at_start);
+                    hakiospcie_tl("QMI probe: trace text at %#llx: %.*s\n",
+                        (unsigned long long)qdss_iova + at_start, run > 120 ? 120 : (int)run, text + at_start);
                     printed++;
                 }
                 run = 0;
             }
         }
         if (run >= 8 && printed < 12) {
-            hakiospcie_tl("QMI probe: trace text at %#x: %.*s\n",
-                wifi_qdss_at + at_start, run > 120 ? 120 : (int)run, text + at_start);
+            hakiospcie_tl("QMI probe: trace text at %#llx: %.*s\n",
+                (unsigned long long)qdss_iova + at_start, run > 120 ? 120 : (int)run, text + at_start);
         }
     }
 }
