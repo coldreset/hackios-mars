@@ -28,6 +28,8 @@ unsigned hakios_qmi_boot2_bare(void);
 unsigned hakios_qmi_off_before(void);
 unsigned hakios_qmi_mission_retry(void);
 unsigned hakios_qmi_ceq40(void);
+bool hakios_qmi_mode_raw(void);
+int hakios_qmi_mode_send(unsigned mode);
 unsigned hakios_qmi_boot2_cal(void);
 bool hakios_qmi_cal_restore(void);
 bool hakios_qmi_cal_restore(void);

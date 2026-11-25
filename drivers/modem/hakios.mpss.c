@@ -1465,7 +1465,14 @@ rpmh_command(const char *name, uint32_t value)
 static bool
 ipa_clock(bool on)
 {
-	bool ok = rpmh_command("IP0", BCM_VOTE(on, on ? 1u : 0u));   /* one resource, as Linux's rpmh clock driver does */
+	uint32_t level = 1;
+
+	/* The command database gives IP0 a level table (see modem_dbdump); vayu derived the vote from it
+	 * instead of sending a fixed word. This knob is how the levels get tried. */
+	if (PE_parse_boot_argn("modem_ipa_clk_level", &level, sizeof(level))) {
+		printf("mpss: %u: the IPA's clock is voted at level %u (modem_ipa_clk_level)\n", step, level);
+	}
+	bool ok = rpmh_command("IP0", BCM_VOTE(on, on ? (level & 0x3fffu) : 0u));   /* one resource, as Linux's rpmh clock driver does */
 
 	/*
 	 * The buses on the IPA's way to memory, voted for as Android's driver does while the IPA is on (its
@@ -2931,6 +2938,7 @@ ipa_firmware_load(void)
 	int32_t result;
 	bool ok = false;
 
+	bc(20);
 	PE_parse_boot_argn("modem_ipa_fw_at", &ipa_fw_memory, sizeof(ipa_fw_memory));
 	PE_parse_boot_argn("modem_ipa_regs", &ipa_regs_base, sizeof(ipa_regs_base));
 	ipa_regs.phys = ipa_regs_base;
@@ -2953,9 +2961,11 @@ ipa_firmware_load(void)
 		printf("mpss: %u: the IPA's clock is not on: its firmware is not loaded (a start without the clock ends the kernel)\n", step);
 		return false;
 	}
+	bc(21);
 	if (!option("modem_ipa_smmu_off") && !option("modem_ipa_smmu_after")) {
 		ipa_space_on();
 	}
+	bc(22);
 	char fw[80];
 	{
 		/* the IPA's firmware file is SoC-specific (dt: qcom,firmware-name of qcom,ipa_fws; "yupik_ipa_fws"
@@ -3037,6 +3047,7 @@ ipa_firmware_load(void)
 	 * answering when they do not match. The modem's .mdt has its hashes right behind the header, which is
 	 * why one page was enough there and went unnoticed.
 	 */
+	bc(23);
 	if (kmem_alloc(kernel_map, &page, round_page(header_size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		goto out;
@@ -3049,6 +3060,7 @@ ipa_firmware_load(void)
 	printf("mpss: %u: the IPA's header and its %u bytes of hashes are in a buffer of %u bytes at %#llx\n", step,
 	    (unsigned)(header_size > 0xd4 ? header_size - 0xd4 : 0), (unsigned)round_page(header_size),
 	    (unsigned long long)kvtophys(page));
+	bc(24);
 	if (!option("modem_ipa_raw") && !option("modem_ipa_after")) {
 		/*
 		 * Before the microcontroller is asked for, as Android does it: its local memory (the canaries, the modem's
@@ -3069,6 +3081,7 @@ ipa_firmware_load(void)
 		printf("mpss: %u: stopped before TrustZone is handed the IPA's header (modem_ipa_no_init)\n", step);
 		goto out;
 	}
+	bc(25);
 	bc(11);
 	printf("mpss: %u: HANDING TRUSTZONE THE IPA'S HEADER\n", step);
 	if (option("modem_ipa_shutdown_first")) {

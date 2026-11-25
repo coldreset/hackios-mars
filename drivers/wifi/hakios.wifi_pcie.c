@@ -1579,6 +1579,8 @@ static unsigned wifi_cfg_dumprd, cfg_dumprd_done;
 static unsigned wifi_cal_download;   /* send QMI 0x27 cal download once a mode answer lands */
 static int cal_download_done;
 static unsigned wifi_cal_report;  /* ask for the cal report before the mode request */
+static unsigned wifi_mode_raw;		/* send wlan mode <n> by hand (1 = FTM) */
+static unsigned mode_raw_done;
 static int calrep_done;
 static int msa_done;
 static int msa_first_done;
@@ -3823,6 +3825,7 @@ void hakiospcie_wifi_init(void) {
     PE_parse_boot_argn("wifi_off_before", &wifi_off_before, sizeof(wifi_off_before));
     PE_parse_boot_argn("wifi_mission_retry", &wifi_mission_retry, sizeof(wifi_mission_retry));
     PE_parse_boot_argn("wifi_ceq40", &wifi_ceq40, sizeof(wifi_ceq40));
+    PE_parse_boot_argn("wifi_mode_raw", &wifi_mode_raw, sizeof(wifi_mode_raw));
     PE_parse_boot_argn("wifi_mac_cal", &wifi_mac_cal, sizeof(wifi_mac_cal));
     PE_parse_boot_argn("wifi_boot2_cal", &wifi_boot2_cal, sizeof(wifi_boot2_cal));
 	PE_parse_boot_argn("wifi_cal_delay", &wifi_cal_delay, sizeof(wifi_cal_delay));
@@ -4535,6 +4538,12 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const 
 		}
 	}
 	if (length >= 7 && ((const uint8_t *)data)[3] == 0x22) { last_qmi_port = mine->id; }
+	if (wifi_mode_raw && mode_raw_done == 0 && length >= 18 && ((const uint8_t *)data)[3] == 0x22
+	    && ((const uint8_t *)data)[10] == 0x00) {
+		mode_raw_done = 1;
+		if (hakios_qmi_mode_send(wifi_mode_raw) == 0)
+			hakiospcie_tl("QMI probe: the FTM frame went out before the mission frame\n");
+	}
 
 	if (wifi_cal_report && !calrep_done && length >= 7 && ((const uint8_t *)data)[3] == 0x22) {
 		static const uint8_t calreq[7] = { 0x00, 0x42, 0x00, 0x26, 0x00, 0x04, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -5319,4 +5328,33 @@ hakiospcie_wifi_mhi_state(unsigned *ee, unsigned *bhi, unsigned *bhie)
     *ee = rd(bar, 0x128);           /* MHISTATUS: bits 5..0 are the execution environment */
     *bhi = rd(bar, 0x28);           /* BHI interrupt status */
     *bhie = rd(bar, 0x224);         /* BHI error status */
+}
+
+/*
+ * Send a wlan-mode request ourselves.  ath11k's own path refuses mode 1 (FTM) with -EINVAL before the
+ * frame reaches the QRTR link, and FTM is the one mode in which this firmware is expected to start the
+ * WLAN MAC without a calibration.  Frame: 00 xx 00 22 00 0b 00 | 01 04 00 <mode> 00 00 00 | 10 01 00 00.
+ */
+int
+hakios_qmi_mode_send(unsigned mode)
+{
+    uint8_t frame[18];
+    static uint32_t txn = 0x40;
+
+    if (qrtr_send_raw == 0 || ipcr.channels == 0 || ipcr.service_port == 0) {
+        return -1;
+    }
+    txn = (txn + 1) & 0xffff;
+    frame[0] = 0x00;
+    frame[1] = (uint8_t)(txn & 0xff);
+    frame[2] = (uint8_t)((txn >> 8) & 0xff);
+    frame[3] = 0x22;
+    frame[4] = 0x00;
+    frame[5] = 0x0b;
+    frame[6] = 0x00;
+    frame[7] = 0x01; frame[8] = 0x04; frame[9] = 0x00;
+    frame[10] = (uint8_t)mode; frame[11] = 0x00; frame[12] = 0x00; frame[13] = 0x00;
+    frame[14] = 0x10; frame[15] = 0x01; frame[16] = 0x00; frame[17] = 0x00;
+    hakiospcie_tl("QMI probe: the mode %u frame goes out by hand\n", mode);
+    return ipcr_qrtr_send(1, 0x4000u, ipcr.service_node, ipcr.service_port, frame, sizeof(frame)) > 0 ? 0 : -1;
 }
