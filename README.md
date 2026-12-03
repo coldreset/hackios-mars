@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/coldreset/hackios-mars">
-    <img src="docs/assets/banner.svg" alt="HakiOS · Xiaomi 11 Pro (mars)" width="100%">
+    <img src="docs/assets/banner.svg" alt="HakiOS Mars · Xiaomi 11 Pro (mars)" width="100%">
   </a>
 </p>
 
@@ -14,11 +14,12 @@
   <img alt="Boot" src="https://img.shields.io/badge/boot-RAM%20only-green?style=flat-square">
 </p>
 
-<h1 align="center">HakiOS · 小米 11 Pro (mars)</h1>
+<h1 align="center">HakiOS Mars · 小米 11 Pro (mars)</h1>
 
 <p align="center">
-  在 Android 旗舰上运行 <b>XNU</b> 与 <b>iOS 16.5 用户态</b><br>
-  RAM 启动 · 不刷分区 · 研究向移植项目
+  让 2021 年的小米旗舰，跑起 <b>XNU</b> 与 <b>iOS 16.5 用户态</b><br>
+  RAM 启动 · 不刷分区 · 研究向移植项目<br>
+  由 <a href="https://github.com/coldreset">coldreset</a> 维护 · 上游 <a href="https://github.com/oosexgang/hakios-xnu-kernel">HakiOS</a>
 </p>
 
 <p align="center">
@@ -34,6 +35,7 @@
 ## 目录
 
 - [项目简介](#项目简介)
+- [本项目与上游](#本项目与上游)
 - [当前进度](#当前进度)
 - [硬件平台](#硬件平台)
 - [系统架构](#系统架构)
@@ -53,6 +55,12 @@ HakiOS 把 Apple 开源的 **XNU 内核**（xnu-8796.121.2）适配到高通 SoC
 本项目是 HakiOS 的 **Xiaomi 11 Pro（mars / SM8350）** 移植仓库，基于上游 [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)，维护者为 [coldreset](https://github.com/coldreset)。它包含 mars 的设备配置、驱动适配、运行脚本与实机验证记录。
 
 **它不是**：不是刷机包，不是越狱工具，不是 iOS 模拟器，也不提供任何 Apple 版权文件。它是一张“研究用的试验台”。
+
+## 本项目与上游
+
+- **上游 [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel)**：XNU 内核移植、通用驱动、加载器与工具链。
+- **本项目（HakiOS Mars）**：小米 11 Pro（mars / SM8350）的设备层、驱动适配、实机 bring-up、验证记录与运行脚本，由 [coldreset](https://github.com/coldreset) 维护。
+- 本仓库保留上游的许可证与署名；对上游代码的修改以 patch / 新增文件的形式记录在 `xnu/`、`drivers/` 中。
 
 ## 当前进度
 
