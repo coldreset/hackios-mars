@@ -1,8 +1,8 @@
 # HakiOS
 
-[English](README.md) · [中文](README.zh.md) · Українська
+[English](README.en.md) · [中文](README.md) · Українська
 
-> **Зверніть увагу:** цей переклад відповідає попередній версії англійського README. Актуальні: [README.md](README.md) і документація в [docs/](docs/index.md): репозиторії пристроїв (`devices/<name>`, `socs/<soc>`), драйвери в конфігурації (`CONFIG_HAKIOS_*`), Metal.
+> **Зверніть увагу:** цей переклад відповідає попередній версії англійського README. Актуальні: [README.md](README.md) (中文) і [README.en.md](README.en.md) (English), а також документація в [docs/](docs/index.md): репозиторії пристроїв (`devices/<name>`, `socs/<soc>`), драйвери в конфігурації (`CONFIG_HAKIOS_*`), Metal.
 
 HakiOS — це адаптація ядра Darwin (відкритий XNU від Apple, xnu-8796.121.2) до Android-телефонів із Qualcomm, так
 само як Android — адаптація Linux до телефонів: власний завантажувач, власні драйвери, система конфігурацій
