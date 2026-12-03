@@ -1,135 +1,226 @@
-# HakiOS
+<p align="center">
+  <a href="https://github.com/coldreset/hackios-mars">
+    <img src="docs/assets/banner.svg" alt="HakiOS · Xiaomi 11 Pro (mars)" width="100%">
+  </a>
+</p>
 
-English · [中文](README.zh.md) · [Українська](README.uk.md)
+<p align="center">
+  <a href="https://github.com/coldreset/hackios-mars/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/coldreset/hackios-mars?style=flat-square&label=Stars"></a>
+  <a href="https://github.com/coldreset/hackios-mars/network/members"><img alt="Forks" src="https://img.shields.io/github/forks/coldreset/hackios-mars?style=flat-square&label=Forks"></a>
+  <a href="https://github.com/coldreset/hackios-mars/issues"><img alt="Issues" src="https://img.shields.io/github/issues/coldreset/hackios-mars?style=flat-square&label=Issues"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/coldreset/hackios-mars?style=flat-square&label=License"></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-XNU%20%2B%20iOS%2016.5-blue?style=flat-square">
+  <img alt="Device" src="https://img.shields.io/badge/device-Xiaomi%2011%20Pro%20(mars)-orange?style=flat-square">
+  <img alt="Boot" src="https://img.shields.io/badge/boot-RAM%20only-green?style=flat-square">
+</p>
 
-**Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) on Android phones with a Qualcomm SoC**, the way Android is Linux on
-phones: a boot loader of its own, drivers of its own, a configuration system and a version of its own. The same kernel runs in
-QEMU with nothing of Apple's and nothing of any phone's (`make qemu-open`).
+<h1 align="center">HakiOS · 小米 11 Pro (mars)</h1>
 
-**Documentation: [docs/](docs/index.md)**, also on the project's website (`hakios-web`). Start with [Getting started](docs/getting-started/index.md), [Port a device](docs/porting/index.md) or the
-[Architecture](docs/concepts/architecture.md).
+<p align="center">
+  在 Android 旗舰上运行 <b>XNU</b> 与 <b>iOS 16.5 用户态</b><br>
+  RAM 启动 · 不刷分区 · 研究向移植项目
+</p>
 
-## What works
+<p align="center">
+  <a href="README.en.md">English</a> · <b>简体中文</b> · <a href="README.uk.md">Українська</a>
+</p>
 
-| | POCO X5 Pro 5G (`redwood`) | QEMU `virt` |
+> **重要声明**
+>
+> 本项目是独立的开源研究项目，与 Apple、小米、高通均无关联。仓库不包含、也不分发 Apple 的 iOS/Darwin 系统文件、IPSW、App Store 内容、厂商固件、密钥或任何账号凭据。完整系统需要你使用自己合法持有的设备与固件自行准备；是否可以使用、如何合规使用，由你自行判断并承担全部责任。禁止将本项目用于商业用途、绕过 DRM、设备破解或其他违法用途。
+>
+> 默认全部在内存中运行，不写入手机分区；退出后手机回到原有 Android。请只在你自己拥有的设备上测试。
+
+## 目录
+
+- [项目简介](#项目简介)
+- [当前进度](#当前进度)
+- [硬件平台](#硬件平台)
+- [系统架构](#系统架构)
+- [快速开始](#快速开始)
+- [构建与启动](#构建与启动)
+- [项目结构](#项目结构)
+- [已知问题与路线图](#已知问题与路线图)
+- [参与贡献](#参与贡献)
+- [法律与许可](#法律与许可)
+- [致谢](#致谢)
+- [交流与反馈](#交流与反馈)
+
+## 项目简介
+
+HakiOS 把 Apple 开源的 **XNU 内核**（xnu-8796.121.2）适配到高通 SoC 的 Android 手机，目标是在不改动 Android 分区的前提下，让手机以 RAM Boot 方式启动 XNU，并在其上运行 **iOS 16.5 / Darwin 用户态**，获得接近 iPhone 的界面与交互。
+
+本项目是 HakiOS 的 **Xiaomi 11 Pro（mars / SM8350）** 移植仓库，基于上游 [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)，维护者为 [coldreset](https://github.com/coldreset)。它包含 mars 的设备配置、驱动适配、运行脚本与实机验证记录。
+
+**它不是**：不是刷机包，不是越狱工具，不是 iOS 模拟器，也不提供任何 Apple 版权文件。它是一张“研究用的试验台”。
+
+## 当前进度
+
+> 状态以实机日志为准；详细说明见 [docs/devices/mars.md](docs/devices/mars.md)。
+
+| 模块 | 状态 | 说明 |
 |---|---|---|
-| Lock screen, home screen, Control Center, the stock apps | yes | yes (slow: the CPU is emulated) |
-| Touch, multitouch, buttons | yes | yes |
-| All 8 CPU cores, the big one at 2.4 GHz | yes | no |
-| GPU rendering on Adreno (OpenGL ES through Mesa) | yes | no |
-| Speakers, microphone, the battery's level | yes | sound only |
-| Wi-Fi, cameras, vibration | yes | network only |
-| `/private/var` kept across reboots, Sileo, SSH | yes | no |
-| Metal | partly: a device Metal loads; buffers and libraries; nothing drawn yet | partly |
-| Cellular | partly: the modem is up, the SIM bound, the network seen; no registration yet | no |
-| Bluetooth, charging under this kernel, Apple's services | no | no |
+| 启动链 / 显示 | 已实机验证 | UEFI/xl 进入内存，1440×3200 点亮 |
+| 触摸 | 已实机验证 | ST FingerTip FTM5（SPI）；点按、拖动可用，Home/多任务手势仍有粗糙处 |
+| CPU | 已实机验证 | 8 核全部上线，A78/X1 可到最高 OPP（`cpufreq=1`） |
+| GPU | 已实机验证 | Adreno 660，21 步 bring-up；Mesa freedreno OpenGL ES |
+| 电池 | 已实机验证 | ADSP battmgr：容量、电压、电流、温度、充电状态 |
+| 温度 | 部分可用 | 全功能镜像 061724 读到 29/29 传感器，最高 81.9°C；设备配置表仍标为未启用 |
+| Wi-Fi | 部分可用 / 回归修复中 | QCA6490 PCIe；早期镜像已验证关联/DHCP/DNS/TCP；当前全功能镜像的 `board-2.bin` 打包回归导致 stage 24 失败 |
+| 蜂窝数据 | 部分可用 | 移动/联通/电信数据曾端到端验证；VoLTE 阻塞在 IMS bearer；全功能镜像因 `MODEM=1` segment 18 超限暂不含 modem |
+| 蓝牙 | 部分可用 | HCI、固件下载、bluetoothd、发现、对端发起配对已验证；iOS 发起配对仍待 pairing agent |
+| 音频 | 暂停 | CS35L41 + TERT_MI2S 已配置，PCM 有效但无声；暂停盲试寄存器 |
+| 按键 | 部分可用 | 电源/音量键可读，音量上键可达 backboardd；无音量条（无音频设备） |
+| 存储 | 部分可用 | 系统镜像常驻内存；UFS 写入未启用 |
+| App Store / Sileo | 已内置 / 未完整验证 | 两者在镜像中；未做端到端验证 |
+| 相机 / 传感器 / 振动 / GPS / NFC | 未开始 | 无对应驱动或未适配 |
+| USB 主机 | 待验证 | 全功能镜像测试项包含 `idevice_id` / `ideviceinfo` |
 
-Every part, as each device's own `device.conf` records it: [Devices](docs/devices/index.md). The rows about the lock screen and the
-apps describe what happens when you add layer 2 below yourself.
+## 硬件平台
 
-## The three layers
-
-1. **The open core**: the kernel port, the loader, the drivers, the tools. All source, in these repositories.
-2. **What you put on top**: the kernel can start a user space that you supply. It was built so that it can start the Darwin userland 16.5
-   user space, which you lay out yourself from files you download from Apple; nothing of it is shipped, and nothing is
-   circumvented to get it. Whether you may do that, and whether you want to, is your decision.
-3. **Apple's services** (activation, Apple ID, iCloud, the App Store): not supported and not a goal.
-
-By default the loader goes into RAM through `fastboot boot`, the system lives in RAM for a session, and a reboot brings the phone
-back to its own Android. The one thing written by default is the loader's own log (a few KB) to the `logdump` partition; with
-`ufs_write=1` the kernel writes only to a partition `darwin` that you create yourself. This is a research bench, not a ROM.
-
-## Quick start
-
-```sh
-git clone https://github.com/oosexgang/hakios-xnu-kernel.git hakios
-cd hakios
-make doctor           # what this machine lacks, and what to do
-make qemu-open        # the open kernel in QEMU: nothing of Apple's, nothing of a phone's
-```
-
-Darwin in QEMU (Linux, 12 GB of disk, Apple's IPSW downloaded for you), and a session on the phone:
-[QEMU](docs/getting-started/qemu.md), [On the phone](docs/getting-started/phone.md).
-
-```sh
-make redwood_defconfig   # the phone's configuration: the common kernel + the SC7280's + the phone's own
-make kernel              # the kernel with the drivers that configuration builds
-make phone SECS=600      # a 10-minute session on the phone, in RAM
-```
-
-## Repositories: common, SoC, device, UEFI
-
-| Repository | What |
+| 项目 | 规格 |
 |---|---|
-| [hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel/tree/main) | **common**: the kernel port, every common driver, the loader, user space, the tools, this documentation, and `devices/qemu` |
-| [hakios-sm7325](https://github.com/oosexgang/hakios-sm7325) | POCO X5 Pro 5G: its defconfig, status, UEFI platform, firmware script, and its SoC's layer (`soc/`: the Qualcomm SC7280 family) |
-| [hakios-uefi](https://github.com/oosexgang/hakios-uefi) | the firmware that starts the loader: Mu-Silicium with HakiOS's boot path, banner and name, and HakiOS's U-Boot (`u-boot/`) |
-| [hakios-metal](https://github.com/oosexgang/hakios-metal) | Metal's command model on the Adreno, through the kernel's GPU driver |
+| 设备 | Xiaomi 11 Pro（`mars`） |
+| SoC | Qualcomm SM8350 “lahaina” / Snapdragon 888 |
+| 内存 | 12 GB |
+| 屏幕 | 1440×3200 AMOLED，120 Hz |
+| GPU | Adreno 660 |
+| Wi-Fi | QCA6490（PCIe） |
+| 音频 | CS35L41 双 I2C 功放 + TERT_MI2S |
+| 存储 | UFS 3.1（本项目默认只读/RAM） |
 
-`devices/manifest.conf` in the common repository names each one and the revision it is at; `tools/hakios-device.py sync` clones them
-into `devices/` and `uefi/`. One repository per device: it carries its SoC's layer, and `tools/hakios-device.py new` makes one. [How the repositories fit](docs/porting/repositories.md).
+## 系统架构
 
-```sh
-git clone https://github.com/oosexgang/hakios-xnu-kernel.git hakios && cd hakios
-tools/hakios-device.py sync      # the SoC, device and UEFI repositories, at the revisions the manifest names
+```mermaid
+graph TD
+    A[U-Boot / xl RAM Loader] --> B[XNU 8796.121.2]
+    B --> C[Darwin / iOS 16.5 用户态<br/>由你自行准备]
+    B --> D[HakiOS 驱动层]
+    D --> E[显示 / 触摸 / GPU / CPU]
+    D --> F[Wi-Fi / 蓝牙 / 基带]
+    D --> G[音频 / 电池 / 温度]
+    C --> H[SpringBoard / 设置 / Sileo / App Store]
 ```
 
-A device of your own is a repository over the common one: `tools/hakios-device.py new` makes it from the phone's own device tree,
-with every phone driver left out until it is ported. Each driver is an option of the kernel's own configuration (`CONFIG_HAKIOS_*`,
-XNU's `options` and `conf/files`), so a device's defconfig builds exactly the drivers it has.
-[Port a device](docs/porting/index.md), [Drivers in the configuration](docs/drivers-config.md).
+> 图中“iOS 16.5 用户态”不在本仓库中；你需要使用自己合法持有的 IPSW，在本机解包生成系统镜像。仓库只提供内核、驱动、加载器和工具。
 
-## What is in the repository, and what never is
+运行方式：
 
-In it: only our own code and data: the patch to Apple's open-source XNU (`xnu/hakios.patch`, APSL 2.0) and our files, the boot
-loader, our programs and libraries, the tools, `prebuilt/` (built from this source; the loader **without** any Apple data:
-`make loader` makes the one that starts Darwin, on your machine, from your own IPSW), and the device and SoC directories.
+- 默认 `fastboot boot` / `xl` 进入内存，系统在 RAM 中运行；
+- 不刷写分区；长按电源键退出并回到 Android；
+- 仅在显式开启 `ufs_write=1` 且你自行创建 `darwin` 分区时才会写入。
 
-Never in it: any file of Darwin (you build the system image on your machine from an IPSW you get yourself and hand to
-`sysimage/unpack.sh`; nothing is downloaded for you, decrypted or circumvented); the phone's firmware (pulled from your own phone into
-`fw-*/`, which git ignores); keys, certificates, activation, or anything that would make the phone pass as an iPhone to Apple.
+## 快速开始
 
-And no vendor binary of any kind — not Apple's and not the SoC vendor's: no UEFI DXE blobs, no firmware images, no
-touch-controller firmware headers. The loader and the kernel under `prebuilt/` are built from this source on your machine
-(`make loader`, `make kernel`); everything else a session needs, it reads from the phone you own.
+> 以下命令以 mars 为例；完整步骤与参数见 [docs/devices/mars.md](docs/devices/mars.md) 和 [docs/getting-started/](docs/getting-started/index.md)。
 
-## Independent, and Apple-free at the core
+### 环境
 
-HakiOS is an independent research project. It is **not affiliated with or endorsed by Apple**;
-"Darwin", "iPhone", "XNU" and "Apple" are named only to describe what the code works with. The core
-kernel, the boot loader and the open tools build and run with nothing of Apple's:
+- Linux（Ubuntu 22.04+ 推荐）
+- `adb`、`fastboot`
+- Python 3、clang/lld、make
+- 一台已解锁 Bootloader 的小米 11 Pro（mars）
+- 你自己的 iOS 16.5 IPSW 与手机固件（仓库不提供）
+
+### 获取源码
 
 ```sh
-make qemu-open      # the open kernel + a placeholder loader + a tiny raw-syscall user space, in QEMU
+git clone https://github.com/coldreset/hackios-mars.git
+cd hackios-mars
 ```
 
-No IPSW, no Darwin user space, no firmware. Booting the stock Darwin user space (`make qemu`,
-`make phone`) is an optional path that needs the IPSW and the phone's firmware, which you supply
-from your own device.
+### 构建
 
-## Licenses and the legal side
+```sh
+python3 tools/hakios-config.py defconfig mars mini touch perf power
+make kernel
+SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
+```
 
-My code is under the license of the files it changes: the XNU patch under the Apple Public Source
-License 2.0 (Apple publishes XNU under it; the terms are met: changes are published as source,
-notices are kept), the rest as the file headers say. Darwin, its images, Apple's trademarks and the
-phone's firmware belong to their owners, are not in this repository and are not distributed by me;
-everyone takes them from their own phone and their own IPSW. "Darwin", "iPhone" and "Apple" are
-named only to describe what the code works with. If you believe a file here infringes anyone's
-rights, open an issue and I will remove it.
+> 具体开关以你的设备配置为准；`SYSTEM=1` 会生成常驻系统镜像。构建脚本会检查你本机的 IPSW/固件路径。
 
-The detail is in separate files: `LEGAL.md` (what is and is not distributed, and the limits of
-these statements), `COMPLIANCE.md` (how the APSL 2.0 and other terms are met, and the items still
-to verify), `THIRD_PARTY_LICENSES.md` (every third-party component with origin and license), and
-`NOTICE` (the short canonical list). None of this is legal advice.
+## 构建与启动
 
-hakios is an experimental project focused on bringing darwin to android hardware. our goal is to make hakios free and accessible to everyone.
+```sh
+export DEVICE=mars
+adb reboot bootloader
+./devices/mars/run.sh 1800
+```
 
-owners:
-@oodze - founder
-@netusd - adversting / ceo-dev
-@wannqn - dev 
-@hxfuxyyXD - dev
-Rhaenja Hun（杭润嘉） — Developer / Sponsor
+> `run.sh` 会先检查镜像与开关；缺少任何一项会拒绝启动。测试结束后长按电源键约 15 秒返回 Android，然后确认：
 
-tym sicilium for the sources!
+```sh
+adb shell getprop sys.boot_completed   # 应为 1
+```
 
+## 项目结构
+
+| 目录 | 内容 |
+|---|---|
+| `drivers/` | mars 及通用驱动：显示、触摸、GPU、Wi-Fi、蓝牙、音频、电源、温度、基带 |
+| `xnu/` | 对 Apple 开源 XNU 的补丁与新增文件（APSL 2.0） |
+| `xnuloader/` | UEFI 加载器 |
+| `userland/` | 用户态程序、库、镜像构建、launchd 任务 |
+| `devices/mars/` | mars 的设备配置、U-Boot、设备树、运行脚本 |
+| `docs/` | 架构、移植、驱动、法律与设备文档 |
+| `prebuilt/` | 由本仓库源码构建的内核/加载器/用户态（不含 Apple 数据） |
+| `tools/` | APFS、固件、配置、测试工具 |
+| `wifi/lx/` | Linux 兼容层与 ath11k 适配 |
+
+## 已知问题与路线图
+
+- **Wi-Fi**：全功能镜像的 `board-2.bin` 打包回归；下一步恢复已验证的 board 文件并重测 Wi-Fi-only，再回到全功能镜像。
+- **音频**：CS35L41 + TERT_MI2S 已配置但无声；暂停盲试 AFE 寄存器，下一步决定是否移植 Android 的 DAI 链路或停止。
+- **蓝牙**：对端发起配对可用；iOS 发起配对需要 pairing agent / IO capability，待补。
+- **蜂窝 / IMS**：`MODEM=1` 的 segment 18 超出保留内存；全功能镜像暂不含 modem，蜂窝证据来自独立 CT 运行。
+- **相机 / 传感器 / 振动 / GPS / NFC**：尚未开始。
+- **App Store / Sileo**：已内置，未端到端验证。
+- **链接密钥持久化**：推迟到双系统持久化阶段。
+
+## 参与贡献
+
+欢迎提交 Issue / PR。请遵守：
+
+1. 只提交你自己有权发布的代码与文档；
+2. 不提交 Apple 系统文件、厂商固件、密钥、Wi-Fi 密码、蓝牙地址或任何账号凭据；
+3. 一次 PR 只做一件事，并在描述中写清实机验证结果；
+4. 不破坏 RAM Boot / 不刷分区的默认行为；
+5. 新增驱动请附上来源与许可证说明。
+
+## 法律与许可
+
+- **XNU 修改**（`xnu/hakios.patch`、`xnu/files/`、`drivers/`）：Apple Public Source License 2.0，见 [LICENSE.APSL](LICENSE.APSL) 与 [COMPLIANCE.md](COMPLIANCE.md)。
+- **本项目原创代码**（`xnuloader/`、`userland/src/`、`tools/`、`docs/`、`devices/` 等）：MIT，见 [LICENSE](LICENSE)。
+- **第三方组件**：见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [NOTICE](NOTICE)。
+- **不分发**：Apple 的 Darwin/iOS 文件、IPSW、App Store 内容、厂商固件、密钥、证书、激活数据。详细说明见 [LEGAL.md](LEGAL.md)。
+
+> 本项目与 Apple Inc. 无任何关联；Apple、iPhone、Darwin、XNU 等商标归其各自所有者。若你认为仓库中的某个文件侵犯了你的权利，请开 Issue，我们会处理。
+
+## 致谢
+
+- [Apple XNU](https://github.com/apple-oss-distributions/xnu)（APSL 2.0）
+- [U-Boot](https://www.denx.de/wiki/U-Boot)（GPL-2.0+）
+- [Linux ath11k](https://wireless.wiki.kernel.org/en/users/drivers/ath11k)（GPL/BSD）
+- [Mesa / freedreno](https://www.mesa3d.org/)（MIT 等）
+- [Procursus / Sileo](https://procursus.social/)（各自许可证）
+- 上游 [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) 与所有贡献者
+
+## 交流与反馈
+
+- Bug / 功能建议：[Issues](https://github.com/coldreset/hackios-mars/issues)
+- 讨论：[Discussions](https://github.com/coldreset/hackios-mars/discussions)
+- QQ / 微信群：待补充（可在 Issue 中提议）
+
+## Star 历史
+
+[![Star History Chart](https://api.star-history.com/svg?repos=coldreset/hackios-mars&type=Date)](https://star-history.com/#coldreset/hackios-mars&Date)
+
+## 贡献者
+
+<a href="https://github.com/coldreset/hackios-mars/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=coldreset/hackios-mars" />
+</a>
+
+---
+
+<p align="center">如果这个项目对你有帮助，欢迎 Star / Fork / 提交 Issue。</p>

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" role="img" aria-label="HakiOS · Xiaomi 11 Pro (mars)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="0.55" stop-color="#111a33"/>
+      <stop offset="1" stop-color="#1b2a4a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5ac8fa"/>
+      <stop offset="1" stop-color="#0a84ff"/>
+    </linearGradient>
+    <filter id="glow">
+      <feGaussianBlur stdDeviation="8" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1280" height="400" fill="url(#bg)"/>
+  <g opacity="0.16" stroke="#5ac8fa" stroke-width="1">
+    <path d="M0 80h1280M0 160h1280M0 240h1280M0 320h1280"/>
+    <path d="M160 0v400M320 0v400M480 0v400M640 0v400M800 0v400M960 0v400M1120 0v400"/>
+  </g>
+  <circle cx="1080" cy="90" r="180" fill="#0a84ff" opacity="0.12"/>
+  <circle cx="980" cy="340" r="120" fill="#5ac8fa" opacity="0.08"/>
+  <text x="72" y="132" font-family="'Noto Sans SC','Microsoft YaHei','PingFang SC',Arial,sans-serif" font-size="64" font-weight="700" fill="#f5f7ff">HakiOS</text>
+  <text x="72" y="186" font-family="'Noto Sans SC','Microsoft YaHei','PingFang SC',Arial,sans-serif" font-size="26" fill="#a9c4ff">Xiaomi 11 Pro · mars · SM8350</text>
+  <text x="72" y="238" font-family="'Noto Sans SC','Microsoft YaHei','PingFang SC',Arial,sans-serif" font-size="30" font-weight="600" fill="#ffffff">在 Android 旗舰上运行 XNU 与 iOS 16.5 用户态</text>
+  <text x="72" y="286" font-family="'Noto Sans SC','Microsoft YaHei','PingFang SC',Arial,sans-serif" font-size="20" fill="#8fa8d8">RAM Boot · 不刷分区 · 研究向移植项目</text>
+  <g transform="translate(1020 60)">
+    <rect x="0" y="0" width="150" height="280" rx="26" fill="#05070f" stroke="#3b5b8c" stroke-width="2"/>
+    <rect x="10" y="12" width="130" height="256" rx="18" fill="url(#accent)" opacity="0.18"/>
+    <rect x="55" y="22" width="40" height="6" rx="3" fill="#0b1020"/>
+    <circle cx="75" cy="200" r="34" fill="none" stroke="#5ac8fa" stroke-width="2" opacity="0.8"/>
+    <path d="M75 176v24l16 10" stroke="#5ac8fa" stroke-width="3" fill="none" stroke-linecap="round"/>
+  </g>
+  <rect x="0" y="396" width="1280" height="4" fill="url(#accent)"/>
+</svg>
