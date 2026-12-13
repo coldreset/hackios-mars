@@ -22,11 +22,11 @@
 | storage | partly | the system image is resident in RAM; var_store / UFS writes not enabled |
 | buttons | partly | CONFIG_HAKIOS_BUTTONS reads the power and volume keys (presses, releases, hold times) but no event reaches backboardd yet; all three keys are read (power, volume up, volume down), volume up reaches backboardd as VolumeIncrement, and no volume bar appears because this port has no audio device |
 | battery | works | the audio DSP's battery manager over PMIC_RTR_ADSP_APPS (adsp=1, CONFIG_HAKIOS_ADSP): capacity, voltage, current, temperature, charge and the charger's state every 10 s |
-| thermal | no | the driver is in the tree, off in this device's config |
+| thermal | no | CONFIG_HAKIOS_THERMAL=y and the trip points now come from the device tree, but nothing has been read on this device yet |
 | wifi | works | QCA6490 over PCIe: association, DHCP, DNS and TCP verified on real hardware; long-session stability not yet measured |
 | cellular | partly | China Mobile data verified end to end through en1; other carriers unverified, and VoLTE is blocked at IMS bearer provisioning |
 | bluetooth | partly | UART, cold HCI identity, hpbtfw10/hpnv10 download, reset and address readback verified; no full host stack or UI yet |
-| audio | no | the driver is in the tree, off in this device's config |
-| camera | no | the driver is in the tree, off in this device's config |
+| audio | no | CONFIG_HAKIOS_CS35L41 + CONFIG_HAKIOS_SOUND_MARS build: two CS35L41 on qupv3_se8_i2c (0x40 "RCV", 0x42 right, reset GPIO15, IRQs 44/116) configured for TERT_TDM_RX_0 (AFE port 0x9020, group 0x9120) through the DSP's ADM/ASM; no device run yet |
+| camera | no | the driver in the tree describes the POCO X5 Pro's four sensors; mars's own (GN2, IMX350, OV08A10) are not written, and CONFIG_HAKIOS_CAMERA is not set |
 
 The state is what has been seen on this device, written down in `devices/mars/device.conf`; a part the table does not name has not been looked at.

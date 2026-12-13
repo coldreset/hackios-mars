@@ -68,20 +68,22 @@ HakiOS 把 Apple 开源的 **XNU 内核**（xnu-8796.121.2）适配到高通 SoC
 
 | 模块 | 状态 | 说明 |
 |---|---|---|
-| 启动链 / 显示 | 已实机验证 | UEFI/xl 进入内存，1440×3200 点亮 |
+| 启动链 / 显示 | 已实机验证 | UEFI/xl 进入内存，1440×3200 点亮；常驻根镜像移到 4 GB 以上，低 8 MB 留给 Wi-Fi 的 MHI ring |
 | 触摸 | 已实机验证 | ST FingerTip FTM5（SPI）；点按、拖动可用，Home/多任务手势仍有粗糙处 |
 | CPU | 已实机验证 | 8 核全部上线，A78/X1 可到最高 OPP（`cpufreq=1`） |
 | GPU | 已实机验证 | Adreno 660，21 步 bring-up；Mesa freedreno OpenGL ES |
-| 电池 | 已实机验证 | ADSP battmgr：容量、电压、电流、温度、充电状态 |
-| 温度 | 部分可用 | 全功能镜像 061724 读到 29/29 传感器，最高 81.9°C；设备配置表仍标为未启用 |
-| Wi-Fi | 部分可用 / 回归修复中 | QCA6490 PCIe；早期镜像已验证关联/DHCP/DNS/TCP；当前全功能镜像的 `board-2.bin` 打包回归导致 stage 24 失败 |
-| 蜂窝数据 | 部分可用 | 移动/联通/电信数据曾端到端验证；VoLTE 阻塞在 IMS bearer；全功能镜像因 `MODEM=1` segment 18 超限暂不含 modem |
-| 蓝牙 | 部分可用 | HCI、固件下载、bluetoothd、发现、对端发起配对已验证；iOS 发起配对仍待 pairing agent |
-| 音频 | 暂停 | CS35L41 + TERT_MI2S 已配置，PCM 有效但无声；暂停盲试寄存器 |
+| 电池 | 已实机验证 | ADSP battmgr：容量、电压、电流、温度、充电状态；PMIC 侧同时记录充电状态 |
+| 温度 | 驱动已开，本机未验证 | 热区改由设备树读取，换板只改 dts；`CONFIG_HAKIOS_THERMAL=y`，尚无 mars 上的实机读数 |
+| Wi-Fi | 已实机验证 | QCA6490 PCIe：关联、DHCP、DNS、TCP 均已验证；station 面拆出供 AHB/PCIe 共用；固件异常会留下 RDDM/QDSS 转储；长稳未测 |
+| 蜂窝数据 | 部分可用 | 移动数据端到端验证；VoLTE 仍被 IMS 挡下——MCFG 选择已排除（`hVoLTE_OPNMKT_CT` 与 Android 对同一张卡的选择一致），剩下注册时序 |
+| 蓝牙 | 部分可用 | UART、冷启动 HCI 身份、固件下载、复位与地址回读已验证；无完整 host 栈与界面 |
+| 音频 | 仅编译通过 | CS35L41（双 I2C 功放）、sound_mars 与 Q6VOICE 已完成；WSA 未启用，尚未在设备上运行 |
 | 按键 | 部分可用 | 电源/音量键可读，音量上键可达 backboardd；无音量条（无音频设备） |
 | 存储 | 部分可用 | 系统镜像常驻内存；UFS 写入未启用 |
-| App Store / Sileo | 已内置 / 未完整验证 | 两者在镜像中；未做端到端验证 |
-| 相机 / 传感器 / 振动 / GPS / NFC | 未开始 | 无对应驱动或未适配 |
+| App Store / Sileo | 已内置 / 未完整验证 | 两者在镜像中；App Store 下载的 App 受 FairPlay 保护，无法运行，侧载未加密 IPA 可行 |
+| 相机 | 驱动在树，本机未适配 | `hakios.camera.c`（4309 行）、`hakios.torch.c`、`hakios.camera.h` 与 `xl camera` 取帧链都在，但寄存器、sensor 与引脚是 POCO X5 Pro 的四个 sensor；mars 的 GN2 / IMX350 / OV08A10 与它零重叠，`fw-camera/` 也未随仓库提供 |
+| 振动 | 驱动在树，本机未启用 | Awinic AW86927 线性马达（`hakios.haptic.c`，1005 行），波形来自 `fw-haptic/`，该目录未随仓库提供 |
+| 传感器 / GPS / NFC | 未开始 | 无对应驱动 |
 | USB 主机 | 待验证 | 全功能镜像测试项包含 `idevice_id` / `ideviceinfo` |
 
 ## 硬件平台
@@ -177,12 +179,13 @@ adb shell getprop sys.boot_completed   # 应为 1
 
 ## 已知问题与路线图
 
-- **Wi-Fi**：全功能镜像的 `board-2.bin` 打包回归；下一步恢复已验证的 board 文件并重测 Wi-Fi-only，再回到全功能镜像。
-- **音频**：CS35L41 + TERT_MI2S 已配置但无声；暂停盲试 AFE 寄存器，下一步决定是否移植 Android 的 DAI 链路或停止。
+- **蜂窝 / IMS**：数据已通，VoLTE 卡在 IMS。MCFG 已排除——PDC 选中的 `hVoLTE_OPNMKT_CT` 与 Android 对同一张 CT 卡报的 `NV#71546=7` 一致；IPv4 回 `208 PDN_IPV4_CALL_DISALLOWED`，IPv6 回 `9/1 prefix unavailable`，说明请求本身没问题。剩下唯一假设是时序：Android 在 NR SA 完全注册、operator 非空后才发 IMS Start，这里发得早。下一步给隔离 IMS PDN 加注册闸门（`modem_ims_gate_ms`），判据是 `pcscf` 变非空。完整记录见 [docs/cellular-mars.md](docs/cellular-mars.md)。
+- **音频**：CS35L41 与 sound_mars 已编进内核，但从未在设备上跑过；下一步实机看 `cs35l41: Enable(1)` 是否超时，`-110` 按 IRQ1 轮询的已知问题处理。
+- **相机**：驱动与 `/dev/hakios-camera` 接口齐备，但整篇是 POCO X5 Pro 的硬件描述。要在 mars 上用，需按 GN2 / IMX350 / OV08A10 重写 `sensors[]`、CCI 引脚、PMIC LDO、camcc PLL 与 CSIPHY/CSID/IFE，再按 `cam=1`→`cam=4` 逐级验证。
 - **蓝牙**：对端发起配对可用；iOS 发起配对需要 pairing agent / IO capability，待补。
-- **蜂窝 / IMS**：`MODEM=1` 的 segment 18 超出保留内存；全功能镜像暂不含 modem，蜂窝证据来自独立 CT 运行。
-- **相机 / 传感器 / 振动 / GPS / NFC**：尚未开始。
-- **App Store / Sileo**：已内置，未端到端验证。
+- **Wi-Fi**：长稳未测；`readme-zh` 与 `wifi-pcie` 两条旧分支的内容已并入 main。
+- **App Store**：受 FairPlay 限制，不是移植进度问题——模拟的 SEP 拿不到解密密钥；侧载未加密 IPA 可行。
+- **振动 / 传感器 / GPS / NFC**：振动驱动在树但缺波形文件，其余无驱动。
 - **链接密钥持久化**：推迟到双系统持久化阶段。
 
 ## 参与贡献

@@ -27,8 +27,9 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | **`HAKIOS_ADSP`**<br>the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too. Needs the DSP's firmware from the phone (fw-audio/) | `hakios.adsp.c` |  | `adsp=`, `adsp_again=`, `adsp_apr_trace=`, `adsp_apr_wait=`, `adsp_keep=`, `adsp_listen=`, `adsp_memory=`, `adsp_new=` and 5 more | built |  | built | |
 | **`HAKIOS_SPEAKER`**<br>the two speaker amplifiers on I2C, and their watch of temperature and battery | `hakios.speaker.c` |  | `speaker_probe=` |  |  | built | |
 | **`HAKIOS_SOUND`**<br>redwood's sound (sound=N): what the DSP's services are told for the TDM port 0x9000, the feeder, and the speakers' guard that limits what the amplifiers get. The amplifiers are SPEAKER's; without it the port and the stream still run and Darwin's frames reach the DSP (unheard, nothing on the AP side plays them) | `hakios.sound.c`<br>`hakios.guard.c` | `HAKIOS_ADSP` | `sound=`, `sound_below=`, `sound_gain=`, `sound_guard_as=`, `sound_pause=`, `sound_secs=` |  |  | built | |
-| **`HAKIOS_SOUND_MARS`**<br>mars's sound (sound=N): Darwin's frames to the audio DSP's AFE port 0xb000 (WSA_CDC_DMA_RX_0) through ADM/ASM and the SMMU. No TDM group, clock or slot map, no amplifier; the codec (hakios.wsa.c's WSA macro, SWR master, WSA883x, SD_N) is not up yet and is not faked | `hakios.sound_mars.c` | `HAKIOS_ADSP` |  | built |  |  | |
-| **`HAKIOS_WSA`**<br>mars WSA883x/SoundWire speaker path (skeleton: WSA macro, SWR, WSA883x, SD_N) | `hakios.wsa.c` | `HAKIOS_ADSP` |  | built | built | built | |
+| **`HAKIOS_CS35L41`**<br>mars's two Cirrus CS35L41 speaker amplifiers on qupv3_se8_i2c (0x40 "RCV", 0x42 right, reset GPIO15, IRQs 44/116): reset, register identification and the TDM (DSP_A) format, enable/mute/stop | `hakios.cs35l41.c` |  | `cs35l41=` | built | built | built | |
+| **`HAKIOS_SOUND_MARS`**<br>mars's sound (sound=N): Darwin's frames to TERT_TDM_RX_0, AFE port 0x9020 in group 0x9120 (8 x 32-bit slots at 48 kHz, two 16-bit channels), through ADM/ASM and the SMMU; the CS35L41 are enabled once the port's clock runs. No LPASS register is written: the DSP owns the interface | `hakios.sound_mars.c` | `HAKIOS_ADSP`, `HAKIOS_CS35L41` | `sound=`, `sound_pause=`, `sound_secs=` | built |  |  | |
+| **`HAKIOS_WSA`**<br>RETIRED/doc-only: the WSA883x/SoundWire premise is not mars (mars-audio-overlay.dtsi disables WSA and uses CS35L41); the file records the correction and compiles no path. CONFIG_HAKIOS_WSA is not set | `hakios.wsa.c` | `HAKIOS_ADSP` |  |  | built | built | |
 | **`HAKIOS_MIC`**<br>the microphones, through the audio DSP (mic=N) | `hakios.mic.c` | `HAKIOS_ADSP`, `HAKIOS_SOUND` | `mic=`, `mic_adc=`, `mic_input=`, `mic_main=`, `mic_secs=`, `mic_tap=`, `mic_test=` |  |  | built | |
 | **`HAKIOS_VIRTIO_SOUND`**<br>QEMU's virtio sound device as the player of /dev/hakios-audio (virtio_sound=1). QEMU only | `hakios.virtio_sound.c` |  | `virtio_sound=` | built | built | built | |
 
@@ -36,7 +37,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_BT`**<br>Qualcomm QCA6490/WCN6855 Bluetooth bring-up: pin and UART diagnostics, GENI-only checkpoint (bt=3 bt_dry=69), UART/RX checkpoint (bt=3 bt_dry=72), cold identity (bt=3 bt_dry=70), and rampatch/NVM (bt=3 bt_dry=71). Firmware is staged read-only from fw-bt/; the supply vote is shared with Wi-Fi. | `hakios.bt.c`<br>`hakios.bt_identity.cpp` | `HAKIOS_WIFI_PCIE` | `bt=`, `bt_again=`, `bt_dry=`, `bt_native=`, `bt_src=` | built |  | built | |
+| **`HAKIOS_BT`**<br>Qualcomm QCA6490/WCN6855 Bluetooth bring-up: pin and UART diagnostics, GENI-only checkpoint (bt=3 bt_dry=69), UART/RX checkpoint (bt=3 bt_dry=72), cold identity (bt=3 bt_dry=70), and rampatch/NVM (bt=3 bt_dry=71). Firmware is staged read-only from fw-bt/; the supply vote is shared with Wi-Fi. | `hakios.bt.c`<br>`hakios.bt_identity.cpp` | `HAKIOS_WIFI_PCIE` | `bt=`, `bt_again=`, `bt_dry=`, `bt_src=` | built |  | built | |
 
 ## camera
 
@@ -49,7 +50,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_SOCINFO`**<br>the chip's identity from the firmware's shared memory: kern.hakios.soc_* (socinfo=1). Any Qualcomm SoC that keeps SMEM item 137; where the shared memory is comes from soc_smem= | `hakios.socinfo.c` |  | `soc_smem=`, `soc_smem_size=`, `socinfo=` |  |  | built | |
+| **`HAKIOS_SOCINFO`**<br>the chip's identity from the firmware's shared memory: kern.hakios.soc_* (socinfo=1). Any Qualcomm SoC that keeps SMEM item 137; where the shared memory is comes from soc_smem= | `hakios.socinfo.c` |  | `soc_smem=`, `soc_smem_size=`, `socinfo=` | built |  | built | |
 
 ## gpu
 
@@ -77,7 +78,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_QMI`**<br>QMI messages over the IPC router: how the Wi-Fi firmware's service and the modem's are spoken to | `hakios.qmi.c` |  |  | built |  | built | |
-| **`HAKIOS_MODEM`**<br>the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1, the SIM and the network registration. Research; needs fw-modem/ from the phone | `hakios.mpss.c`<br>`hakios.cell.c`<br>`hakios.nas.c`<br>`hakios.voice.c`<br>`hakios.ipa.c` | `HAKIOS_QMI`, `HAKIOS_UFS` | `modem_again=`, `modem_apn=`, `modem_buffer=`, `modem_cell_probe=`, `modem_cell_probe_dst=`, `modem_checkpoint=`, `modem_checkpoint_read=`, `modem_data_nobind=` and 156 more | built |  | built | |
+| **`HAKIOS_MODEM`**<br>the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1, the SIM and the network registration. Research; needs fw-modem/ from the phone | `hakios.mpss.c`<br>`hakios.cell.c`<br>`hakios.nas.c`<br>`hakios.voice.c`<br>`hakios.ipa.c` | `HAKIOS_QMI`, `HAKIOS_UFS` | `modem_again=`, `modem_apn=`, `modem_buffer=`, `modem_cell_probe=`, `modem_cell_probe_dst=`, `modem_checkpoint=`, `modem_checkpoint_read=`, `modem_data_nobind=` and 160 more | built |  | built | |
 
 ## net
 
@@ -89,11 +90,11 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_BATTERY`**<br>the battery: kern.hakios.battery_*, and HakiosBattery, the IOPMPowerSource Darwin reads the charge from (the state comes from the audio DSP's battery manager, with adsp=1) | `hakios.battery.c`<br>`hakios.battery.cpp` |  | `battery_shared_pa=` |  |  | built | |
+| **`HAKIOS_BATTERY`**<br>the battery: kern.hakios.battery_*, and HakiosBattery, the IOPMPowerSource Darwin reads the charge from (the state comes from the audio DSP's battery manager, with adsp=1) | `hakios.battery.c`<br>`hakios.battery.cpp` |  | `battery_shared_pa=` | built |  | built | |
 | **`HAKIOS_CPUFREQ`**<br>the clock of the cores the kernel runs on (cpufreq=1), and the memory bus's votes (ddr=) | `hakios.cpufreq.c` |  | `cpufreq=`, `cpuload=`, `ddr=`, `ddr_rest=`, `ddr_vote=`, `membench=` | built |  | built | |
-| **`HAKIOS_THERMAL`**<br>the SoC's temperature sensors (thermal=1): kern.hakios.thermal_*, and the run handed back to the loader when the phone gets too hot (thermal_stop=) | `hakios.thermal.c` |  | `thermal=`, `thermal_log=`, `thermal_poll=`, `thermal_stop=`, `thermal_tm0=`, `thermal_tm1=` |  |  | built | |
-| **`HAKIOS_PMIC`**<br>the blocks of the power-management chips the SPMI arbiter shows, and the PMIC's clock (pmic=1); read only | `hakios.pmic.c` |  | `pmic=`, `pmic_list=` |  |  | built | |
-| **`HAKIOS_BATTGUARD`**<br>the run handed back to the loader before the battery is flat (battery_stop=<percent>) | `hakios.battguard.c` |  | `battery_stop=`, `battery_stop_poll=` |  |  | built | |
+| **`HAKIOS_THERMAL`**<br>the SoC's temperature sensors (thermal=1): kern.hakios.thermal_*, and the run handed back to the loader when the phone gets too hot (thermal_stop=) | `hakios.thermal.c` |  | `thermal=`, `thermal_log=`, `thermal_poll=`, `thermal_stop=`, `thermal_tm0=`, `thermal_tm1=` | built |  | built | |
+| **`HAKIOS_PMIC`**<br>the blocks of the power-management chips the SPMI arbiter shows, and the PMIC's clock (pmic=1); read only | `hakios.pmic.c` |  | `pmic=`, `pmic_list=` | built |  | built | |
+| **`HAKIOS_BATTGUARD`**<br>the run handed back to the loader before the battery is flat (battery_stop=<percent>) | `hakios.battguard.c` |  | `battery_stop=`, `battery_stop_poll=` | built |  | built | |
 
 ## storage
 
