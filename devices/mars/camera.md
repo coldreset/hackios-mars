@@ -70,13 +70,16 @@ The register-set style: S5KGN2 and S5K3T2 are **SMIA** (`REGS_SMIA`); OV13B10 an
 addresses** (`REGS_OV16`, the ID at 0x300b). GN2 is the only one on **C-PHY**, which the CSIPHY driver has to be
 told (redwood never had a C-PHY sensor).
 
-## What is left to write
+## What is left
 
-1. `drivers/camera/hakios.camera_mars.c` — a copy of `hakios.camera.c` (4,309 lines) with `sensors[]` replaced
-   by the table above, and `drivers/map` + `drivers/camera/conf` given the `CAMERA_MARS` driver
-   (`requires CAMERA`, `default n`, like `SOUND_MARS`).
-2. `CONFIG_HAKIOS_CAMERA_MARS=y` in `devices/mars/configs/mars.config` (today it says
-   `# CONFIG_HAKIOS_CAMERA is not set`).
-3. The four `.tab` files move to the small image's `fw/` (the driver reads them at run time from there, not
-   from the kernel).
-4. `device.conf`: `camera missing` becomes `partial`/`works` as `cam=1..5` starts answering.
+1. **Written** (commit `abf86925`): `drivers/camera/hakios.camera_mars.c`, a copy of `hakios.camera.c`
+   (4,309 lines) with `sensors[]` replaced by the table above and the header rewritten for this phone;
+   `drivers/map` and `drivers/camera/conf` carry `CAMERA_MARS`; `CONFIG_HAKIOS_CAMERA_MARS=y`;
+   `hakios.stubs.c`'s camera guard accepts the name too, so both drivers can be built. The kernel links.
+2. The four `.tab` files must reach the small image's `fw/` (the driver reads them at run time, not
+   from the kernel). They are in `fw-camera/`, which is gitignored exactly as redwood's are.
+3. Nothing has run on the phone yet. The order is `cam=1` (a look, reading only), `cam=2` (power up
+   and the chip ID), `cam=3` (the CSID's test pattern into memory), `cam=4` (the sensor's own frames),
+   `cam=5` (the same frames to Darwin). `cam_sensor=wide|front|ultra|tele` picks one; no argument
+   means the wide.
+4. `device.conf` says `camera partial`. It becomes `works` once `cam=2` answers on the phone.
