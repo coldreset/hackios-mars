@@ -18,9 +18,30 @@ driver SPEAKER
 driver SOUND
 	file    bsd/dev/hakios.sound.c
 	file    bsd/dev/hakios.guard.c
-	requires ADSP SPEAKER
-	help    the speakers playing (sound=N): what the DSP's services are told, the feeder, and the speakers' guard
-	help    that limits what the amplifiers get
+	requires ADSP
+	help    redwood's sound (sound=N): what the DSP's services are told for the TDM port 0x9000, the feeder, and the
+	help    speakers' guard that limits what the amplifiers get. The amplifiers are SPEAKER's; without it the port and
+	help    the stream still run and Darwin's frames reach the DSP (unheard, nothing on the AP side plays them)
+
+driver CS35L41
+	file    bsd/dev/hakios.cs35l41.c
+	help    mars's two Cirrus CS35L41 speaker amplifiers on qupv3_se8_i2c (0x40 "RCV", 0x42 right, reset GPIO15,
+	help    IRQs 44/116): reset, register identification and the TDM (DSP_A) format, enable/mute/stop
+
+driver SOUND_MARS
+	file    bsd/dev/hakios.sound_mars.c
+	requires ADSP CS35L41
+	default n
+	help    mars's sound (sound=N): Darwin's frames to TERT_TDM_RX_0, AFE port 0x9020 in group 0x9120 (8 x 32-bit
+	help    slots at 48 kHz, two 16-bit channels), through ADM/ASM and the SMMU; the CS35L41 are enabled once the
+	help    port's clock runs. No LPASS register is written: the DSP owns the interface
+
+driver WSA
+	file    bsd/dev/hakios.wsa.c
+	requires ADSP
+	default n
+	help    RETIRED/doc-only: the WSA883x/SoundWire premise is not mars (mars-audio-overlay.dtsi disables WSA and
+	help    uses CS35L41); the file records the correction and compiles no path. CONFIG_HAKIOS_WSA is not set
 
 driver MIC
 	file    bsd/dev/hakios.mic.c

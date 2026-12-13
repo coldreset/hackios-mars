@@ -74,6 +74,19 @@ void hakios_speaker_quiesce(void);     /* powered down at once, without sleeping
 uint32_t hakios_speaker_monitor(bool tell);
 
 /*
+ * mars's speakers (drivers/audio/hakios.cs35l41.c): two Cirrus CS35L41 on qupv3_se8_i2c, 0x40 "RCV"
+ * and 0x42 right, one shared reset on TLMM 15, interrupts 44 and 116.  They take TDM (DSP_A) from
+ * TERT_TDM_RX_0, AFE port 0x9020.  prepare() resets them, reads them and configures the format;
+ * start() enables and unmutes them (only once the DSP's TDM clock runs); stop() mutes and powers down.
+ */
+void hakios_cs35l41_init(void);        /* boot-arg cs35l41=1: a read-only look (reset, DEVID/REVID) */
+bool hakios_cs35l41_prepare(void);
+bool hakios_cs35l41_start(void);
+bool hakios_cs35l41_healthy(void);
+void hakios_cs35l41_stop(void);
+void hakios_cs35l41_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
+
+/*
  * The speakers' guard (drivers/audio/hakios.guard.c): what the samples go through in the feeder on their
  * way to the amplifiers, for want of the DSP's speaker protection. Levels in eighths of a dB.
  */
@@ -107,6 +120,7 @@ void hakios_audio_record_fed(const int16_t *frames, uint32_t count);
  */
 struct hakios_apr_answer {
 	uint32_t opcode, token, length;         /* length: of the payload, in bytes */
+	uint32_t from_service, from_port;       /* the DSP endpoint that answered; create sessions return their handle in from_port */
 	uint32_t words[64];
 };
 typedef bool (*hakios_apr_events_t)(uint8_t service, uint16_t port, uint32_t opcode, uint32_t token, const uint32_t *payload,

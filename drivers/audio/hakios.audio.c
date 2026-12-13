@@ -356,6 +356,7 @@ hakios_audio_init(void)
 	audio_recording_init();
 	hakios_virtio_sound_init();
 	hakios_speaker_init();
+	hakios_cs35l41_init();          /* mars: boot-arg cs35l41=1, a read-only look at the two I2C amplifiers */
 	hakios_haptic_init();
 	hakios_torch_init();
 	hakios_camera_init();

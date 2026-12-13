@@ -1,0 +1,3 @@
+# Audio checkpoint: print the route; the user plays a native ringtone from Clock or Settings.
+echo 'rc.audio: start'
+/redwood/bin/sound_test wait 90 route

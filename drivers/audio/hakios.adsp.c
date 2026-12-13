@@ -99,6 +99,8 @@
 #include <sys/hakios.audio.h>
 #include <sys/hakios.input.h>
 
+#include "hakios.q6voice.h"
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
@@ -1052,11 +1054,13 @@ root_file(const char *name, uint64_t *size)
 
 static bool from_root;                  /* the image is in memory of ours (root_file()), to be given back once written */
 
-/* For the sound (hakios.sound.c): a file of /fw on the root, read whole into memory of ours, and given back. */
+static const uint8_t *image_file(const char *name, uint64_t *size);
+
+/* For the sound (hakios.sound.c, hakios.cs35l41.c): the small image's fw/ first, then /fw on the root. */
 const uint8_t *
 hakios_adsp_fw_file(const char *name, uint64_t *size)
 {
-	return root_file(name, size);
+	return image_file(name, size);
 }
 
 void
@@ -1064,7 +1068,10 @@ hakios_adsp_fw_free(const uint8_t *data, uint64_t size)
 {
 	uint8_t *ours = __DECONST(uint8_t *, data);
 
-	kfree_data(ours, size);
+	if (from_root) {
+		kfree_data(ours, size);
+		from_root = false;
+	}
 }
 
 /* A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of /fw on the root (above). */
@@ -2522,8 +2529,43 @@ struct apr_header {
 	uint32_t token, opcode;
 };
 
+static int apr_trace_enabled = -1;
+static unsigned apr_trace_count;
+
+static void
+apr_trace_packet(const char *direction, const struct apr_header *header, uint32_t payload)
+{
+	const char *service_name = "unknown";
+
+	if (apr_trace_enabled < 0) {
+		uint32_t enabled = 0;
+
+		PE_parse_boot_argn("adsp_apr_trace", &enabled, sizeof(enabled));
+		apr_trace_enabled = enabled != 0;
+	}
+	if (!apr_trace_enabled || __atomic_fetch_add(&apr_trace_count, 1, __ATOMIC_RELAXED) >= 512) {
+		return;
+	}
+	switch (header->from_service) {
+	case APR_SVC_ADSP_CORE: service_name = "CORE"; break;
+	case 4: service_name = "AFE"; break;
+	case 5: service_name = "VSM"; break;
+	case 6: service_name = "VPM"; break;
+	case 7: service_name = "ASM"; break;
+	case 8: service_name = "ADM"; break;
+	case 9: service_name = "MVM"; break;
+	case 10: service_name = "CVS"; break;
+	case 11: service_name = "CVP"; break;
+	default: break;
+	}
+	printf("adsp: apr-trace: %s service=%u(%s) domain=%u port=%u to=%u/%u/%u opcode=%#x token=%#x bytes=%u\n",
+	    direction, header->from_service, service_name, header->from_domain, header->from_port, header->to_service,
+	    header->to_domain, header->to_port, header->opcode, header->token, payload);
+}
+
 static struct {
 	uint32_t opcode, token, length;
+	uint32_t from_service, from_port;
 	uint32_t words[64];
 	volatile bool there;
 } apr_answer;
@@ -2561,6 +2603,7 @@ apr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	payload = (header.size < length ? header.size : length) - header_length;
+	apr_trace_packet("RX", &header, payload);
 	apr_in++;
 	if (header.token != apr_waited_for || apr_waited_for == 0) {
 		hakios_apr_events_t events = apr_events;
@@ -2591,6 +2634,8 @@ apr_input(const uint8_t *data, uint32_t length)
 	apr_answer.length = payload;
 	apr_answer.opcode = header.opcode;
 	apr_answer.token = header.token;
+	apr_answer.from_service = header.from_service;
+	apr_answer.from_port = header.from_port;
 	/* (released: the thread that waits must not see "there" before the words and the token above, as with battmgr's answers) */
 	os_atomic_store(&apr_answer.there, true, release);
 }
@@ -2628,6 +2673,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	if (ms == 0) {
 		/* (sent and not waited for: what comes back is the events' handler's) */
 		header->token = token;
+		apr_trace_packet("TX", header, length);
 		error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
 		apr_out += error == 0;
 		return error == 0;
@@ -2642,6 +2688,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	header->token = token;
 	apr_answer.there = false;
 	apr_waited_for = token;
+	apr_trace_packet("TX", header, length);
 	error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
 	if (error != 0) {
 		printf("adsp: apr: > opcode %#x to service %u: NOT SENT (%d)\n", opcode, service, error);
@@ -2654,6 +2701,8 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 					answer->opcode = apr_answer.opcode;
 					answer->token = apr_answer.token;
 					answer->length = apr_answer.length;
+					answer->from_service = apr_answer.from_service;
+					answer->from_port = apr_answer.from_port;
 					memcpy(answer->words, apr_answer.words, sizeof(answer->words));
 				}
 				break;
