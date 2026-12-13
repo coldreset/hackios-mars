@@ -35,7 +35,7 @@ def main():
     nodes = mod.nodes_of(open(args[0], "rb").read())
     phandle_reg = {}
     for path, props in nodes.items():
-        if "compatible" in props and b"qcom,tsens26xx" in props["compatible"] and "phandle" in props:
+        if "compatible" in props and (b"qcom,tsens26xx" in props["compatible"] or b"qcom,tsens24xx" in props["compatible"]) and "phandle" in props:
             reg = cells(props["reg"])             # srot base/size, tm base/size
             phandle_reg[cells(props["phandle"])[0]] = reg[2] if len(reg) >= 4 else reg[0]
     zones = []

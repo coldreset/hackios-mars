@@ -233,6 +233,9 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	case SIOCSIFADDR:
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
+	case SIOCGIFFLAGS:
+		request->ifr_flags = ifnet_flags(ifp);
+		break;
 	case SIOCSIFFLAGS:
 		/* running whenever it is up: the link is there or it is not, nothing is switched on */
 		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
@@ -297,6 +300,7 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 		return;
 	}
 	n->up = up;
+	ifnet_set_flags(n->ifp, up ? IFF_RUNNING : 0, IFF_RUNNING);
 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }

@@ -50,6 +50,7 @@
  *   bt=1           the look
  *   bt=2           the look, then the supplies and the reset line (the Wi-Fi half is left off)
  *   bt=3           level 2, then the UART: its state, then an HCI Reset at each candidate clock
+ *   bt_native=1     after firmware acceptance, expose a persistent com.apple.uart.bluetooth H4 stream
  *                  (bt_dry=20 sends the QCA version request 0xfc00/0x19 first -- what the chip
  *                  answers before it will talk HCI at all)
  *   bt_again=<s>   the second look this many seconds later (0: no second look; 30)
@@ -57,6 +58,18 @@
  *   bt_dry=51      level 3, then the rom's wake pulse: five candidate bytes, each sent alone and followed by an
  *                  HCI Reset, the wire listened to after every one
  *   bt_dry=52      level 3, then the switch driven high first and 51's sweep after it
+ *   bt_dry=68      power/reset and UART clock/revision only; no HCI setup
+ *   bt_dry=69      GENI engine setup and FIFO drain only; no RX/HCI command
+ *   bt_dry=70      cold QCA identity and board-id read over bounded H4; no firmware write
+ *   bt_dry=72      UART/RX setup and quiesce only; no HCI command
+ *   bt_dry=73      HCI configuration without starting RX
+ *   bt_dry=74      HCI configuration and RX start without quiesce
+ *   bt_dry=75/78/79/80 HCI transport / packing / word length / watermarks, without RX
+ *   bt_dry=76/77    plus IRQ clear / plus FIFO drain, without RX
+ *   bt_dry=85       send one HCI Reset after setup, without waiting or quiesce
+ *   bt_dry=86       send HCI Reset and wait for Command Complete, without quiesce
+ *   bt_dry=87       cold QCA identity and board-id read without quiesce
+ *   bt_dry=71      select hpbtfw10/hpbtfw21 by ROM, download matched NVM, reset and verify HCI/address
  */
 #include <stdint.h>
 #include <kern/clock.h>
@@ -67,9 +80,20 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/kauth.h>
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <sys/termios.h>
+
+#include "hakios.bt_firmware.h"
+#include "hakios.bt_protocol.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern bool HakiosBluetoothIdentity(const uint8_t *address, bool ready);
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -165,19 +189,24 @@ look_again(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 /* Level 3 is defined below, after the serial engine it writes to; the power thread calls it once the chip is out of
    reset. */
 static void uart_after_power(void);
+static void bt_switch(bool high);
+static bool bt_hci_cold_preflight(void);
 
-/* Level 2: the supplies, then the Bluetooth half's reset line, then the pins again. The chip's enable lines are read
-   first: a half that something else has already enabled is left alone. */
+/* Level 2: the supplies, then the Bluetooth half's reset line, then the pins again. Wi-Fi may already hold the shared
+   supplies; that must not suppress Bluetooth's own reset. */
 static void
 power_thread(void *arg, __unused wait_result_t result)
 {
-	uint32_t wl_cfg = rd(GPIO_CFG(64)), wl_io = rd(GPIO_IO(64));
 	uint32_t bt_cfg = rd(GPIO_CFG(65)), bt_io = rd(GPIO_IO(65));
 	uint32_t cfg, io;
 
 	say("bt: level 2: the supplies, then the Bluetooth half's reset line\n");
-	if ((((wl_cfg | bt_cfg) & CFG_OUTPUT) != 0) && (((wl_io | bt_io) & 2) != 0)) {
-		say("bt: a radio half is already enabled (gpio64 or gpio65 drives high); not touching its power\n");
+	if (bt_dry >= 70) {
+		if (!bt_hci_cold_preflight()) {
+			return;
+		}
+	} else if (((bt_cfg & CFG_OUTPUT) != 0) && ((bt_io & 2) != 0)) {
+		say("bt: Bluetooth is already enabled; not touching its power\n");
 		return;
 	}
 	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
@@ -187,6 +216,9 @@ power_thread(void *arg, __unused wait_result_t result)
 		if (!on) {
 			return;
 		}
+	}
+	if (bt_dry >= 70) {
+		bt_switch(false);
 	}
 	cfg = rd(GPIO_CFG(BT_EN));
 	io = rd(GPIO_IO(BT_EN));
@@ -284,9 +316,11 @@ power_thread(void *arg, __unused wait_result_t result)
 #define SE_TX_FIFO(n)           (0x700 + 4 * (n))
 #define SE_TX_FIFO_STATUS       0x800
 #define SE_RX_FIFO_STATUS       0x804
+#define SE_TX_FIFO_DEPTH        0xe24
 #define SE_TX_WATERMARK         0x80c
 #define SE_RX_WATERMARK         0x810
 #define SE_RX_RFR_WATERMARK     0x814
+#define SE_RFR_CTRL             0x2ac
 
 #define SER_CLK_EN              (1u << 0)
 #define CLK_DIV_SHFT            4
@@ -302,7 +336,7 @@ power_thread(void *arg, __unused wait_result_t result)
 #define S_RX_FIFO_LAST_EN       (1u << 27)
 #define M_SEC_IRQ_EN            (1u << 31)
 #define UART_START_TX_OPCODE    (1u << 27)
-#define UART_START_READ_OPCODE  (1u << 27)
+#define UART_START_READ_OPCODE  ((1u << 27) | 0x80u)
 #define M_CMD_PARAMS_SHFT       2 /* the length sits in M_CMD0 above the opcode */
 #define FIFO_WORDS_MSK          0x1ffffffu
 /* Linux's qcom_geni_serial.c: SE_UART_LOOPBACK_CFG is 0x22c, RX_TX_SORTED is bit 0.
@@ -315,6 +349,10 @@ power_thread(void *arg, __unused wait_result_t result)
 #define UART_PACKING_CFG1       0xc3e0eu
 #define UART_TX_WATERMARK_CONSOLE 8u
 #define UART_RX_WATERMARK_CONSOLE 8u
+#define FIFO_BYTES              4u
+#define RX_LAST                 (1u << 31)
+#define RX_LAST_BYTE_VALID_MASK (7u << 28)
+#define RX_LAST_BYTE_VALID_SHFT 28
 
 /* GCC's QUPV3 wrapper 2: core, both AHB clocks, the 2x core and SE 4, all in one register */
 #define GCC_QUPV3_WRAP2_GATES   0x52010
@@ -343,6 +381,29 @@ static void
 gcc_change(unsigned offset, uint32_t mask, uint32_t value)
 {
 	wr(gcc_regs + offset, (rd(gcc_regs + offset) & ~mask) | (value & mask));
+}
+
+static bool
+bt_hci_cold_preflight(void)
+{
+	uint32_t cfg = rd(GPIO_CFG(BT_EN)), io = rd(GPIO_IO(BT_EN));
+
+	if ((io & 1u) != 0 || ((cfg & CFG_OUTPUT) != 0 && (io & 2u) != 0)) {
+		say("bt: hci: cold start refused; Bluetooth reset pin reads high\n");
+		return false;
+	}
+	return true;
+}
+
+static bool
+bt_hci_uart_idle_preflight(void)
+{
+	if ((rd(se + SE_STATUS) & 0x1001) != 0 || (rd(se + SE_TX_FIFO_STATUS) & 0xfffffffu) != 0 ||
+	    (rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+		say("bt: hci: cold start refused; UART sequencer or FIFO is active\n");
+		return false;
+	}
+	return true;
 }
 
 static bool
@@ -404,7 +465,7 @@ uart_init(void)
 static void
 uart_divisor(unsigned serial_clock, unsigned baud)
 {
-	uint32_t cfg = SER_CLK_EN | ((serial_clock / (baud * 32)) << CLK_DIV_SHFT);
+	uint32_t cfg = SER_CLK_EN | ((serial_clock / (baud * 16)) << CLK_DIV_SHFT);
 
 	wr(se + SE_SER_M_CLK_CFG, cfg);
 	wr(se + SE_SER_S_CLK_CFG, cfg);
@@ -437,19 +498,12 @@ uart_send_raw(const uint8_t *bytes, unsigned length)
 	   geni_se_setup_m_cmd writes it. Without it the engine is asked to send nothing. */
 	wr(se + SE_M_CMD0, (length << M_CMD_PARAMS_SHFT) | UART_START_TX_OPCODE);
 	delay(1);
-	/* One FIFO word is four bytes: writing five bytes as five writes to word 0 leaves only
-	   the last of them in the engine. */
-	for (unsigned i = 0; i < length; i += 4) {
-		uint32_t word = (uint32_t)bytes[i];
+	for (unsigned i = 0; i < length; i += FIFO_BYTES) {
+		uint32_t word = 0;
+		unsigned take = length - i < FIFO_BYTES ? length - i : FIFO_BYTES;
 
-		if (i + 1 < length) {
-			word |= (uint32_t)bytes[i + 1] << 8;
-		}
-		if (i + 2 < length) {
-			word |= (uint32_t)bytes[i + 2] << 16;
-		}
-		if (i + 3 < length) {
-			word |= (uint32_t)bytes[i + 3] << 24;
+		for (unsigned j = 0; j < take; j++) {
+			word |= (uint32_t)bytes[i + j] << (24 - 8 * j);
 		}
 		wr(se + SE_TX_FIFO(0), word);
 	}
@@ -466,7 +520,7 @@ uart_send(const uint8_t *bytes, unsigned length)
 		if (!uart_wait(se, SE_M_IRQ_STATUS, M_TX_FIFO_WATERMARK_EN, M_TX_FIFO_WATERMARK_EN, 50)) {
 			return false;
 		}
-		wr(se + SE_TX_FIFO(0), bytes[i]);
+		wr(se + SE_TX_FIFO(0), (uint32_t)bytes[i] << 24);
 		wr(se + SE_M_IRQ_CLEAR, M_TX_FIFO_WATERMARK_EN);
 		if (!uart_wait(se, SE_M_IRQ_STATUS, M_CMD_DONE_EN, M_CMD_DONE_EN, 50)) {
 			return false;
@@ -476,43 +530,32 @@ uart_send(const uint8_t *bytes, unsigned length)
 	return true;
 }
 
-/* One RX FIFO word carries four bytes; the last word says how many of its bytes are real
-   (RX_LAST bit 31, RX_LAST_BYTE_VALID bits 30..28). Reading one byte per word dropped three of
-   every four bytes and never looked at the flags. */
+/* GENI UART packs four bytes, most-significant first, into each FIFO word. */
 static unsigned
 uart_drain(uint8_t *out, unsigned most)
 {
 	uint32_t status = rd(se + SE_RX_FIFO_STATUS);
-	unsigned words = status & FIFO_WORDS_MSK;
-	unsigned bytes = words * 4;
+	unsigned words = status & FIFO_WORDS_MSK, got = 0;
 
-	if (status & (1u << 31)) {			/* RX_LAST: the last word is partial */
-		unsigned partial = (status >> 28) & 7u;
+	for (unsigned i = 0; i < words && got < most; i++) {
+		uint32_t word = rd(se + SE_RX_FIFO(0));
+		unsigned take = FIFO_BYTES;
 
-		if (partial != 0) {
-			bytes -= 4 - partial;
-		}
-	}
-	if (bytes > most) {
-		bytes = most;
-	}
-	for (unsigned i = 0; i < bytes; i++) {
-		if ((i & 3) == 0) {
-			uint32_t word = rd(se + SE_RX_FIFO(0));
+		if (i + 1 == words && (status & RX_LAST) != 0) {
+			unsigned valid = (status & RX_LAST_BYTE_VALID_MASK) >> RX_LAST_BYTE_VALID_SHFT;
 
-			out[i] = (uint8_t)(word & 0xff);
-			if (i + 1 < bytes) {
-				out[i + 1] = (uint8_t)((word >> 8) & 0xff);
-			}
-			if (i + 2 < bytes) {
-				out[i + 2] = (uint8_t)((word >> 16) & 0xff);
-			}
-			if (i + 3 < bytes) {
-				out[i + 3] = (uint8_t)((word >> 24) & 0xff);
+			if (valid != 0) {
+				take = valid;
 			}
 		}
+		if (take > most - got) {
+			take = most - got;
+		}
+		for (unsigned j = 0; j < take; j++) {
+			out[got++] = (uint8_t)(word >> (24 - 8 * j));
+		}
 	}
-	return bytes;
+	return got;
 }
 
 /* Whatever the engine has in its fifo within the time given. */
@@ -588,7 +631,7 @@ uart_reset_at(unsigned serial_clock)
    divisor are written, and only then is the divider's root turned on. Linux's table for this engine
    (drivers/clk/qcom/gcc-sm8350.c, gcc_qupv3_wrap2_s4_clk_src) has 7,372,800 Hz as GPLL0's even output (source 6)
    with M 384 and N 15,625 and a hidden divider of one: 300 MHz * 384 / 15,625 = 7,372,800, which is 115,200 * 32 *
-   2, so the engine's own divisor for 115,200 baud is 2. D is the complement of M, as clk-rcg2 writes it. */
+   2, so the engine's own divisor for 115,200 baud is 2. The SM8350 table uses complemented N and D values. */
 static void
 uart_clock_set(void)
 {
@@ -606,24 +649,25 @@ uart_clock_set(void)
 	if (bt_dry == 2) {
 		goto readback;
 	}
-	/* Hidden divider 1, source 6 (GPLL0's even output, 300 MHz), and the hardware clock control bit the working
-	   engines have. 300 MHz * 384 / 15,625 = 7,372,800 Hz, the rate U-Boot gives this engine's family. */
-	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 4, (1u << 20) | (1u << 8) | bt_src);
-	delay(10);
 	if (bt_dry == 3) {
+		wr(gcc_regs + GCC_WRAP2_S4_RCGR + 4,
+		    (command & ~0x371fu) | ((bt_src & 7u) << 8) | (2u << 12) | 1u);
 		goto readback;
 	}
-	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 8, 384);	/* M */
-	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 0xc, 15625);	/* N */
-	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 0x10, ~384u);	/* D */
+	/* SM8350 QUPV3 wrapper 2 SE4: GPLL0-even, dual-edge MND, M=384/N=15625. */
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 8, 384);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 0xc, (~(15625u - 384u)) & 0xffffu);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 0x10, (~15625u) & 0xffffu);
 	delay(10);
 	if (bt_dry == 4) {
 		goto readback;
 	}
-	/* The engines that run read 0x80000000 here, so that is the bit that starts this one; bit 0 of the same
-	   register reads back zero after a write, so it is a trigger, not the enable. */
-	wr(gcc_regs + GCC_WRAP2_S4_RCGR, rd(gcc_regs + GCC_WRAP2_S4_RCGR) | 0x80000000u);
-	delay(1000);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 4,
+	    (command & ~0x371fu) | ((bt_src & 7u) << 8) | (2u << 12) | 1u);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR, rd(gcc_regs + GCC_WRAP2_S4_RCGR) | 1u);
+	if (!uart_wait(gcc_regs, GCC_WRAP2_S4_RCGR, 1u, 0u, 100)) {
+		say("bt: uart: the serial clock divider did not commit\n");
+	}
 readback:
 	for (unsigned i = 0; i < 5; i++) {
 		readback[i] = rd(gcc_regs + GCC_WRAP2_S4_RCGR + i * 4);
@@ -667,22 +711,16 @@ bt_listen(const char *what, unsigned milliseconds)
 	wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
 	wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
 	for (unsigned spent = 0; spent < milliseconds && have < sizeof(back); spent += 10) {
-		unsigned words = rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK;
-
-		while (words-- != 0 && have < sizeof(back)) {
-			uint32_t word = rd(se + SE_RX_FIFO(0));
-
-			if (have == 0 && (word & 0xffffu) == 0x0080u) {
-				continue;	/* the placeholder, not a byte from the chip */
-			}
-			back[have++] = (uint8_t)(word & 0xff);
-		}
+		have += uart_drain(back + have, sizeof(back) - have);
 		if ((rd(se + SE_S_IRQ_STATUS) & S_RX_FIFO_LAST_EN) != 0) {
 			wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
 			wr(se + SE_S_IRQ_STATUS, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
 			wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
 		}
 		wait_ms(10);
+	}
+	while (have != 0 && back[0] == 0x80) {
+		memmove(back, back + 1, --have);
 	}
 	say("bt: %s: %u byte(s)", what, have);
 	for (unsigned i = 0; i < have; i++) {
@@ -706,16 +744,936 @@ bt_ask(const char *what, const uint8_t *bytes, unsigned length, unsigned millise
 static void
 bt_engine_up(void)
 {
+	uint32_t cts = rd(GPIO_CFG(68)), rts = rd(GPIO_CFG(69));
 	uint32_t tx = rd(GPIO_CFG(70)), rx = rd(GPIO_CFG(71));
 
-	wr(GPIO_CFG(70), (tx & ~0x3fu) | (1u << 2) | 3u);
-	wr(GPIO_CFG(71), (rx & ~0x3fu) | (1u << 2) | 0u);
+	wr(GPIO_CFG(68), (cts & ~0x3ffu) | (1u << 2));
+	wr(GPIO_CFG(69), (rts & ~0x3ffu) | (1u << 2));
+	wr(GPIO_CFG(70), (tx & ~0x3ffu) | (1u << 2) | 3u);
+	wr(GPIO_CFG(71), (rx & ~0x3ffu) | (1u << 2));
 	wait_ms(2);
 	uart_divisor(7372800, 115200);
 	uart_init();
-	while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+	for (unsigned drained = 0; drained < 64; drained++) {
+		if ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) == 0) {
+			break;
+		}
 		(void)rd(se + SE_RX_FIFO(0));
 	}
+}
+
+static void
+wait_us(unsigned microseconds)
+{
+	uint64_t deadline;
+
+	nanoseconds_to_absolutetime((uint64_t)microseconds * 1000ull, &deadline);
+	deadline += mach_absolute_time();
+	while (mach_absolute_time() < deadline) {
+		;
+	}
+}
+
+static bool
+bt_hci_stop_sequencer(bool receive)
+{
+	uint32_t active = receive ? 0x1000u : 1u;
+
+	if ((rd(se + SE_STATUS) & active) == 0) {
+		return true;
+	}
+	if (!receive) {
+		return false;
+	}
+	wr(se + SE_RFR_CTRL, 1u << 31);
+	wait_us(10);
+	wr(se + SE_RFR_CTRL, (1u << 31) | 2u);
+	wait_us(4000);
+	wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+	return uart_wait(se, SE_STATUS, active, 0, 100);
+}
+
+struct bt_hci_state {
+	struct hakios_bt_parser parser;
+	unsigned completions, last_opcode, last_status, last_subtype;
+	unsigned events, bytes, diagnostics;
+	bool version, board, address, firmware;
+	unsigned board_id;
+	struct hakios_bt_version actual;
+	uint8_t actual_address[6], expected_address[6];
+};
+
+static struct bt_hci_state hci;
+static uint8_t bt_nvm[65536];
+static bool bt_hci_send(struct bt_hci_state *state, const uint8_t *bytes, unsigned length);
+
+#define BT_NATIVE_QUEUE_SIZE 65536u
+static LCK_GRP_DECLARE(bt_native_group, "hakios-bluetooth-native");
+static LCK_MTX_DECLARE(bt_native_lock, &bt_native_group);
+static kern_ctl_ref bt_native_control;
+static uint32_t bt_native_unit;
+static bool bt_native_enabled, bt_native_online, bt_native_closed, bt_native_fault, bt_native_identity_ok;
+static bool bt_native_recovering;
+static volatile bool bt_native_stop_requested;
+static uint8_t bt_native_queue[BT_NATIVE_QUEUE_SIZE];
+static size_t bt_native_head, bt_native_used;
+static struct termios bt_native_termios;
+static struct hakios_bt_parser bt_native_tx_parser;
+static unsigned bt_native_tx, bt_native_rx, bt_native_events;
+static int bt_native_test_result = -1;
+static uint32_t bt_native_control_id;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_native_control_id, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_native_control_id, 0,
+    "registered com.apple.uart.bluetooth controller id for native acceptance");
+SYSCTL_INT(_kern_hakios, OID_AUTO, bt_native_test_result, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_native_test_result, 0,
+    "Bluetooth native acceptance stage: 1 start, 2 socket, 4 connect, 5 reset, 6 version, 7 address, 100 pass");
+
+static int bt_native_receive(void *context, const uint8_t *packet, size_t size);
+
+static int
+bt_hci_event(void *context, const uint8_t *packet, size_t size)
+{
+	struct bt_hci_state *state = context;
+	unsigned opcode, subtype;
+	struct hakios_bt_version version;
+	uint8_t address[6];
+	bool native, recovering;
+
+	lck_mtx_lock(&bt_native_lock);
+	native = bt_native_online;
+	recovering = bt_native_recovering;
+	lck_mtx_unlock(&bt_native_lock);
+	if (native) {
+		return bt_native_receive(state, packet, size);
+	}
+	if (recovering && packet[0] != 4) {
+		return 0;
+	}
+	if (state->version && state->actual.product == 0x13 && packet[0] == 2 && hakios_bt_le16(packet + 1) == 0x2edc &&
+	    size == (size_t)hakios_bt_le16(packet + 3) + 5) {
+		state->diagnostics++;
+		return 0;
+	}
+	if (packet[0] != 4) {
+		return -1;
+	}
+	state->events++;
+	if (hakios_bt_command_complete(packet, size, &opcode, &subtype)) {
+		state->completions++;
+		state->last_opcode = opcode;
+		state->last_status = packet[6];
+		state->last_subtype = subtype;
+	}
+	if (hakios_bt_read_version(packet, size, &version)) {
+		state->version = true;
+		state->actual = version;
+		say("bt: hci: controller product=%#x ROM=%#x patch=%#x SoC=%#x\n",
+		    version.product, version.rom, version.patch, version.soc);
+	}
+	if (hakios_bt_read_board(packet, size, &state->board_id)) {
+		state->board = true;
+		say("bt: hci: board id=%#x\n", state->board_id);
+	}
+	if (hakios_bt_read_address(packet, size, address)) {
+		memcpy(state->actual_address, address, sizeof(address));
+		state->address = true;
+	}
+	return 0;
+}
+
+static int
+bt_hci_ibs(void *context, uint8_t byte)
+{
+	struct bt_hci_state *state = context;
+	uint8_t ack = HAKIOS_BT_IBS_ACK;
+
+	if (byte != HAKIOS_BT_IBS_WAKE) {
+		return 0;
+	}
+	return bt_hci_send(state, &ack, 1) ? 0 : -1;
+}
+
+static bool
+bt_hci_configure(bool start_rx, unsigned steps)
+{
+	uint32_t cts = rd(GPIO_CFG(68)), rts = rd(GPIO_CFG(69));
+	uint32_t tx = rd(GPIO_CFG(70)), rx = rd(GPIO_CFG(71));
+
+	wr(GPIO_CFG(68), (cts & ~0x3ffu) | (1u << 2));
+	wr(GPIO_CFG(69), (rts & ~0x3ffu) | (1u << 2) | 3u);
+	wr(GPIO_CFG(70), (tx & ~0x3ffu) | (1u << 2) | 3u);
+	wr(GPIO_CFG(71), (rx & ~0x3ffu) | (1u << 2));
+	wait_us(2000);
+	bt_engine_up();
+	if (steps == 8) {
+		wr(se + SE_UART_LOOPBACK_CFG, 0);
+	} else if (steps == 9) {
+		wr(se + SE_TX_TRANS_CFG, 2);
+	} else if (steps == 10) {
+		wr(se + SE_RX_TRANS_CFG, 0);
+	} else if (steps >= 1) {
+		wr(se + SE_UART_LOOPBACK_CFG, 0);
+		wr(se + SE_TX_TRANS_CFG, 2);
+		wr(se + SE_RX_TRANS_CFG, 0);
+	}
+	if (steps >= 2) {
+		wr(se + SE_TX_PACKING_CFG0, 0xf);
+		wr(se + SE_TX_PACKING_CFG1, 0);
+		wr(se + SE_RX_PACKING_CFG0, 0xf);
+		wr(se + SE_RX_PACKING_CFG1, 0);
+	}
+	if (steps >= 3) {
+		wr(se + SE_TX_WORD_LEN, 8);
+		wr(se + SE_RX_WORD_LEN, 8);
+	}
+	if (steps >= 4) {
+		wr(se + SE_TX_WATERMARK, 1);
+		wr(se + SE_RX_WATERMARK, 1);
+		wr(se + SE_RX_RFR_WATERMARK, 2);
+	}
+	if (steps >= 5) {
+		wr(se + SE_M_IRQ_CLEAR, rd(se + SE_M_IRQ_STATUS) & (M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN));
+		wr(se + SE_S_IRQ_CLEAR, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+	}
+	if (steps >= 6) {
+		for (unsigned drained = 0; drained < 64; drained++) {
+			if ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) == 0) {
+				break;
+			}
+			(void)rd(se + SE_RX_FIFO(0));
+		}
+		if ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+			say("bt: hci: RX FIFO did not drain; refusing to start HCI\n");
+			return false;
+		}
+	}
+	if (start_rx) {
+		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		wait_ms(100);
+	}
+	say("bt: hci: UART 115200 8N1, hardware CTS/RFR, one byte per FIFO word, RX %s\n",
+	    start_rx ? "armed" : "not armed");
+	return true;
+}
+
+static bool
+bt_hci_setup(void)
+{
+	return bt_hci_configure(true, 7);
+}
+
+static bool
+bt_hci_send(struct bt_hci_state *state, const uint8_t *bytes, unsigned length)
+{
+	unsigned depth = (rd(se + SE_TX_FIFO_DEPTH) >> 16) & 0x3f;
+	unsigned sent = 0;
+
+	(void)state;
+	if (length == 0 || length > HAKIOS_BT_MAX_PACKET || depth == 0 || depth > 64 || (rd(se + SE_STATUS) & 1) != 0) {
+		return false;
+	}
+	wr(se + SE_M_IRQ_CLEAR, rd(se + SE_M_IRQ_STATUS) & (M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN));
+	wr(se + SE_TX_TRANS_LEN, length);
+	wr(se + SE_M_CMD0, UART_START_TX_OPCODE);
+	for (unsigned polls = 0; polls < 200000 && sent < length; polls++) {
+		unsigned used = rd(se + SE_TX_FIFO_STATUS) & 0xfffffffu;
+
+		if (used > depth) {
+			return false;
+		}
+		while (used < depth && sent < length) {
+			wr(se + SE_TX_FIFO(0), bytes[sent++]);
+			used++;
+		}
+		if (sent < length) {
+			wait_us(10);
+		}
+	}
+	bool complete = sent == length && uart_wait(se, SE_M_IRQ_STATUS, M_CMD_DONE_EN, M_CMD_DONE_EN, 2000);
+
+	wr(se + SE_M_IRQ_CLEAR, rd(se + SE_M_IRQ_STATUS) & (M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN));
+	return complete;
+}
+
+static bool
+bt_hci_poll_rx(struct bt_hci_state *state)
+{
+	uint32_t status = rd(se + SE_RX_FIFO_STATUS);
+	unsigned words = status & FIFO_WORDS_MSK;
+
+	if (words > 64) {
+		return false;
+	}
+	for (unsigned i = 0; i < words; i++) {
+		uint8_t byte = (uint8_t)rd(se + SE_RX_FIFO(0));
+
+		state->bytes++;
+		if (hakios_bt_parse(&state->parser, &byte, 1, bt_hci_event, bt_hci_ibs, state) != HAKIOS_BT_PARSE_OK) {
+			say("bt: hci: RX byte %#x rejected at parser offset %zu error %u\n",
+			    byte, state->parser.used, state->parser.error);
+			return false;
+		}
+	}
+	wr(se + SE_S_IRQ_CLEAR, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+	if ((status & RX_LAST) != 0) {
+		if (!bt_hci_stop_sequencer(true)) {
+			return false;
+		}
+		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+	}
+	return state->parser.error == HAKIOS_BT_PARSE_OK;
+}
+
+static bool
+bt_hci_wait_complete(struct bt_hci_state *state, unsigned previous, unsigned opcode, int subtype)
+{
+	for (unsigned i = 0; i < 20000; i++) {
+		if (!bt_hci_poll_rx(state)) {
+			return false;
+		}
+		if (state->completions != previous && state->last_opcode == opcode &&
+		    (subtype < 0 || state->last_subtype == (unsigned)subtype)) {
+			if (state->last_status != 0) {
+				say("bt: hci: opcode %#x subtype %d failed status %u\n", opcode, subtype, state->last_status);
+				return false;
+			}
+			return true;
+		}
+		wait_us(100);
+	}
+	say("bt: hci: opcode %#x subtype %d timed out\n", opcode, subtype);
+	return false;
+}
+
+static bool
+bt_hci_command(struct bt_hci_state *state, const uint8_t *command, size_t size, int subtype)
+{
+	unsigned previous = state->completions;
+
+	return size >= 4 && bt_hci_send(state, command, (unsigned)size) &&
+	    bt_hci_wait_complete(state, previous, hakios_bt_le16(command + 1), subtype);
+}
+
+static bool
+bt_native_revalidate(void)
+{
+	static const uint8_t reset_command[] = { 1, 3, 0x0c, 0 };
+	static const uint8_t version_command[] = { 1, 0, 0xfc, 1, 0x19 };
+	static const uint8_t address_command[] = { 1, 9, 0x10, 0 };
+	struct hakios_bt_version expected = hci.actual;
+	bool ok;
+
+	if (!hci.firmware || hci.parser.error != HAKIOS_BT_PARSE_OK) return false;
+	lck_mtx_lock(&bt_native_lock);
+	bt_native_online = false;
+	bt_native_recovering = true;
+	lck_mtx_unlock(&bt_native_lock);
+	HakiosBluetoothIdentity(NULL, false);
+	for (unsigned i = 0; i < 200; i++) {
+		if (!bt_hci_poll_rx(&hci)) break;
+		if (hci.parser.used == 0 && (rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) == 0) break;
+		wait_us(1000);
+	}
+	hakios_bt_parser_init(&bt_native_tx_parser, HAKIOS_BT_FROM_HOST, 0);
+	hci.version = hci.address = false;
+	ok = hci.parser.error == HAKIOS_BT_PARSE_OK && hci.parser.used == 0 &&
+	    bt_hci_command(&hci, reset_command, sizeof(reset_command), -1) &&
+	    bt_hci_command(&hci, version_command, sizeof(version_command), 0x19) && hci.version &&
+	    hci.actual.product == expected.product && hci.actual.rom == expected.rom &&
+	    hci.actual.patch == expected.patch && hci.actual.soc == expected.soc &&
+	    bt_hci_command(&hci, address_command, sizeof(address_command), -1) && hci.address &&
+	    memcmp(hci.actual_address, hci.expected_address, sizeof(hci.actual_address)) == 0 &&
+	    hci.parser.used == 0 && hci.parser.error == HAKIOS_BT_PARSE_OK;
+	lck_mtx_lock(&bt_native_lock);
+	bt_native_recovering = false;
+	if (ok) {
+		bt_native_online = true;
+		bt_native_closed = false;
+	}
+	lck_mtx_unlock(&bt_native_lock);
+	bt_native_identity_ok = ok && HakiosBluetoothIdentity(hci.expected_address, true);
+	say("bt: native: reconnect reset/firmware/address verification=%u\n", ok);
+	return ok;
+}
+
+static bool
+bt_hci_download(struct bt_hci_state *state, const uint8_t *data, size_t size, unsigned mode)
+{
+	uint8_t command[249] = { 1, 0, 0xfc };
+	unsigned segments = 0;
+
+	for (size_t offset = 0; offset < size;) {
+		unsigned count = size - offset > 243 ? 243 : (unsigned)(size - offset);
+		unsigned previous = state->completions;
+
+		command[3] = (uint8_t)(count + 2);
+		command[4] = 0x1e;
+		command[5] = (uint8_t)count;
+		memcpy(command + 6, data + offset, count);
+		if (!bt_hci_send(state, command, count + 6)) {
+			return false;
+		}
+		offset += count;
+		segments++;
+		if ((mode == 0 || offset == size) && !bt_hci_wait_complete(state, previous, 0xfc00, 0x1e)) {
+			say("bt: hci: firmware segment %u failed at byte %u\n", segments, (unsigned)offset);
+			return false;
+		}
+		if (!bt_hci_poll_rx(state)) {
+			return false;
+		}
+		if ((segments % 256) == 0) {
+			say("bt: hci: firmware bytes=%u segments=%u\n", (unsigned)offset, segments);
+		}
+	}
+	say("bt: hci: firmware bytes=%u segments=%u final ACK received\n", (unsigned)size, segments);
+	return true;
+}
+
+static const uint8_t *
+bt_hci_image(const char *name, uint64_t *size)
+{
+	*size = 0;
+	return hakios_image_file("fw", name, size, NULL);
+}
+
+static bool
+bt_hci_load_firmware(struct bt_hci_state *state)
+{
+	static const uint8_t board_command[] = { 1, 0, 0xfc, 1, 0x23 };
+	static const uint8_t logging_command[] = { 1, 0x17, 0xfc, 2, 0x14, 0 };
+	static const uint8_t reset_command[] = { 1, 3, 0x0c, 0 };
+	static const uint8_t version_command[] = { 1, 0, 0xfc, 1, 0x19 };
+	static const uint8_t local_command[] = { 1, 1, 0x10, 0 };
+	static const uint8_t address_command[] = { 1, 9, 0x10, 0 };
+	const uint8_t *data;
+	uint64_t length = 0;
+	unsigned family;
+	struct hakios_bt_patch patch;
+	char name[40];
+	uint8_t nvm_address[6];
+
+	family = hakios_bt_firmware_family(state->actual.product, state->actual.rom);
+	if (family == 0 || state->actual.soc != 0x400c0110) {
+		say("bt: hci: unsupported controller product %#x ROM %#x SoC %#x\n",
+		    state->actual.product, state->actual.rom, state->actual.soc);
+		return false;
+	}
+	snprintf(name, sizeof(name), family == 10 ? "hpbtfw10.tlv" : "hpbtfw21.tlv");
+	data = bt_hci_image(name, &length);
+	if (!hakios_bt_patch_info(data, (size_t)length, &patch) || patch.product != state->actual.product ||
+	    patch.rom != state->actual.rom || hakios_bt_firmware_family(patch.product, patch.rom) != family) {
+		say("bt: hci: %s missing or mismatched\n", name);
+		return false;
+	}
+	say("bt: hci: loading %s patch=%#x mode=%u bytes=%u\n", name, patch.patch, patch.mode, (unsigned)length);
+	if (!bt_hci_download(state, data, (size_t)length, patch.mode)) {
+		return false;
+	}
+	wait_ms(10);
+	state->board = false;
+	if (!bt_hci_command(state, board_command, sizeof(board_command), 0x23) || !state->board) {
+		return false;
+	}
+	if (state->board_id < 256) {
+		snprintf(name, sizeof(name), family == 10 ? "hpnv10.b%02x" : "hpnv21.b%02x", state->board_id);
+	} else {
+		snprintf(name, sizeof(name), family == 10 ? "hpnv10.b%04x" : "hpnv21.b%04x", state->board_id);
+	}
+	data = bt_hci_image(name, &length);
+	if (data == NULL) {
+		if (state->board_id < 256) {
+			snprintf(name, sizeof(name), family == 10 ? "hpnv10.b%02X" : "hpnv21.b%02X", state->board_id);
+		} else {
+			snprintf(name, sizeof(name), family == 10 ? "hpnv10.b%04X" : "hpnv21.b%04X", state->board_id);
+		}
+		data = bt_hci_image(name, &length);
+	}
+	if (data == NULL) {
+		snprintf(name, sizeof(name), family == 10 ? "hpnv10.bin" : "hpnv21.bin");
+		data = bt_hci_image(name, &length);
+	}
+	if (!hakios_bt_nvm_validate(data, (size_t)length) || !hakios_bt_nvm_address(data, (size_t)length, nvm_address) ||
+	    length > sizeof(bt_nvm)) {
+		say("bt: hci: stock NVM %s invalid or missing\n", name);
+		return false;
+	}
+	memcpy(bt_nvm, data, (size_t)length);
+	{
+		uint64_t address_size = 0;
+		const uint8_t *address = bt_hci_image("bt-address", &address_size);
+
+		if (address == NULL || address_size != 6 || !hakios_bt_address_valid(address) ||
+		    !hakios_bt_nvm_prepare(bt_nvm, (size_t)length, address)) {
+			say("bt: hci: a valid per-device bt-address is required before NVM download\n");
+			return false;
+		}
+		memcpy(nvm_address, address, 6);
+	}
+	memcpy(state->expected_address, nvm_address, sizeof(nvm_address));
+	say("bt: hci: loading NVM %s bytes=%u; UART stays awake at 115200\n", name, (unsigned)length);
+	if (!bt_hci_download(state, bt_nvm, (size_t)length, 0) ||
+	    !bt_hci_command(state, logging_command, sizeof(logging_command), -1) ||
+	    !bt_hci_command(state, reset_command, sizeof(reset_command), -1)) {
+		return false;
+	}
+	state->version = state->address = false;
+	if (!bt_hci_command(state, version_command, sizeof(version_command), 0x19) || !state->version ||
+	    state->actual.product != patch.product || state->actual.rom != patch.rom || state->actual.patch != patch.patch ||
+	    state->actual.soc != 0x400c0110 ||
+	    !bt_hci_command(state, local_command, sizeof(local_command), -1) ||
+	    !bt_hci_command(state, address_command, sizeof(address_command), -1) || !state->address ||
+	    memcmp(state->actual_address, state->expected_address, 6) != 0) {
+		say("bt: hci: firmware acceptance failed after reset\n");
+		return false;
+	}
+	state->firmware = true;
+	say("bt: hci: firmware accepted; patch/reset/HCI/address verified; diagnostic ACL packets=%u\n", state->diagnostics);
+	return true;
+}
+
+static bool
+bt_hci_identify(bool load_firmware)
+{
+	static const uint8_t version_command[] = { 1, 0, 0xfc, 1, 0x19 };
+	static const uint8_t board_command[] = { 1, 0, 0xfc, 1, 0x23 };
+
+	memset(&hci, 0, sizeof(hci));
+	hakios_bt_parser_init(&hci.parser, HAKIOS_BT_FROM_CONTROLLER, 1);
+	say("bt: hci: cold identity: setting up UART\n");
+	if (!bt_hci_setup()) {
+		return false;
+	}
+	say("bt: hci: cold identity: requesting QCA version\n");
+	if (!bt_hci_command(&hci, version_command, sizeof(version_command), 0x19) || !hci.version) {
+		say("bt: hci: controller version request failed; RX bytes=%u framing_error=%u\n",
+		    hci.bytes, hci.parser.error);
+		return false;
+	}
+	say("bt: hci: QCA version product=%#x ROM=%#x patch=%#x SoC=%#x\n",
+	    hci.actual.product, hci.actual.rom, hci.actual.patch, hci.actual.soc);
+	if (!load_firmware) {
+		say("bt: hci: cold identity: requesting board ID\n");
+		if (!bt_hci_command(&hci, board_command, sizeof(board_command), 0x23) || !hci.board) {
+			return false;
+		}
+		say("bt: hci: cold identity verified; events=%u RX bytes=%u\n", hci.events, hci.bytes);
+		return true;
+	}
+	return bt_hci_load_firmware(&hci);
+}
+
+static void
+bt_hci_quiesce(void)
+{
+	wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+	wait_ms(10);
+	say("bt: hci: Bluetooth reset held low; UART sequencer left untouched\n");
+}
+
+static errno_t
+bt_native_connect(kern_ctl_ref ref, struct sockaddr_ctl *address, void **info)
+{
+	uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	errno_t error;
+
+	(void)ref;
+	*info = NULL;
+	if (uid != 0 && uid != 501) {
+		return EACCES;
+	}
+	lck_mtx_lock(&bt_native_lock);
+	error = !bt_native_online || bt_native_fault || bt_native_stop_requested ? ENXIO : bt_native_unit ? EBUSY : 0;
+	if (error == 0) {
+		bt_native_unit = address->sc_unit;
+		bt_native_closed = false;
+		*info = &bt_native_queue;
+	}
+	lck_mtx_unlock(&bt_native_lock);
+	say("bt: native: connect uid=%u unit=%u result=%d\n", uid, address->sc_unit, error);
+	return error;
+}
+
+static errno_t
+bt_native_disconnect(kern_ctl_ref ref, uint32_t unit, void *info)
+{
+	(void)ref;
+	(void)info;
+	lck_mtx_lock(&bt_native_lock);
+	if (unit == bt_native_unit) {
+		bt_native_unit = 0;
+		bt_native_closed = true;
+	}
+	lck_mtx_unlock(&bt_native_lock);
+	say("bt: native: disconnect unit=%u\n", unit);
+	return 0;
+}
+
+static errno_t
+bt_native_send(kern_ctl_ref ref, uint32_t unit, void *info, mbuf_t packet, int flags)
+{
+	size_t total = 0;
+	errno_t error;
+
+	(void)ref;
+	(void)info;
+	(void)flags;
+	for (mbuf_t next = packet; next != NULL; next = mbuf_next(next)) {
+		size_t size = mbuf_len(next);
+
+		if (size > BT_NATIVE_QUEUE_SIZE - total) {
+			mbuf_freem(packet);
+			return EMSGSIZE;
+		}
+		total += size;
+	}
+	lck_mtx_lock(&bt_native_lock);
+	error = !bt_native_online || bt_native_fault || unit != bt_native_unit ? ENXIO :
+	    total > BT_NATIVE_QUEUE_SIZE - bt_native_used ? ENOBUFS : 0;
+	if (error == 0) {
+		for (mbuf_t next = packet; next != NULL; next = mbuf_next(next)) {
+			size_t size = mbuf_len(next);
+
+			for (size_t i = 0; i < size; i++) {
+				bt_native_queue[(bt_native_head + bt_native_used + i) % BT_NATIVE_QUEUE_SIZE] = ((uint8_t *)mbuf_data(next))[i];
+			}
+			bt_native_used += size;
+		}
+	}
+	lck_mtx_unlock(&bt_native_lock);
+	if (error != 0) say("bt: native: host send rejected=%d bytes=%zu\n", error, total);
+	mbuf_freem(packet);
+	return error;
+}
+
+static errno_t
+bt_native_getopt(kern_ctl_ref ref, uint32_t unit, void *info, int option, void *data, size_t *size)
+{
+	errno_t error;
+
+	(void)ref;
+	(void)info;
+	if ((unsigned)option != 0x40487413u) {
+		say("bt: native: unsupported get option=%#x\n", option);
+		return ENOPROTOOPT;
+	}
+	lck_mtx_lock(&bt_native_lock);
+	error = !bt_native_online || unit != bt_native_unit ? ENXIO : data != NULL && *size < sizeof(bt_native_termios) ? EMSGSIZE : 0;
+	if (error == 0) {
+		if (data != NULL) {
+			memcpy(data, &bt_native_termios, sizeof(bt_native_termios));
+		}
+		*size = sizeof(bt_native_termios);
+	}
+	lck_mtx_unlock(&bt_native_lock);
+	return error;
+}
+
+static errno_t
+bt_native_setopt(kern_ctl_ref ref, uint32_t unit, void *info, int option, void *data, size_t size)
+{
+	struct termios *requested = data;
+	errno_t error;
+
+	(void)ref;
+	(void)info;
+	if ((unsigned)option != 0x80487414u || data == NULL || size != sizeof(struct termios) ||
+	    requested->c_ispeed != 115200 || requested->c_ospeed != 115200 ||
+	    (requested->c_cflag & (CSIZE | PARENB | CSTOPB)) != CS8 ||
+	    (requested->c_cflag & CRTSCTS) != CRTSCTS) {
+		say("bt: native: unsupported set option=%#x bytes=%zu", option, size);
+		if (data != NULL && size >= sizeof(struct termios)) {
+			say(" speed=%u/%u flags=%#lx\n", requested->c_ispeed, requested->c_ospeed,
+			    (unsigned long)requested->c_cflag);
+		} else {
+			say("\n");
+		}
+		return EINVAL;
+	}
+	lck_mtx_lock(&bt_native_lock);
+	error = !bt_native_online || unit != bt_native_unit ? ENXIO : 0;
+	if (error == 0) {
+		bt_native_termios = *requested;
+	}
+	lck_mtx_unlock(&bt_native_lock);
+	return error;
+}
+
+/* Read-only HCI event trace for connection and pairing checkpoints.  Addresses, link keys and
+ * passkeys are deliberately not printed. */
+static void
+bt_native_trace_event(const uint8_t *packet, size_t size)
+{
+	unsigned code, opcode, status, handle;
+
+	if (size < 3 || packet[0] != 4) return;
+	code = packet[1];
+	switch (code) {
+	case 0x03: case 0x04: case 0x05: case 0x06: case 0x08: case 0x0f:
+	case 0x16: case 0x17: case 0x18: case 0x2b: case 0x2c: case 0x2d:
+	case 0x2e: case 0x2f: case 0x36:
+		break;
+	case 0x3e:
+		if (size < 4 || (packet[3] != 0x01 && packet[3] != 0x0a)) return;
+		break;
+	default:
+		return;
+	}
+	if (bt_native_events++ >= 400) return;
+	status = size > 3 ? packet[3] : 0xff;
+	handle = size >= 6 ? (unsigned)(hakios_bt_le16(packet + 4) & 0x0fff) : 0;
+	switch (code) {
+	case 0x03:                      /* Connection Complete */
+		if (size >= 14) {
+			say("bt: native: HCI connection complete status=%u handle=%u link=%u encryption=%u\n",
+			    status, handle, packet[12], packet[13]);
+		}
+		break;
+	case 0x04:                      /* Connection Request */
+		if (size >= 13) {
+			say("bt: native: HCI connection request link=%u\n", packet[12]);
+		}
+		break;
+	case 0x05:                      /* Disconnection Complete */
+		if (size >= 7) {
+			say("bt: native: HCI disconnection complete status=%u handle=%u reason=%u\n",
+			    status, handle, packet[6]);
+		}
+		break;
+	case 0x06:                      /* Authentication Complete */
+		if (size >= 6) {
+			say("bt: native: HCI authentication complete status=%u handle=%u\n", status, handle);
+		}
+		break;
+	case 0x08:                      /* Encryption Change */
+		if (size >= 7) {
+			say("bt: native: HCI encryption change status=%u handle=%u enabled=%u\n",
+			    status, handle, packet[6]);
+		}
+		break;
+	case 0x0f:                      /* Command Status */
+		if (size >= 7) {
+			opcode = hakios_bt_le16(packet + 5);
+			if (status != 0 || opcode == 0x0401 || opcode == 0x0405 || opcode == 0x0408 ||
+			    (opcode >= 0x0411 && opcode <= 0x0414) ||
+			    (opcode >= 0x0428 && opcode <= 0x0436)) {
+				say("bt: native: HCI command status status=%u opcode=%#x\n", status, opcode);
+			}
+		}
+		break;
+	case 0x16:                      /* PIN Code Request */
+		say("bt: native: HCI PIN code request\n");
+		break;
+	case 0x17:                      /* Link Key Request */
+		say("bt: native: HCI link key request\n");
+		break;
+	case 0x18:                      /* Link Key Notification */
+		say("bt: native: HCI link key notification type=%u\n", size >= 26 ? packet[25] : 0xff);
+		break;
+	case 0x2b:                      /* IO Capability Request */
+		say("bt: native: HCI IO capability request\n");
+		break;
+	case 0x2c:                      /* IO Capability Response */
+		if (size >= 12) {
+			say("bt: native: HCI IO capability response io=%u oob=%u auth=%u\n",
+			    packet[9], packet[10], packet[11]);
+		}
+		break;
+	case 0x2d:                      /* User Confirmation Request */
+		say("bt: native: HCI user confirmation request\n");
+		break;
+	case 0x2e:                      /* User Passkey Request */
+		say("bt: native: HCI user passkey request\n");
+		break;
+	case 0x2f:                      /* Remote OOB Data Request */
+		say("bt: native: HCI remote OOB data request\n");
+		break;
+	case 0x36:                      /* Simple Pairing Complete */
+		say("bt: native: HCI simple pairing complete status=%u\n", status);
+		break;
+	case 0x3e:                      /* LE connection complete */
+		say("bt: native: HCI LE connection complete subevent=%u status=%u handle=%u role=%u\n",
+		    packet[3], size > 4 ? packet[4] : 0xff,
+		    size >= 7 ? (unsigned)(hakios_bt_le16(packet + 5) & 0x0fff) : 0,
+		    size > 7 ? packet[7] : 0xff);
+		break;
+	}
+}
+
+static int
+bt_native_receive(void *context, const uint8_t *packet, size_t size)
+{
+	(void)context;
+	uint32_t unit;
+	bool online;
+	errno_t error = 0;
+
+	lck_mtx_lock(&bt_native_lock);
+	unit = bt_native_unit;
+	online = bt_native_online && !bt_native_fault;
+	lck_mtx_unlock(&bt_native_lock);
+	if (!online) {
+		return -1;
+	}
+	if (unit == 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 100; i++) {
+		error = ctl_enqueuedata(bt_native_control, unit, packet, size, 0);
+		if (error != ENOBUFS) {
+			break;
+		}
+		wait_us(1000);
+	}
+	bt_native_rx++;
+	bt_native_trace_event(packet, size);
+	if (bt_native_rx <= 100 && size >= 7 && packet[0] == 4 && packet[1] == 0x0e) {
+		say("bt: native: HCI completion opcode=%#x status=%u delivery=%d\n",
+		    (unsigned)hakios_bt_le16(packet + 4), packet[6], error);
+	}
+	if (error != 0) {
+		say("bt: native: RX delivery failed=%d size=%zu\n", error, size);
+	}
+	return error ? -1 : 0;
+}
+
+static int
+bt_native_transmit(void *context, const uint8_t *packet, size_t size)
+{
+	uint8_t corrected[6];
+
+	(void)context;
+	bt_native_tx++;
+	if (bt_native_tx <= 100 && size >= 4 && packet[0] == 1) {
+		say("bt: native: HCI command opcode=%#x parameter_bytes=%u\n",
+		    (unsigned)hakios_bt_le16(packet + 1), packet[3]);
+	}
+	if (hci.firmware && hci.actual.product == 0x13 && hci.actual.rom == 0x100 &&
+	    hci.actual.soc == 0x400c0110 && hakios_bt_legacy_le_host(packet, size, corrected)) {
+		say("bt: native: LE host obsolete simultaneous parameter normalized to zero\n");
+		return bt_hci_send(&hci, corrected, sizeof(corrected)) ? 0 : -1;
+	}
+	return bt_hci_send(&hci, packet, (unsigned)size) ? 0 : -1;
+}
+
+static bool
+bt_native_run(void)
+{
+	struct kern_ctl_reg registration = { 0 };
+	errno_t error;
+	bool ok = true;
+
+	_Static_assert(sizeof(struct termios) == 72, "native iOS arm64 termios ABI");
+	strlcpy(registration.ctl_name, "com.apple.uart.bluetooth", sizeof(registration.ctl_name));
+	registration.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
+	registration.ctl_sendsize = registration.ctl_recvsize = BT_NATIVE_QUEUE_SIZE;
+	registration.ctl_connect = bt_native_connect;
+	registration.ctl_disconnect = bt_native_disconnect;
+	registration.ctl_send = bt_native_send;
+	registration.ctl_getopt = bt_native_getopt;
+	registration.ctl_setopt = bt_native_setopt;
+	bzero(&bt_native_termios, sizeof(bt_native_termios));
+	bt_native_termios.c_cflag = CS8 | CREAD | CLOCAL | CRTSCTS;
+	bt_native_termios.c_ispeed = bt_native_termios.c_ospeed = 115200;
+	error = ctl_register(&registration, &bt_native_control);
+	if (error != 0) {
+		say("bt: native: control registration failed=%d\n", error);
+		return false;
+	}
+	bt_native_control_id = registration.ctl_id;
+	hakios_bt_parser_init(&bt_native_tx_parser, HAKIOS_BT_FROM_HOST, 0);
+	lck_mtx_lock(&bt_native_lock);
+	bt_native_online = true;
+	bt_native_fault = false;
+	bt_native_recovering = false;
+	bt_native_stop_requested = false;
+	bt_native_closed = false;
+	bt_native_unit = 0;
+	bt_native_head = bt_native_used = 0;
+	lck_mtx_unlock(&bt_native_lock);
+	bt_native_identity_ok = HakiosBluetoothIdentity(hci.expected_address, true);
+	say("bt: native: IORegistry identity=%d; H4 transport online; firmware and address already verified\n", bt_native_identity_ok);
+	while (!bt_native_stop_requested) {
+		uint8_t bytes[256];
+		size_t size;
+		bool closed;
+
+		lck_mtx_lock(&bt_native_lock);
+		size = bt_native_used < sizeof(bytes) ? bt_native_used : sizeof(bytes);
+		for (size_t i = 0; i < size; i++) {
+			bytes[i] = bt_native_queue[(bt_native_head + i) % BT_NATIVE_QUEUE_SIZE];
+		}
+		bt_native_used -= size;
+		bt_native_head = (bt_native_head + size) % BT_NATIVE_QUEUE_SIZE;
+		closed = bt_native_closed;
+		lck_mtx_unlock(&bt_native_lock);
+		if (closed) {
+			say("bt: native: host disconnected; resetting and revalidating controller\n");
+			lck_mtx_lock(&bt_native_lock);
+			bt_native_head = bt_native_used = 0;
+			lck_mtx_unlock(&bt_native_lock);
+			if (!bt_native_revalidate()) {
+				ok = false;
+				break;
+			}
+			continue;
+		}
+		if ((size != 0 && hakios_bt_parse(&bt_native_tx_parser, bytes, size, bt_native_transmit, NULL, NULL) != HAKIOS_BT_PARSE_OK) ||
+		    !bt_hci_poll_rx(&hci)) {
+			ok = false;
+			break;
+		}
+		wait_us(500);
+	}
+	uint32_t unit;
+
+	lck_mtx_lock(&bt_native_lock);
+	bt_native_online = false;
+	bt_native_fault = !ok;
+	bt_native_stop_requested = true;
+	unit = bt_native_unit;
+	lck_mtx_unlock(&bt_native_lock);
+	if (unit == 0 && bt_native_control != NULL) {
+		ctl_deregister(bt_native_control);
+		bt_native_control = NULL;
+		bt_native_control_id = 0;
+	}
+	HakiosBluetoothIdentity(NULL, false);
+	bt_hci_quiesce();
+	say("bt: native: transport stopped TX=%u RX=%u clean=%u test_result=%d\n",
+	    bt_native_tx, bt_native_rx, ok, bt_native_test_result);
+	return ok;
+}
+
+void
+hakios_bt_stop(void)
+{
+	if (!bt_native_enabled || se == 0) {
+		return;
+	}
+	lck_mtx_lock(&bt_native_lock);
+	bt_native_stop_requested = true;
+	lck_mtx_unlock(&bt_native_lock);
+	for (unsigned ms = 0; ms < 2000; ms++) {
+		lck_mtx_lock(&bt_native_lock);
+		bool online = bt_native_online;
+		lck_mtx_unlock(&bt_native_lock);
+		if (!online) {
+			break;
+		}
+		wait_ms(1);
+	}
+	bool online;
+	uint32_t unit;
+
+	lck_mtx_lock(&bt_native_lock);
+	online = bt_native_online;
+	unit = bt_native_unit;
+	lck_mtx_unlock(&bt_native_lock);
+	say("bt: native: stop hook online=%u unit=%u identity=%u test_result=%d\n",
+	    online, unit, bt_native_identity_ok, bt_native_test_result);
+	HakiosBluetoothIdentity(NULL, false);
+	bt_hci_quiesce();
 }
 
 /* Level 3, after the supplies and the reset line are on: the engine's state, then an HCI Reset at each candidate. */
@@ -739,6 +1697,92 @@ uart_after_power(void)
 	}
 	delay(1000);
 	uart_look();
+	if (bt_native_enabled) {
+		if (!bt_hci_uart_idle_preflight() || !bt_hci_identify(true)) {
+			bt_hci_quiesce();
+			return;
+		}
+		bt_native_run();
+		return;
+	}
+	if (bt_dry == 68) {
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		say("bt: hci: stage 68 passed; Bluetooth reset held low\n");
+		return;
+	}
+	if (bt_dry == 69) {
+		if (!bt_hci_uart_idle_preflight()) {
+			return;
+		}
+		bt_engine_up();
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		say("bt: hci: stage 69 passed; Bluetooth reset held low\n");
+		return;
+	}
+	if (bt_dry == 85) {
+		static const uint8_t reset[4] = { 1, 3, 0x0c, 0 };
+
+		if (!bt_hci_uart_idle_preflight() || !bt_hci_setup()) {
+			return;
+		}
+		bool sent = bt_hci_send(&hci, reset, sizeof(reset));
+
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		say("bt: hci: stage 85 HCI Reset send=%u; Bluetooth reset held low\n", sent);
+		return;
+	}
+	if (bt_dry == 86) {
+		static const uint8_t reset[4] = { 1, 3, 0x0c, 0 };
+
+		if (!bt_hci_uart_idle_preflight() || !bt_hci_setup()) {
+			return;
+		}
+		memset(&hci, 0, sizeof(hci));
+		hakios_bt_parser_init(&hci.parser, HAKIOS_BT_FROM_CONTROLLER, 1);
+		bool ok = bt_hci_command(&hci, reset, sizeof(reset), -1);
+
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		say("bt: hci: stage 86 HCI Reset wait=%u events=%u bytes=%u; Bluetooth reset held low\n",
+		    ok, hci.events, hci.bytes);
+		return;
+	}
+	if (bt_dry == 87) {
+		if (!bt_hci_uart_idle_preflight()) {
+			return;
+		}
+		bool ok = bt_hci_identify(false);
+
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		say("bt: hci: stage 87 identity=%u events=%u bytes=%u; Bluetooth reset held low\n",
+		    ok, hci.events, hci.bytes);
+		return;
+	}
+	if (bt_dry == 73 || bt_dry == 74 || bt_dry == 75 || bt_dry == 76 || bt_dry == 77 ||
+	    bt_dry == 78 || bt_dry == 79 || bt_dry == 80 || bt_dry == 81 || bt_dry == 82 || bt_dry == 83 || bt_dry == 84) {
+		unsigned steps = bt_dry == 81 ? 0 : bt_dry == 82 ? 8 : bt_dry == 83 ? 9 : bt_dry == 84 ? 10 :
+		    bt_dry == 75 ? 1 : bt_dry == 78 ? 2 : bt_dry == 79 ? 3 : bt_dry == 80 ? 4 :
+		    bt_dry == 76 ? 5 : bt_dry == 74 ? 7 : 6;
+
+		if (!bt_hci_uart_idle_preflight()) {
+			return;
+		}
+		bool ok = bt_hci_configure(bt_dry == 74, steps);
+
+		wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+		say("bt: hci: stage %u %s; Bluetooth reset held low\n", bt_dry, ok ? "passed" : "failed");
+		return;
+	}
+	if (bt_dry == 72 || bt_dry == 70 || bt_dry == 71) {
+		bool ok;
+
+		if (!bt_hci_uart_idle_preflight()) {
+			return;
+		}
+		ok = bt_dry == 72 ? bt_hci_setup() : bt_hci_identify(bt_dry == 71);
+		bt_hci_quiesce();
+		say("bt: hci: stage %u %s\n", bt_dry, ok ? "passed" : "failed");
+		return;
+	}
 	if (bt_dry == 8) {
 		uart_divisor(7372800, 115200);
 		uart_init();
@@ -852,6 +1896,42 @@ uart_after_power(void)
 		}
 		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
 		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		return;
+	}
+	if (bt_dry == 62) {
+		static const uint8_t pattern[8] = { 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04 };
+		uint8_t back[16];
+		unsigned got = 0;
+
+		bt_engine_up();
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) | 1u);
+		while ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) != 0) {
+			(void)rd(se + SE_RX_FIFO(0));
+		}
+		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		uart_send_raw(pattern, sizeof(pattern));
+		for (unsigned round = 0; round < 20 && got < sizeof(back); round++) {
+			got += uart_drain(back + got, sizeof(back) - got);
+			wait_ms(10);
+		}
+		wr(se + SE_S_CMD0, UART_STOP_READ_OPCODE);
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		say("bt: 62. loopback received %u byte(s):", got);
+		for (unsigned i = 0; i < got; i++) {
+			say(" %02x", back[i]);
+		}
+		say("%s\n", got == sizeof(pattern) && memcmp(back, pattern, sizeof(pattern)) == 0 ? " (exact)" : " (not exact)");
+		return;
+	}
+	if (bt_dry == 63) {
+		static const uint8_t wake = 0xfd;
+		static const uint8_t version[5] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };
+
+		bt_engine_up();
+		wr(se + SE_UART_LOOPBACK_CFG, rd(se + SE_UART_LOOPBACK_CFG) & ~1u);
+		uart_send_raw(&wake, sizeof(wake));
+		wait_ms(20);
+		(void)bt_ask("63. the vendor version request on gpio70/71", version, sizeof(version), 500);
 		return;
 	}
 	if (bt_dry == 61) {
@@ -2728,6 +3808,9 @@ bt_init(void)
 	if (PE_parse_boot_argn("bt_dry", &value, sizeof(value))) {
 		bt_dry = value;
 	}
+	if (PE_parse_boot_argn("bt_native", &value, sizeof(value))) {
+		bt_native_enabled = value != 0;
+	}
 	if (PE_parse_boot_argn("bt_src", &value, sizeof(value)) && value != 0) {
 		bt_src = value;
 	}
@@ -2742,7 +3825,7 @@ bt_init(void)
 		return;
 	}
 	uart_level = enabled;
-	say("bt: level 1: a look, reading only (WCN6750; nothing is written)\n");
+	say("bt: level 1: a look, reading only (QCA6490/WCN6855 identity is read from the controller at stages 70/71)\n");
 	look("at start");
 	if (enabled >= 2) {
 		thread_t thread;

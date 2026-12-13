@@ -2,10 +2,11 @@
  * The SoC's temperature sensors: sysctl kern.hakios.thermal_*, a line in the log, and a stop for a phone that is
  * getting too hot to be left alone. Only with boot-arg thermal=1.
  *
- * What is here. The chip has two blocks of temperature sensors ("TSENS", dt: tsens@c222000 and tsens@c223000,
- * compatible qcom,tsens26xx, which Linux's tsens-v2.c drives): 15 sensors in the first (the CPU cores, the CPU
- * subsystem, the always-on block) and 12 in the second (the GPU, the neural processors, video, memory, the
- * modem, the camera). The blocks measure by themselves, all the time, and keep the last reading of each sensor in
+ * What is here. The chip has two blocks of temperature sensors ("TSENS", on mars dt: tsens@c222000 and
+ * tsens@c223000, compatible qcom,tsens24xx, which Linux's tsens-v2.c drives; the readings are at 0xc263000 and
+ * 0xc265000): 15 sensors in the first (the CPU cores, the CPU subsystem, the always-on block) and 14 in the
+ * second (the GPU, the neural processors, video, memory, the modem, the cameras). The blocks measure by
+ * themselves, all the time, and keep the last reading of each sensor in
  * a status word that anyone may read: bits [11:0] the temperature in tenths of a degree, signed, and bit 21 set
  * when there is a reading. THIS DRIVER ONLY READS those words (one 32-bit load each); it writes nothing, it
  * takes no interrupt and it sets no threshold. Calibration is the firmware's: the blocks are calibrated from the
@@ -35,8 +36,11 @@
  * (from Linux's tsens-v2.c as remembered, the same as drivers/gpu/hakios.adreno.c reads for the GPU's two sensors) is right:
  * 27 of 27 sensors have a reading, 33.3 to 39.5 degrees on a phone at rest, the CPU cores a degree or two above the rest, the
  * values move between runs; kern.hakios.thermal_* are read from user space (userland/src/hello.c with hello_wait=). NOT yet
- * seen: the stop (thermal_stop) firing, a phone under load, a reading above 40 degrees. The sensors are the device tree's; whether
- * the phone's own tree is the reference one (devices/redwood/prebuilt/device-tree.dtb) was not compared sensor by sensor.
+ * seen: the stop (thermal_stop) firing, a phone under load, a reading above 40 degrees.
+ * ON MARS: not run yet. The table below was regenerated from mars's own device tree (29 sensors; the second block's
+ * numbering differs from the SC7280 phone's from nspss-2 on) and the two reading addresses are the ones that tree gives
+ * (tsens@c222000/tsens@c223000, TM 0xc263000/0xc265000); the register layout is the same TSENS-v2 status word, so a
+ * reading taken here should be believed. The mars modem's sensors are a separate provider (qmi-ts-sensors) and are not read.
  * Not run in QEMU, and thermal=1 must not be given there: it has no such blocks, and a load from an address it does not map faults.
  *
  * Boot-args:
@@ -90,7 +94,9 @@ say(const char *format, ...)
 #define TEMP_MIN_TENTHS         (-400)
 #define TEMP_MAX_TENTHS         1600
 
-/* made by tools/dt-thermal.py from the phone's device tree: name, block, sensor, slow down at, gives up at (millidegrees) */
+/* made by tools/dt-thermal.py from mars's own device tree (devices/mars/prebuilt/device-tree.dtb,
+ * tsens@c222000/tsens@c223000, TM at 0xc263000/0xc265000): name, block, sensor, slow down at, gives up at
+ * (millidegrees). 29 sensors: 15 in the first block, 14 in the second */
 static const struct sensor_info {
 	const char *    name;
 	uint32_t        tm;
@@ -114,17 +120,19 @@ static const struct sensor_info {
 	{ "cpu-1-6", 0xc263000, 13, 108000, 125000 },
 	{ "cpu-1-7", 0xc263000, 14, 108000, 125000 },
 	{ "aoss-1", 0xc265000, 0, 115000, 125000 },
-	{ "gpuss-0", 0xc265000, 1, 95000, 125000 },
-	{ "gpuss-1", 0xc265000, 2, 95000, 125000 },
-	{ "nspss-0", 0xc265000, 3, 100000, 125000 },
-	{ "nspss-1", 0xc265000, 4, 100000, 125000 },
-	{ "video", 0xc265000, 5, 100000, 125000 },
-	{ "ddr", 0xc265000, 6, 115000, 125000 },
-	{ "mdmss-0", 0xc265000, 7, 95000, 125000 },
-	{ "mdmss-1", 0xc265000, 8, 95000, 125000 },
-	{ "mdmss-2", 0xc265000, 9, 95000, 125000 },
-	{ "mdmss-3", 0xc265000, 10, 95000, 125000 },
-	{ "camera-0", 0xc265000, 11, 100000, 125000 },
+	{ "gpuss-0", 0xc265000, 1, 78000, 125000 },
+	{ "gpuss-1", 0xc265000, 2, 78000, 125000 },
+	{ "nspss-0", 0xc265000, 3, 95000, 125000 },
+	{ "nspss-1", 0xc265000, 4, 95000, 125000 },
+	{ "nspss-2", 0xc265000, 5, 95000, 125000 },
+	{ "video", 0xc265000, 6, 115000, 125000 },
+	{ "ddr", 0xc265000, 7, 95000, 125000 },
+	{ "mdmss-0", 0xc265000, 8, 115000, 125000 },
+	{ "mdmss-1", 0xc265000, 9, 95000, 125000 },
+	{ "mdmss-2", 0xc265000, 10, 95000, 125000 },
+	{ "mdmss-3", 0xc265000, 11, 115000, 125000 },
+	{ "camera-0", 0xc265000, 12, 115000, 125000 },
+	{ "camera-1", 0xc265000, 13, 115000, 125000 },
 };
 #define NSENSORS        ((unsigned)(sizeof(sensors) / sizeof(sensors[0])))
 #define REFERENCE_TM0   0xc263000u

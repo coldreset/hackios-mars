@@ -4,6 +4,8 @@
 
 driver BT
 	file    bsd/dev/hakios.bt.c
+	file    iokit/Kernel/hakios.bt_identity.cpp iokitcpp
 	requires WIFI_PCIE
-	help    the Bluetooth half of the WCN6750: step one, a read-only look at its three pins (bt=1), step two the
-	help    supplies and the reset line (bt=2). The supply vote it needs is the PCIe radio driver's
+	help    Qualcomm QCA6490/WCN6855 Bluetooth bring-up: pin and UART diagnostics, GENI-only checkpoint
+	help    (bt=3 bt_dry=69), UART/RX checkpoint (bt=3 bt_dry=72), cold identity (bt=3 bt_dry=70), and rampatch/NVM
+	help    (bt=3 bt_dry=71). Firmware is staged read-only from fw-bt/; the supply vote is shared with Wi-Fi.

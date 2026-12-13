@@ -21,6 +21,7 @@
 #include <sys/hakios.input.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.virtio_blk.h>
+#include <sys/hakios.wifi_pcie.h>
 
 /* the ends of a run (loader_return.c, the guards), which have no header of their own */
 void hakios_adsp_stop(void);
@@ -80,10 +81,18 @@ void hakios_adreno_stop(void) {}
 void hakios_adreno_minute(void) {}
 #endif
 
+#ifndef HAKIOS_WIFI_PCIE
+void hakiospcie_wifi_init_early(void) {}
+void hakiospcie_wifi_init(void) {}
+#endif
+
 #ifndef HAKIOS_WIFI
 void hakios_wifi_init(void) {}
 void hakios_wifi_stop(void) {}
 void hakios_wifi_quiesce(void) {}
+#endif
+
+#if !defined(HAKIOS_WIFI_STATION)
 errno_t hakios_apple80211_ioctl(__unused u_long command, __unused void *data) { return EOPNOTSUPP; }
 void HakiosWLANStart(__unused const char *interface, __unused const uint8_t *address) {}
 #endif
@@ -110,9 +119,26 @@ void hakios_virtio_sound_init(void) {}
 
 #ifndef HAKIOS_SPEAKER
 void hakios_speaker_init(void) {}
+/* (SOUND no longer requires SPEAKER: the port and the stream run, and no amplifier is there to be set up) */
+bool hakios_speaker_prepare(__unused const uint8_t *acf, __unused uint64_t size) { return false; }
+bool hakios_speaker_start(void) { return false; }
+bool hakios_speaker_volume(__unused uint32_t below, __unused uint32_t step_ms) { return false; }
+bool hakios_speaker_healthy(void) { return false; }
+void hakios_speaker_stop(void) {}
+void hakios_speaker_quiesce(void) {}
+uint32_t hakios_speaker_monitor(__unused bool tell) { return 0; }
 #endif
 
-#ifndef HAKIOS_SOUND
+#ifndef HAKIOS_CS35L41
+void hakios_cs35l41_init(void) {}
+bool hakios_cs35l41_prepare(void) { return false; }
+bool hakios_cs35l41_start(void) { return false; }
+bool hakios_cs35l41_healthy(void) { return false; }
+void hakios_cs35l41_stop(void) {}
+void hakios_cs35l41_quiesce(void) {}
+#endif
+
+#if !defined(HAKIOS_SOUND) && !defined(HAKIOS_SOUND_MARS)
 void hakios_sound_dsp_up(void) {}
 void hakios_sound_dsp_down(void) {}
 void hakios_sound_quiesce(void) {}

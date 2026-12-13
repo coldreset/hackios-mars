@@ -36,6 +36,10 @@
  * subtype 0x01 (the write block) and 0x6200 type 0x07 subtype 0x03 (the alarm); the type is 0x07, not the 0x06 first assumed. Nothing here has a recorded run on the phone until a
  * line below says so; it is not run in QEMU, which has no arbiter.
  *
+ * ON MARS: not run yet, but the three addresses and the version it insists on are the ones drivers/input/hakios.buttons.c
+ * uses, and that driver has read this phone's arbiter (the key presses in a mars run's log). Nothing is written to any PMIC;
+ * the registers read are the type/subtype bytes and the clock's four seconds bytes. Its inventory is diagnostics only.
+ *
  * Boot-args:
  *   pmic=1            do it (once, from a thread of its own)
  *   pmic_list=0       only the clock, not the inventory of every block
