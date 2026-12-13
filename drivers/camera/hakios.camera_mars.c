@@ -211,13 +211,24 @@ enum {
 	REGS_SMIA,                      /* SMIA: frame length 0x0340, coarse integration 0x0202, analog gain 0x0204, hold 0x0104 */
 	REGS_OV16,                      /* OmniVision, 16-bit addresses: exposure 0x3500.., gain 0x3508, VTS 0x380e, hold 0x3208 */
 };
+/*
+ * The numbers below are the phone's own dtbo, the overlay whose qcom,board-id is <0x10008 0x00>:
+ * cam-sensor0 csiphy 2, CCI 1, MCLK1 pin 101, reset 16, cam_vana 0x83 (2,800,000 uV), cam_vdig 0x82
+ * (1,056,000 uV); cam-sensor1 csiphy 3, CCI 0, MCLK0 pin 100, reset 17; cam-sensor2 csiphy 1, CCI 1,
+ * MCLK3 pin 103, reset 117; cam-sensor3 csiphy 0, CCI 0, MCLK2 pin 102, reset 106.
+ *
+ * The vendor kernel's mars-sm8350-camera-sensor.dtsi is a different variant of this board -- its
+ * front sensor is on csiphy 5 and MCLK5, and its wide sensor's cam_vana is 2.2 V switched by GPIO 12
+ * (it still carries the comment about the module it replaced, OV48C at 2.8 V). Adopting its numbers
+ * would move four correct sensors onto pins they are not wired to, so the dtbo wins every disagreement.
+ */
 static const struct sensor_hw sensors[] = {
 	{       /* cam-sensor0: S5KGN2, CCI 1 master 1 (GPIO 109/110), reset GPIO 16, MCLK1 (GPIO 101), csiphy 2;
 		 * VANA: camera_wide_vana_ldo, a fixed 2.8 V regulator switched by GPIO 66 (ramp 135 us).
 		 * C-PHY: three trios (the module file says so), the one sensor here that is not D-PHY. */
 		.name = "wide (S5KGN2)", .tab = "camera-s5kgn2.tab", .bus_name = "CCI 1 master 1", .sda = 109, .scl = 110, .reset = 16,
 		.mclk_cmd = 0xe01c, .mclk_cbcr = 0xe034, .mclk_pin = 101,
-		.vana = { SUPPLY_GPIO, 0, 2800, 66, 135 }, .vdig = { SUPPLY_LDO, 2, 1050, 0, 0 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
+		.vana = { SUPPLY_GPIO, 0, 2800, 66, 135 }, .vdig = { SUPPLY_LDO, 2, 1056, 0, 0 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
 		.csiphy = 2, .phy_cbcr = 0xe104, .timer_cmd = 0xe0e8, .timer_cbcr = 0xe100, .regs = REGS_SMIA, .bayer = 2,
 		.pattern_bayer = 2, .chip = "S5KGN2", .gain_unity = 32, .gain_max = 0x800,
 	},

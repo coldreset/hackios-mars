@@ -83,3 +83,43 @@ told (redwood never had a C-PHY sensor).
    `cam=5` (the same frames to Darwin). `cam_sensor=wide|front|ultra|tele` picks one; no argument
    means the wide.
 4. `device.conf` says `camera partial`. It becomes `works` once `cam=2` answers on the phone.
+
+## Cross-checked against the vendor kernel
+
+LineageOS/android_kernel_xiaomi_sm8350 at rch/arm64/boot/dts/vendor/qcom/ carries a
+mars-sm8350-camera-sensor.dtsi, and it is **not this board's**. Its four sensors sit on
+csiphy 1 / 5 / 2 / 0 with MCLK 1 / 5 / 2 / 0 and CCI 1 / 0 / 0 / 1, and its wide sensor takes
+cam_vana at 2.2 V from a regulator switched by GPIO 12 -- the file still carries the comment
+about the module that came before it, wide OV48C 48M AVDD 2.8V. That is the Mi 11 Ultra half of
+the family, which shares this phone's vendor partition (the star_* camera modules are there too).
+
+The phone's own dtbo says otherwise, and the dtbo wins: the overlay whose qcom,board-id is
+<0x10008 0x00> has
+
+| | csiphy | CCI | MCLK pin | reset | cam_vana | cam_vdig |
+|---|---|---|---|---|---|---|
+| cam-sensor0 wide S5KGN2 | 2 | 1 | 101 | 16 | 
+
+## Cross-checked against the vendor kernel
+
+`LineageOS/android_kernel_xiaomi_sm8350`, at `arch/arm64/boot/dts/vendor/qcom/mars-sm8350-camera-sensor.dtsi`,
+carries a camera description for a **different variant of this board**. Its four sensors sit on
+csiphy 1 / 5 / 2 / 0 with MCLK 1 / 5 / 2 / 0 and CCI 1 / 0 / 0 / 1, and its wide sensor takes
+`cam_vana` at 2.2 V from a regulator switched by GPIO 12 — the file still carries the comment about
+the module that came before it, `wide OV48C 48M AVDD 2.8V`. That is the Mi 11 Ultra half of the
+family, which shares this phone's vendor partition (the `star_*` camera modules are there too).
+
+The phone's own dtbo says otherwise, and the dtbo wins. The overlay whose `qcom,board-id` is
+`<0x10008 0x00>` has:
+
+| | csiphy | CCI | MCLK pin | reset | cam_vana | cam_vdig |
+|---|---|---|---|---|---|---|
+| cam-sensor0, wide S5KGN2 | 2 | 1 | 101 | 16 | `0x83`, 2,800,000 uV (GPIO 66 switching a fixed 2.8 V) | `0x82` (L2), 1,056,000 uV |
+| cam-sensor1, front S5K3T2 | 3 | 0 | 100 | 17 | `0x87` (L5), 2,800,000 uV | `0x86` (L1), 1,200,000 uV |
+| cam-sensor2, ultra OV13B10 | 1 | 1 | 103 | 117 | `0x92` (L4), 2,704,000 uV | `0x86` (L1), 1,200,000 uV |
+| cam-sensor3, tele OV08A10 | 0 | 0 | 102 | 106 | `0x98` (L3), 2,800,000 uV | `0x97` (GPIO 74 switching a fixed 1.2 V) |
+
+`sensors[]` in `drivers/camera/hakios.camera_mars.c` matches that table item for item. The one
+value that had been taken from the dtsi rather than the dtbo was the wide sensor's `cam_vdig`,
+1050 mV; it is 1056 mV now, as the overlay has it. Anywhere the two sources disagree, the dtbo is
+what this driver follows.
