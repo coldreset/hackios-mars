@@ -1155,7 +1155,7 @@ waits for an address, and resolves `example.com`.
 
 * en1 becomes active after 17.6 seconds and `net_test` asks for DHCP.
 * The kernel answers DHCP discover with an offer and request with an acknowledgement:
-  `10.13.11.200/255.255.255.0`, router `10.13.11.1`, carrier DNS servers, MTU 1500.
+  `192.0.2.200/255.255.255.0`, router `192.0.2.1` (addresses redacted), carrier DNS servers, MTU 1500.
 * User-space processes then issue DNS queries for `example.com`, Apple services and other hosts.
 * TCP connections from trustd/geod and other daemons reach `ESTABLISHED`; Wi-Fi is not enabled in
   this run, so this traffic uses en1.
@@ -1524,7 +1524,7 @@ Kernel at 20:45:50 +0800 (16,162,648 bytes), SHA-256
 `a6dff59e042379f2f945c0038fb2d02189da6ceff158d1f1b04346baa1452857`.
 
 The same modem assertion was found in the earlier successful CU run `logs/154915-run.log`: its AP was
-`10.101.5.132`, `geod`/`trustd` sockets reached `ESTABLISHED`, `en1` reached 1427 frames sent and
+`192.0.2.132` (redacted), `geod`/`trustd` sockets reached `ESTABLISHED`, `en1` reached 1427 frames sent and
 13,957 received (19,577,853 bytes), and the modem gave up at 167.5 s with the identical
 `ipa_hal.c:7646 ... status == GSI_STATUS_SUCCESS failed`. Therefore the GSI assert is not caused by
 the CT carrier, the synthetic match-all rule, or the compact-table pointer rewrite; it is a common
