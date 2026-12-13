@@ -161,7 +161,7 @@ give_up(const char *why)
 
 /* ---- pins ------------------------------------------------------------------------------------------ */
 
-#define TLMM_PHYS               0x0f100000UL
+#define TLMM_PHYS               0x0f000000UL        /* lahaina: pinctrl@f000000 (redwood's is 0xf100000) */
 #define TLMM_SIZE               0x100000UL
 #define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
 #define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
@@ -826,7 +826,7 @@ ldo_off(unsigned n)
 /* ---- the camera's clocks: camcc --------------------------------------------------------------------- */
 
 #define GCC_PHYS                0x00100000UL
-#define GCC_CAMERA_AHB_CBCR     0x26004         /* always on (gcc-yupik.c keeps it so) */
+#define GCC_CAMERA_AHB_CBCR     0x26004         /* yupik's; lahaina keeps it on too, offset unverified here */
 #define GCC_CAMERA_XO_CBCR      0x26028
 #define CAMCC_PHYS              0x0ad00000UL
 #define CAMCC_SIZE              0x20000UL
@@ -1933,11 +1933,11 @@ struct rcg {
 };
 static struct rcg rcgs[] = {
 	{ "slow_ahb 80 MHz", 0x7058, 2, 14 },           /* PLL0 even (600) / 7.5 */
-	{ "camnoc_axi 150 MHz", 0xc124, 2, 7 },         /* / 4 */
-	{ "cphy_rx 400 MHz", 0xa064, 2, 2 },            /* / 1.5 */
+	{ "camnoc_axi 150 MHz", 0xc0d4, 2, 7 },         /* / 4 (lahaina: cam_cc_camnoc_axi_clk_src 0xc0d4) */
+	{ "cphy_rx 400 MHz", 0xa068, 2, 2 },            /* / 1.5 (lahaina: cam_cc_cphy_rx_clk_src 0xa068) */
 	{ "csiNphytimer 300 MHz", 0, 2, 3 },            /* / 2 (the sensor's CSIPHY's: hw->timer_cmd) */
-	{ "ife_lite_0_csid 400 MHz", 0xc020, 2, 2 },    /* / 1.5 */
-	{ "ife_lite_0 400 MHz", 0xc004, 3, 1 },         /* PLL0 odd (400) / 1 */
+	{ "ife_lite_0_csid 400 MHz", 0xc01c, 2, 2 },    /* / 1.5 (lahaina: 0xc01c) */
+	{ "ife_lite_0 400 MHz", 0xc000, 3, 1 },         /* PLL0 odd (400) / 1 (lahaina: 0xc000) */
 };
 struct branch {
 	const char *    name;
@@ -1947,9 +1947,9 @@ struct branch {
 };
 static struct branch branches[] = {
 	{ "gcc camera_hf_axi", true, 0x26010 }, { "gcc camera_sf_axi", true, 0x2601c },
-	{ "cpas_ahb", false, 0xc11c }, { "camnoc_axi", false, 0xc140 }, { "csiphyN", false, 0 },
+	{ "cpas_ahb", false, 0xc0d0 }, { "camnoc_axi", false, 0xc0f0 }, { "csiphyN", false, 0 },
 	{ "csiNphytimer", false, 0 },
-	{ "ife_lite_0_csid", false, 0xc038 }, { "ife_lite_0_cphy_rx", false, 0xc040 }, { "ife_lite_0", false, 0xc01c },
+	{ "ife_lite_0_csid", false, 0xc034 }, { "ife_lite_0_cphy_rx", false, 0xc03c }, { "ife_lite_0", false, 0xc018 },
 };
 
 static bool
@@ -2295,9 +2295,9 @@ smmu_down(void)
 
 /* ---- CSID-lite 0 and IFE-lite 0 ----------------------------------------------------------------------- */
 
-#define CSID_PHYS               0x0acc8000UL
-#define IFE_PHYS                0x0acc4000UL
-#define CSIPHY_PHYS(n)          (0x0ace0000UL + 0x2000UL * (n))
+#define CSID_PHYS               0x0acd9200UL        /* lahaina: csid-lite0 (qcom,csid-lite580) */
+#define IFE_PHYS                0x0acd9000UL        /* lahaina: ife-lite0 (qcom,vfe-lite580), 0x2200 bytes */
+#define CSIPHY_PHYS(n)          (0x0ac6a000UL + 0x2000UL * (n))  /* lahaina: csiphy0..3 at 0xac6a000..0xac70000 */
 
 #define CSID_HW_VERSION         0x000
 #define CSID_RST_STROBES        0x010
