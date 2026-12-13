@@ -199,6 +199,7 @@ static const char interface_name[16] = "en0";   /* (drivers/net/hakios.net.c mak
 
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
+static unsigned ioctl_requests;
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 
@@ -722,6 +723,7 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
 		return EOPNOTSUPP;
 	}
+	ioctl_requests++;
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
@@ -736,4 +738,10 @@ hakios_apple80211_ioctl(u_long command, void *data)
 		}
 	}
 	return error;
+}
+
+unsigned
+hakios_apple80211_requests(void)
+{
+	return ioctl_requests;
 }

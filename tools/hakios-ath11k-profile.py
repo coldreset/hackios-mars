@@ -65,6 +65,29 @@ def transform(files):
         if count != 1:
             raise ValueError('Unexpected CE2 layout')
         table = table[:a] + ce2 + table[b:]
+        if name == 'ce.c':
+            for label, following, old, new in (
+                ('CE0', 'CE1', '.src_nentries = 16', '.src_nentries = 32'),
+                ('CE1', 'CE2', '.dest_nentries = 512', '.dest_nentries = 32'),
+                ('CE2', 'CE3', '.dest_nentries = 512', '.dest_nentries = 32'),
+                ('CE4', 'CE5', '.src_nentries = 2048', '.src_nentries = 256'),
+                ('CE5', 'CE6', '.dest_nentries = 512', '.dest_nentries = 32'),
+            ):
+                a = table.index('/* ' + label + ':'); b = table.index('/* ' + following + ':', a)
+                section, count = re.subn(old, new, table[a:b])
+                if count != 1:
+                    raise ValueError('Unexpected ' + label + ' layout')
+                table = table[:a] + section + table[b:]
+            a = table.index('/* CE7:'); b = table.index('/* CE8:', a)
+            table = table[:a] + '''/* CE7: host-to-host only on this target */
+	{
+		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.src_nentries = 0,
+		.src_sz_max = 0,
+		.dest_nentries = 0,
+	},
+
+''' + table[b:]
         out[name] = text[:match.end()] + '\n\n' + table + text[match.end():]
     for name, symbol in (('ce.h', 'ath11k_host_ce_config_qca6390'),
                          ('core.h', 'ath11k_target_ce_config_wlan_qca6390')):

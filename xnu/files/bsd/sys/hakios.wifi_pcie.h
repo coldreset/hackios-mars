@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 /* Available only while the exact-platform PCIe/MHI runtime owns the device. */
+void hakiospcie_wifi_init(void);
+void hakiospcie_wifi_init_early(void);
 void hakiospcie_wifi_stop(void);
 /* Read a QMI memory request wherever the transport hands it over, before ath11k decodes it. */
 void hakiospcie_note_memory_request(const uint8_t *data, unsigned size);

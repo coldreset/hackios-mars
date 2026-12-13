@@ -31,8 +31,7 @@
 #include <sys/hakios.input.h>
 #include <sys/hakios.sta.h>
 #include <sys/hakios.input.h>
-#include <sys/redwood_net.h>
-#include <sys/redwood_net.h>
+#include <sys/hakios.net.h>
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -293,7 +292,7 @@ lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphr
 	return hakios_wifi_network(name, name_length, passphrase, passphrase_length);
 }
 
-/* ---- frames: the radio as the link behind en0 (sys/redwood_net.h) ------------------------------------ */
+/* ---- frames: the radio as the link behind en0 (sys/hakios.net.h) ------------------------------------ */
 
 /*
  * A frame from the network stack comes on whatever thread sends it, and the driver's side keeps
@@ -304,7 +303,7 @@ lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphr
 
 struct lx_frame {
 	uint16_t length;
-	uint8_t bytes[REDWOOD_NET_FRAME_MAX];
+	uint8_t bytes[HAKIOS_NET_FRAME_MAX];
 };
 
 static bool lx_link_attached;
@@ -338,7 +337,7 @@ lx_link_transmit(mbuf_t packet, size_t length)
 	struct lx_frame *frame;
 
 	lck_mtx_lock(&lx_queue_lock);
-	if (length > REDWOOD_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {
+	if (length > HAKIOS_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {
 		lx_queue_dropped++;
 		lck_mtx_unlock(&lx_queue_lock);
 		return false;
@@ -355,7 +354,7 @@ lx_link_transmit(mbuf_t packet, size_t length)
 	return true;
 }
 
-static struct redwood_net_link lx_link = {
+static struct hakios_net_link lx_link = {
 	.name = "the phone's radio (ath11k)",
 	.wireless = true,
 	.transmit = lx_link_transmit,
@@ -377,7 +376,7 @@ lx_os_net_attach(const unsigned char *address)
 	thread_set_thread_name(thread, "wifi-send");
 	thread_deallocate(thread);
 	memcpy(lx_link.address, address, sizeof(lx_link.address));
-	lx_link_attached = redwood_net_attach(&lx_link);
+	lx_link_attached = hakios_net_attach(&lx_link);
 	hakios_wifi_say("lx: %s\n", lx_link_attached ? "the radio is the link behind en0" : "EN0 HAS A LINK ALREADY: the radio's frames go "
 	    "nowhere");
 }
@@ -397,19 +396,25 @@ redwood_lx_net_early(void)
 	}
 }
 
+bool
+lx_os_net_attached(void)
+{
+    return lx_link_attached;
+}
+
 void
 lx_os_net_link(int up)
 {
 	if (lx_link_attached) {
-		redwood_net_link_state(up != 0);
+		hakios_net_link_state(up != 0);
 	}
 }
 
 void
 lx_os_net_input(const unsigned char *frame, unsigned long length)
 {
-	if (lx_link_attached && length <= REDWOOD_NET_FRAME_MAX) {
-		redwood_net_input(frame, length);
+	if (lx_link_attached && length <= HAKIOS_NET_FRAME_MAX) {
+		hakios_net_input(frame, length);
 	}
 }
 
@@ -594,31 +599,7 @@ lx_os_station_lost(int error)
  * A kernel built without it does not link, which is the honest answer.
  */
 
-/* ---- what this tree's own driver answers, while the PCIe one cannot yet ----------------------------------- */
-/*
- * bsd/dev/hakios.sta.c (the station, and the small image's network) and the AHB driver's say()/option() belong
- * to the other radio's object, which is not built when this one is. These four answer as a driver that has been
- * given no network: ath11k starts, finds no station to report to, and says so in its own words.
- */
-#define HAKIOS_PCIE_GLUE 1
-
-__attribute__((weak)) void
-hakios_sta_attach(const struct hakios_sta_ops *ops)
-{
-	static int said;
-
-	if (!said++) {
-		hakios_wifi_say("wifi-pcie: the station glue is not in this kernel (bsd/dev/hakios.sta.c is the AHB driver's)\n");
-	}
-	(void)ops;
-}
-
-__attribute__((weak)) void
-hakios_sta_lost(int error)
-{
-	(void)error;
-}
-
+/* PCIe joins arrive through Apple80211; no standing network is configured here. */
 __attribute__((weak)) bool
 hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length)
 {
@@ -684,26 +665,4 @@ hakios_wifi_radio_address(uint8_t *address)
 {
 	(void)address;
 	return false;
-}
-
-/* The network side of this tree (bsd/dev/hakios.sta.c) is the AHB driver's; until the PCIe one has its own, a
- * frame that arrives is dropped and no link is announced, which is the truth: there is no interface. */
-__attribute__((weak)) bool
-redwood_net_attach(const struct redwood_net_link *link)
-{
-	(void)link;
-	return false;
-}
-
-__attribute__((weak)) void
-redwood_net_input(const uint8_t *frame, size_t length)
-{
-	(void)frame;
-	(void)length;
-}
-
-__attribute__((weak)) void
-redwood_net_link_state(bool up)
-{
-	(void)up;
 }

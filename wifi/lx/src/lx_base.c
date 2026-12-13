@@ -752,12 +752,14 @@ iounmap(void *address)
  * else; so all such memory comes out of one piece, taken once, which the kernel's side shows
  * the radio and says the radio's address of (lx_os_radio_memory()). That piece is not behind
  * the processor's cache: there is nothing to do between our writing and the radio's reading,
- * or the other way round. The first part of it is handed out for good, a stretch at a time
- * (rings); the rest is slots of one size, taken and given back (buffers).
+ * or the other way round. The low 12 MB stays with the firmware's QMI windows; the next
+ * 7 MB is handed out for good, a stretch at a time (rings); the rest is slots of one size,
+ * taken and given back (buffers).
  */
-#define POOL_SIZE	(44u << 20)
-#define POOL_RINGS	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
-#define POOL_SLOT	4096u
+#define POOL_SIZE	(45u << 20)
+#define POOL_FW		(12u << 20)		/* QMI board/calibration windows and M3 staging */
+#define POOL_RINGS	(19u << 20)		/* 7 MB of rings above the firmware windows */
+#define POOL_SLOT	3328u			/* 3200-byte CE2 payload plus 128-byte skb pad */
 #define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
 
 static struct {
@@ -801,7 +803,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	 * takes the segment base as a page). */
 	size = roundup2(size, 4096);
 	lx_os_lock();
-	at = pool.rings_used;
+	at = POOL_FW + pool.rings_used;
 	if (pool.memory == NULL || at + size > POOL_RINGS) {
 		lx_os_unlock();
 		printf("lx: no room for %zu more bytes of rings\n", size);

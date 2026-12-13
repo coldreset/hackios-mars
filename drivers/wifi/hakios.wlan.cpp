@@ -42,6 +42,8 @@
 
 extern "C" void HakiosWLANStart(const char * interface, const uint8_t * address);
 
+static bool wlan_published;
+
 class IONetworkController : public IOService
 {
 	OSDeclareDefaultStructors(IONetworkController);
@@ -165,7 +167,14 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 	if (publish(wlan, controller, "HakiosWLAN") == NULL) {
 		IOLog("HakiosWLAN: the service did not start\n");
 	} else {
+		wlan_published = true;
 		wlan->release();
 	}
 	controller->release();
+}
+
+extern "C" bool
+hakios_wlan_service_present(void)
+{
+    return wlan_published;
 }
