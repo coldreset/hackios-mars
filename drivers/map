@@ -27,6 +27,7 @@ gpu      bsd/dev/hakios.adreno.c
 gpu      iokit/Kernel/hakios.gpu.cpp
 
 camera   bsd/dev/hakios.camera.c
+camera   bsd/dev/hakios.camera_mars.c
 camera   bsd/dev/hakios.torch.c
 
 haptic   bsd/dev/hakios.haptic.c

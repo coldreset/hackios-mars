@@ -27,6 +27,6 @@
 | cellular | partly | China Mobile data verified end to end through en1; other carriers unverified, and VoLTE is blocked at IMS bearer provisioning |
 | bluetooth | partly | UART, cold HCI identity, hpbtfw10/hpnv10 download, reset and address readback verified; no full host stack or UI yet |
 | audio | no | CONFIG_HAKIOS_CS35L41 + CONFIG_HAKIOS_SOUND_MARS build: two CS35L41 on qupv3_se8_i2c (0x40 "RCV", 0x42 right, reset GPIO15, IRQs 44/116) configured for TERT_TDM_RX_0 (AFE port 0x9020, group 0x9120) through the DSP's ADM/ASM; no device run yet |
-| camera | no | the driver in the tree describes the POCO X5 Pro's four sensors; mars's own (GN2, OV13B10, OV08A10, front S5K3T2) are not written, and CONFIG_HAKIOS_CAMERA is not set |
+| camera | partly | CONFIG_HAKIOS_CAMERA_MARS=y: the four sensors read off the phone's own dtbo (S5KGN2 wide, C-PHY; S5K3T2 front; OV13B10 ultra-wide; OV08A10 tele) with their tables generated from the module files (fw-camera/); builds, not yet run on the phone |
 
 The state is what has been seen on this device, written down in `devices/mars/device.conf`; a part the table does not name has not been looked at.

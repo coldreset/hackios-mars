@@ -10,3 +10,8 @@ driver CAMERA
 driver TORCH
 	file    bsd/dev/hakios.torch.c
 	help    the flashlight: the flash LED module of the PM8350C (torch=1); it stays off while the battery is too warm
+
+driver CAMERA_MARS
+	file    bsd/dev/hakios.camera_mars.c
+	default n
+	help    The cameras of mars (the Xiaomi 11 Pro): boot-arg cam=N, cam_sensor=wide|front|ultra|tele.
