@@ -153,3 +153,51 @@ Their documentation reads directly from
 `https://cdn.jsdelivr.net/gh/UniXNU/UniXNU@main/docs/...`, and the Mesa patches
 from `.../patches/mesa/turnip-darwin-kmd.patch`; `raw.githubusercontent.com`
 and plain `git clone` are blocked from this machine, jsdelivr is not.
+
+## 2026-12-14 04:22 — first boot to SpringBoard (mars, Xiaomi 11 Pro)
+
+The machine reached SpringBoard at 04:22: home screen drawn, icons swipe, Settings opens,
+Control Center opens. Two things had to be fixed first, and neither was a kernel bug:
+
+1. **`xl` could not see the phone.** WSL has no USB passthrough, so the Linux `fastboot`
+   installed at `/usr/local/bin/fastboot` never enumerated the device — every `xl` command
+   that talks to the phone failed with `loader did not come up on USB`. `tools/wsl-fastboot-shim.sh`
+   forwards to `C:\Qntool\fastboot.exe` and rewrites `/mnt/x/...` arguments to `X:\...`.
+   With it, `oem ramdisk` uploads at **28 MB/s** (`3349 MB in 119 s`).
+
+2. **Two disks are needed, not one.** `xl ramdisk userland/system.apfs` leaves the System
+   volume resident in loader RAM (`md0`); `XL_RAMDISK=userland/root.apfs` then sends the 21 MB
+   initsys image as the payload ramdisk, which the device tree hands to the kernel as `md1`.
+   Only `root.apfs` → `[exec /sbin/launchd.darwin failed: No such file or directory]`.
+   Only the resident System → `IOFindBSDRoot: md0 has not been configured`.
+   Both together → launchd, then SpringBoard.
+
+```sh
+export DEVICE=mars
+./xl ramdisk userland/system.apfs                       # 3349 MB, ~2 min, becomes md0
+XL_RAMDISK=userland/root.apfs \
+  XL_CMDLINE='debug=0x8 cpus=8 rd=md0 touchscreen=1' \
+  ./xl run                                              # md1 = root.apfs
+```
+
+`XL_SECS` is the loader's return deadline (`loader_return_after`); with the default `8` the
+loader takes the machine back before the UI appears. Use a large value (`7200`) when the point
+is to *watch the screen*, and a small one when the point is to get the kernel log back.
+
+**Do not `fastboot boot` a 4 MB image to get the loader back.** ABL refuses anything past its
+boot-image size cap (`Failed to load/authenticate boot image: Load Error`); the working way back
+is `fastboot flash boot C:\xnu3.img && fastboot reboot`.
+
+**No screenshots while HakiOS runs.** The iOS side owns the USB controller and has no gadget
+driver yet, so the device disappears from USB (`xl state` → `absent`), and there is no adb, no
+`oem log`, nothing. Until the USB gadget work lands, evidence is screen photographs.
+
+### What works / what does not (as of 04:22)
+
+| | |
+|---|---|
+| SpringBoard, touch, swipe, Settings, Control Center | works |
+| Frame rate | ~10 fps (`MiniIOMobileFramebuffer: frame time: 40 frames, gap 102564 us`) — no GPU driver, software compositing |
+| Wi-Fi | toggle present, stays off (no QCA6391 driver) |
+| Bluetooth | icon greyed out (controller not brought up) |
+| Flashlight | button absent (no LED subsystem) |
