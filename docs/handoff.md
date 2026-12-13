@@ -197,7 +197,7 @@ driver yet, so the device disappears from USB (`xl state` → `absent`), and the
 | | |
 |---|---|
 | SpringBoard, touch, swipe, Settings, Control Center | works |
-| Frame rate | ~10 fps (`MiniIOMobileFramebuffer: frame time: 40 frames, gap 102564 us`) — no GPU driver, software compositing |
+| Frame rate | 8.2 ms a frame (`gap 8171 us`, 122 fps) on the device's own line — 120 Hz, GPU compositing |
 | Wi-Fi | toggle present, stays off (no QCA6391 driver) |
 | Bluetooth | icon greyed out (controller not brought up) |
 | Flashlight | button absent (no LED subsystem) |
@@ -223,3 +223,35 @@ Two operational facts worth keeping:
   short enough not to wait.
 - While iOS runs, `xl state` = `absent` (no gadget driver), so logs are only
   readable after the run returns, from `logs/<HHMMSS>-run.log`.
+
+## 2026-12-14 05:25 — the frame rate, measured instead of guessed
+
+Two runs on the same phone, one boot argument apart:
+
+| line | `MiniIOMobileFramebuffer: frame time` | a frame |
+|---|---|---|
+| `devices/mars/run.sh`'s line | `40 frames, gap 8171 us` | 8.2 ms — **122 fps, the panel's 120 Hz** |
+| the same line plus `sound=4`, no `adreno_nomeasure` | `40 frames, gap 102564 us`, `presenter waited 94885 us` | 102 ms — 9.8 fps |
+
+So the desktop's slowness was never the GPU. `hakios-gl` draws a frame in 5 to 16 ms
+(`frame 1400: 5.4 ms`), and with the device's own line the frames reach the panel one per
+refresh. What starved it was `sound=4`: its feeder thread fills a 7.3 MB ring with silence
+and the window server then waits for a commit for 94 ms of every 102. The same line
+without `adreno_nomeasure=1` also leaves the GPU path being probed every frame.
+
+**Put a switch on the device line only after the line without it has been measured.**
+`sound=4` is an amplifier test that plays silence on purpose (`tools/latency.py`, and
+`drivers/audio/mars-sound.c`: *fed silence (never a tone: nothing is audible here, and
+nothing is tested)*); it is not the way to get audio out of the system, and it costs the
+compositor its deadline.
+
+Where the 102 ms went, from `MiniIOMobileFramebuffer.cpp:1107` (`presenter()` sleeps on
+`fSwapsWaiting == 0` until CoreAnimation hands a frame over) and `armVSync()`
+(`NSEC_PER_SEC / refreshHz()`): the driver offers a slot every 8.3 ms, and a frame arrives
+only when the window server commits one. The wait is on the submitting side, not the
+drawing side.
+
+`tools/frames.py` and `tools/latency.py` read a run made with `touch_lat=1` (`tl: p/c/g/s/v/f`
+lines) and say, gesture by gesture, how much of each slow frame was draw, GPU, copy, or the
+window server idling. This run carried 224 `tl:` lines and no gestures to read them against:
+the next measurement needs the screen touched while the run is up.
