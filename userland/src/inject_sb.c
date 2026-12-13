@@ -74,13 +74,39 @@ say(const char *format, ...)
  * A line when this library is loaded: the proof that the kernel inserted it into the program
  * (kern.exec_inject, /etc/inject.conf), and which process it is in.
  */
+
+/* hakios-diagfile: repeat what the Settings tweak wrote down; the repeat at the end of the run is
+ * the one the run log keeps. */
+static void
+say_diag_file(const char *when)
+{
+	char buf[600];
+	int fd = open("/private/var/tmp/hakios-diag", O_RDONLY);
+	ssize_t n;
+	char *p;
+
+	if (fd < 0) return;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return;
+	buf[n] = 0;
+	for (p = buf; *p != 0; p++) {
+		if (*p == '\n') *p = ';';
+	}
+	say("hakios.sb: diag at %s: %s\n", when, buf);
+}
+
 static void *
 hakios_sb_ticker(void *unused)
 {
 	(void)unused;
 	for (int i = 0; i < 40; i++) {
+		char when[16];
+
 		sleep(i == 0 ? 45 : 30);
 		say("hakios.sb: alive %d s, pid %d (a thread of ours, whatever the main loop does)\n", 45 + i * 30, (int)getpid());
+		snprintf(when, sizeof(when), "%d s", 45 + i * 30);
+		say_diag_file(when);
 	}
 	return NULL;
 }
@@ -384,6 +410,7 @@ battery_power_source(void)
 static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
 static id cellular_aggregator;
 static int cellular_last_bars = -2, cellular_said;
+static bool cellular_displayed;
 
 /* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
 struct block_layout {
@@ -401,6 +428,7 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	int shown;
 
 	cellular_aggregator = self;
+	cellular_displayed = false;
 	if (original_update_signal_item) {
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
 	}
@@ -409,12 +437,9 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 		    item, data, (void *)sim, getter, setter, up, registered, bars, dbm);
 	}
 	/*
-	 * Force the signal item on. Darwin hides it unless its own cellular stack (CommCenter, which is
-	 * not here) says there is service, so the bars never appear on their own. The kernel knows
-	 * the modem's state, so once it is up the item is shown here with the kernel's bars; when the
-	 * kernel has a reading but zero bars (a brief "no signal" sample, or a reading just after
-	 * registration) at least one bar is forced so the icon is visibly present rather than empty.
-	 * modem_bars_off=1 (as a sysctl) is not honoured; set kern.hakios.cellular_up=0 to hide it.
+	 * Force the signal item on only after registration. Darwin hides it unless its own cellular
+	 * stack (CommCenter, which is not here) says there is service. Showing it merely because the
+	 * modem is up leaves an empty outline while NAS is searching or has lost service.
 	 */
 	/*
 	 * The kernel's NAS state alternates between two reports -- "registered, signal not read" and
@@ -437,15 +462,17 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	if (shown <= 0 && dbm < 0) {
 		shown = dbm >= -95 ? 4 : dbm >= -105 ? 3 : dbm >= -115 ? 2 : 1;   /* derive from dBm when bars is 0 */
 	}
-	if (shown <= 0 && (up > 0 || registered > 0)) {
-		shown = 1;                      /* up but no reading yet: still show the icon */
+	if (shown <= 0 && registered > 0) {
+		shown = 1;
 	}
 	if (shown > 5) {
 		shown = 5;
 	}
-	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
-		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
+	if (registered > 0 && shown > 0 && setter != NULL && data != NULL) {
+		/* hakios-blocks: the bars setter takes the count alone (the block keeps no data argument) */
+		BLOCK_CALL(setter, void (*)(void *, int), shown);
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+		cellular_displayed = true;
 		if (shown != cellular_last_bars) {
 			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
 		}
@@ -483,7 +510,8 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
 
 		if (string != NULL) {
-			BLOCK_CALL(s1, void (*)(void *, void *, CFStringRef), data, string);
+			/* hakios-blocks: the service string setter takes the string alone */
+			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string);
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			if (strcmp(shown, name) != 0) {
 				snprintf(shown, sizeof(shown), "%s", name);
@@ -608,7 +636,8 @@ cellular_hook(void)
 		static int last_registered = -2, last_bars = -2;
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
 
-		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
+		if (((registered != last_registered || bars != last_bars) || (registered > 0 && !cellular_displayed)) &&
+		    cellular_aggregator != nil) {
 			SEL update = sel_registerName("_updateSignalStrengthItem");
 
 			last_registered = registered;
@@ -1606,6 +1635,19 @@ caenv(void)
 	}
 }
 
+static void
+open_settings(const char *page, size_t length)
+{
+	void *library = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+	int (*open)(CFURLRef, Boolean) = library ? (int (*)(CFURLRef, Boolean))dlsym(library,
+	    "SBSOpenSensitiveURLAndUnlock") : NULL;
+	CFURLRef url = CFURLCreateWithBytes(NULL, (const UInt8 *)page, length,
+	    kCFStringEncodingUTF8, NULL);
+	int result = open && url ? open(url, true) : 0;
+	say("hakios: Settings page %.*s open requested result=%d\n", (int)length, page, result);
+	if (url) CFRelease(url);
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1771,6 +1813,16 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		switcher();
 	});
+	/* hakios-prefsdiag: the tweak inside the Settings app cannot reach this console; it posts a
+	 * step number and we say it here (1 = it is in there, 10+N = N of the frameworks opened,
+	 * 20+N = no capability class after 15*N tries, 30 = hook in, 60 = gave up). */
+	notify_register_dispatch("com.hakios.prefsdiag", &token, dispatch_get_main_queue(), ^(__unused int t) {
+		uint64_t state = 0;
+
+		if (notify_get_state(t, &state) == NOTIFY_STATUS_OK) {
+			say("hakios.sb: the Settings tweak reached step %llu\n", (unsigned long long)state);
+		}
+	});
 	/*
 	 * Belt-and-suspenders unlock. The user can always swipe up to open the home screen -- that
 	 * works fine when the touch driver is doing its job. But if touch is still probing, has
@@ -1796,4 +1848,17 @@ hakios_springboard_init(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		unlock();
 	});
+	if (access("/redwood/etc/bt-settings", F_OK) == 0) {
+		say("hakios: Bluetooth Settings marker found; scheduling native page\n");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			say("hakios: opening Bluetooth Settings through SpringBoard\n");
+			open_settings("prefs:root=Bluetooth", 20);
+		});
+	}
+	if (access("/redwood/etc/cell-settings", F_OK) == 0) {
+		say("hakios: Cellular Settings marker found; scheduling native page\n");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			open_settings("prefs:root=Cellular", 19);
+		});
+	}
 }

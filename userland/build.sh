@@ -11,6 +11,12 @@
 #                      JOBS="..."   labels of the stock Darwin launchd jobs to load (default: DARWIN_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
 #                      WIFID=0      without wifid, Darwin's Wi-Fi daemon, which is in by default (see below)
+#                      BTNATIVE=1   with native bluetoothd/bluetoothuserd/BlueTool on the kernel H4 transport
+#                      BTTRACE=1    bounded native Bluetooth startup/transport observation (not for production)
+#                      BTCOMPAT=1   ABI-checked Qualcomm compatibility for native HCI initialization
+#                      BTBOOTSTRAP=1 readiness-only board service replacing the stock BlueTool executable
+#                      BTSETTINGS=1  one-shot native Bluetooth Settings page launcher without manager requests
+#                      AUDIOTEST=1  one-shot sound_test job on the console (route/tone/system)
 #                      OSLOG="..."  labels of the jobs whose os_log output goes to the console ("all": every
 #                                   one of JOBS; default: only the window server, which says little)
 #                      INJECT="..." the programs started with a library of ours, "LIBRARY NAME..." per line
@@ -106,6 +112,7 @@ DARWIN_JOBS=${JOBS-"
 	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.sleepd com.apple.geod com.apple.navd
+	com.apple.mediaserverd
 	com.apple.SpringBoard
 "}
 # Darwin's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
@@ -119,6 +126,7 @@ DARWIN_JOBS=${JOBS-"
 # (Count a QEMU run log with its duplicate lines removed: run-darwin.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
+[ "${BTNATIVE-0}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.configd com.apple.securityd com.apple.nanoregistryd com.apple.nanoregistrylaunchd com.apple.bluetoothd com.apple.bluetoothuserd com.apple.BlueTool"
 # The programs (file names) started with a library of ours inside them: "LIBRARY NAME..." per line
 # (src/inject.c is libhakios.dylib, src/inject_sb.c is libhakios.sb.dylib, src/inject_media.c is
 # libhakios.media.dylib).
@@ -133,6 +141,22 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences"}
+if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.bt.trace.dylib bluetoothd BlueTool"
+fi
+if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTCOMPAT}" ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.bt.compat.dylib bluetoothd"
+fi
+if [ "${BTNATIVE-0}" = 0 ] && { [ -n "${BTTRACE}" ] || [ -n "${BTCOMPAT}" ] || [ -n "${BTBOOTSTRAP}" ] || [ -n "${BTSETTINGS}" ]; }; then
+	echo "build.sh: Bluetooth build modes require BTNATIVE=1" >&2
+	exit 1
+fi
+if [ -n "${BTTRACE}" ] && [ -n "${BTCOMPAT}" ]; then
+	echo "build.sh: BTTRACE and BTCOMPAT are separate acceptance modes" >&2
+	exit 1
+fi
 mkdir -p obj
 
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
@@ -147,6 +171,7 @@ else
 	$CC $LD -o hello src/hello.c
 	$CC -Ilibmini -c libmini/mini.c -o obj/mini.o
 	$CC -c libmini/start.S -o obj/start.o
+	$CC -Ilibmini $LD -o obj/bt_native_test src/bt_native_test_mini.c obj/mini.o obj/start.o
 	for prog in init child stage0 var_store; do
 		$CC -Ilibmini $LD -o obj/$prog.new src/$prog.c obj/mini.o obj/start.o
 		# keep the old file (and its time stamp) when nothing changed: system.apfs depends on stage0
@@ -247,6 +272,21 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
+		if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then
+			$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.bt.trace.dylib -lobjc \
+				-o obj/libhakios.bt.trace.dylib src/hakios_bt_trace.c
+		fi
+		if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTCOMPAT}" ]; then
+			$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.bt.compat.dylib \
+				-framework CoreFoundation -framework IOKit -o obj/libhakios.bt.compat.dylib src/hakios_bt_compat.c
+		fi
+		if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTBOOTSTRAP}" ]; then
+			$DYN -fblocks -framework CoreFoundation -framework IOKit \
+				-o obj/hakios-bt-bootstrap src/hakios_bt_bootstrap.c
+		fi
+		if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTSETTINGS}" ]; then
+			$DYN -O1 -fobjc-arc -framework Foundation -o obj/hakios-bt-settings src/hakios_bt_settings.m
+		fi
 		# the output device of the audio server: a plug-in for CoreAudio's HAL
 		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
 		# the plug-in Metal loads when the kernel names it (boot-arg metal=1): a device, its buffers and the libraries it reads
@@ -329,6 +369,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
 	[ -f obj/fps_info ] && cp obj/fps_info root/bin/
 	[ -f obj/net_test ] && cp obj/net_test root/bin/
+	[ -f obj/bt_native_test ] && cp obj/bt_native_test root/bin/
 	[ -f obj/battery_test ] && cp obj/battery_test root/bin/
 	[ -f obj/language_test ] && cp obj/language_test root/bin/
 	[ -f obj/keychain_test ] && cp obj/keychain_test root/bin/
@@ -347,6 +388,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
+	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then cp obj/libhakios.bt.trace.dylib root/lib/; fi
+	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTCOMPAT}" ]; then cp obj/libhakios.bt.compat.dylib root/lib/; fi
+	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTBOOTSTRAP}" ]; then cp obj/hakios-bt-bootstrap root/bin/; fi
+	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTSETTINGS}" ]; then cp obj/hakios-bt-settings root/bin/; fi
 	if [ -f obj/HakiosAudio ]; then
 		mkdir -p root/lib/HakiosAudio.driver
 		cp obj/HakiosAudio root/lib/HakiosAudio.driver/
@@ -453,6 +498,58 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
 	[ -n "$DARWIN_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	if [ "${BTNATIVE-0}" != 0 ]; then
+		python3 - root/LaunchDaemons "${BTBOOTSTRAP:+1}" "${BTSETTINGS:+1}" <<'PY'
+import plistlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+bootstrap = len(sys.argv) > 2 and sys.argv[2] == '1'
+settings = len(sys.argv) > 3 and sys.argv[3] == '1'
+labels = ('com.apple.bluetoothd', 'com.apple.bluetoothuserd')
+if not bootstrap:
+    labels += ('com.apple.BlueTool',)
+for label in labels:
+    path = root / (label + '.plist')
+    job = plistlib.loads(path.read_bytes())
+    job['RunAtLoad'] = True
+    job['ThrottleInterval'] = 10
+    job['StandardOutPath'] = job['StandardErrorPath'] = '/dev/console'
+    if label == 'com.apple.bluetoothd':
+        env = dict(job.get('EnvironmentVariables', {}))
+        env.update({'BT_HCI_TRANSPORT': 'H4:POSIX:com.apple.uart.bluetooth,115200',
+                    'BT_BAUDRATE': '115200'})
+        job['EnvironmentVariables'] = env
+    path.write_bytes(plistlib.dumps(job))
+if bootstrap:
+    (root / 'com.apple.BlueTool.plist').unlink()
+    job = {'Label': 'com.hakios.bluetooth-bootstrap', 'UserName': 'mobile',
+           'ProgramArguments': ['/redwood/bin/hakios-bt-bootstrap'],
+           'MachServices': {'com.apple.BlueTool': True}, 'RunAtLoad': True,
+           'ProcessType': 'Interactive', 'AbandonProcessGroup': True,
+           'EnableTransactions': True, 'ThrottleInterval': 10,
+           'StandardOutPath': '/dev/console', 'StandardErrorPath': '/dev/console'}
+    (root / 'com.hakios.bluetooth-bootstrap.plist').write_bytes(plistlib.dumps(job))
+if settings:
+    rc = root.parent / 'etc' / 'rc.jobs'
+    text = rc.read_text()
+    line = '/redwood/bin/hakios-bt-settings &'
+    if line not in text.splitlines():
+        rc.write_text(text.rstrip() + '\n' + line + '\n')
+PY
+	fi
+fi
+if [ "${AUDIOTEST-0}" != 0 ]; then
+	python3 - root/LaunchDaemons <<'PY'
+import plistlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+job = {'Label': 'com.hakios.audio-test',
+       'ProgramArguments': ['/redwood/bin/sound_test', 'wait', '220', 'route', 'tone', '1'],
+       'RunAtLoad': True,
+       'StandardOutPath': '/dev/console', 'StandardErrorPath': '/dev/console',
+       'ProcessType': 'Interactive', 'ThrottleInterval': 10}
+(root / 'com.hakios.audio-test.plist').write_bytes(plistlib.dumps(job))
+PY
 fi
 # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
 # (it is the vendor's and never in the repository): the kernel's GPU bring-up, drivers/gpu/hakios.adreno.c, finds it in fw/
@@ -490,6 +587,17 @@ if [ -f ../fw-wifi/amss.bin ]; then
 	for f in m3.bin bdwlan.elf regdb.bin regdb_xiaomi.bin cal-pci-wifi.bin; do
 		[ -f "../fw-wifi/$f" ] && install -m 0644 "../fw-wifi/$f" "root/fw/$f"
 	done
+fi
+# Qualcomm Bluetooth rampatch and board NVM files, staged read-only for bt_dry=70/71.
+BTFW=${BT_FIRMWARE_DIR:-../fw-bt}
+[ -d "$BTFW" ] || BTFW=../../fw-bt
+if [ -d "$BTFW" ]; then
+	mkdir -p root/fw
+	for f in "$BTFW"/hpbtfw*.tlv "$BTFW"/hpnv*; do
+		[ -f "$f" ] || continue
+		install -m 0644 "$f" root/fw/
+	done
+	if [ -z "$SHARE" ] && [ -f "$BTFW/bt-address" ]; then install -m 0600 "$BTFW/bt-address" root/fw/; fi
 fi
 # ... and the IPA's own firmware, the phone's /vendor/firmware/ipa_fws.mdt and .b00-b04 (../fw-modem/image):
 # the modem starts the IPA and its data path needs GSI, so the kernel loads this through fw/image/
@@ -544,17 +652,20 @@ fi
 # git worktree add has none of it, and neither has one whose tools/new-workspace.sh predates the fw-*
 # loop there. Say what went in and what was not there to go in; what each one is for is above.
 fwhave= fwnone=
-for d in gpu wifi haptic touch camera audio; do
-	if [ -d ../fw-$d ]; then fwhave="$fwhave $d"; else fwnone="$fwnone $d"; fi
+for d in gpu wifi bluetooth haptic touch camera audio; do
+	path=../fw-$d
+	[ "$d" != bluetooth ] || path=$BTFW
+	if [ -d "$path" ]; then fwhave="$fwhave $d"; else fwnone="$fwnone $d"; fi
 done
 echo "build.sh: fw/: $(ls -1 root/fw 2>/dev/null | wc -l) files from ../fw-*:${fwhave:- none present}${fwnone:+, absent:$fwnone}"
-# The images are what somebody would be handed to run this on a second phone, and two of the things
-# build.sh puts in them are secrets: the Wi-Fi network's name and passphrase, and the host's own
-# private key for ssh. Both are one small file inside 2.5 GB, and nobody would notice either leave.
+# The images are what somebody would be handed to run this on a second phone, and three of the things
+# build.sh puts in them are private: the Wi-Fi network's name and passphrase, the host's own private key
+# for ssh, and this phone's persistent Bluetooth address. Each is one small file inside a large image.
 secrets=
 [ -f root/fw/network ] && secrets="$secrets fw/network (the name and passphrase of your Wi-Fi)"
 [ -f root/var/root/.ssh/ssh_host_ed25519_key ] &&
 	secrets="$secrets /var/root/.ssh/ssh_host_ed25519_key (a private key)"
+[ -f root/fw/bt-address ] && secrets="$secrets fw/bt-address (this phone's persistent Bluetooth address)"
 if [ -n "$secrets" ]; then
 	echo "build.sh: this image carries:$secrets"
 	echo "build.sh: do not pass it on as it is; SHARE=1 builds the same image without them."
@@ -744,6 +855,9 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	fi
 	# ... and the speaker amplifiers' configuration, the phone's /vendor/etc/aw882xx_acf.bin (drivers/audio/hakios.speaker.c,
 	# for sound=3): Android's own register values, which are not in the repository either
+	if [ -f ../fw-audio/cs35l41-dsp1-spk-prot.wmfw ]; then
+		cp ../fw-audio/cs35l41-dsp1-spk-prot* sysroot/fw/
+	fi
 	if [ -f ../fw-audio/aw882xx_acf.bin ]; then
 		mkdir -p sysroot/fw
 		cp ../fw-audio/aw882xx_acf.bin sysroot/fw/

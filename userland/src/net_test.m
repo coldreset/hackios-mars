@@ -18,9 +18,11 @@
  *   reach NAME            what SCNetworkReachability says: the question applications ask first
  *   wait SECONDS
  *   wifi                  what the job com.hakios.wifi runs in every image: if the kernel was
- *                         started with wifi=1, wait for the radio's interface (en0) to appear,
- *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
- *                         has no network service of its own for it; else nothing
+ *                         started with wifi=1 or hakiospcie_wifi=N, wait for the radio's interface
+ *                         (en0) to appear, and ask for it to be configured by DHCP ("dhcp en0")
+ *                         only if configd has no network service of its own for it; else nothing
+ *   cell                  with modem=1, wait for en1's active modem link, ask IPConfiguration
+ *                         for DHCP, wait for an address, then resolve example.com
  *   watch SECONDS         for so long, say when configd's store changes what tells an interface's
  *                         state: State:/Network/Service/.../IPv4, State:/Network/Interface/en0/...,
  *                         State:/Network/Global/IPv4 (the key, whether it is there, the names in it;
@@ -371,7 +373,7 @@ reach(const char *name)
 }
 
 /*
- * With wifi=1 among the kernel's arguments: wait for en0, and for configd's own network service for
+ * With wifi=1 or hakiospcie_wifi=N among the kernel's arguments: wait for en0, and for configd's own network service for
  * it ("Wi-Fi", made of the radio's IOKit objects, drivers/wifi/hakios.wlan.cpp). That service runs
  * DHCP by itself, and it has to be the one that does: wifid takes the interface for usable only
  * when the address appears under a service whose settings name en0, and the service "dhcp en0"
@@ -390,7 +392,7 @@ wifi(void)
 		return;
 	}
 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
-		wanted |= strcmp(word, "wifi=1") == 0;
+		wanted |= strcmp(word, "wifi=1") == 0 || strncmp(word, "hakiospcie_wifi=", 16) == 0;
 	}
 	if (!wanted) {
 		return;
@@ -427,6 +429,60 @@ wifi(void)
 	}
 	printf("net_test: wifi: configd has no network service for en0 (a kernel without its IOKit objects): DHCP asked for\n");
 	dhcp("en0");
+}
+
+static bool
+cell_link_active(void)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	struct ifreq request = { 0 };
+	bool active = false;
+
+	if (s >= 0) {
+		strlcpy(request.ifr_name, "en1", IFNAMSIZ);
+		active = ioctl(s, SIOCGIFFLAGS, &request) == 0 && (request.ifr_flags & IFF_RUNNING) != 0;
+		close(s);
+	}
+	return active;
+}
+
+static void
+cell(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	double start = seconds();
+	bool wanted = false;
+
+	printf("net_test: cell: started\n");
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+		wanted |= strcmp(word, "modem=1") == 0 || strncmp(word, "modem_step=", 11) == 0;
+	}
+	if (!wanted) {
+		return;
+	}
+	printf("net_test: cell: modem requested; waiting for en1\n");
+	while (!cell_link_active() && seconds() - start < 120) {
+		usleep(500000);
+	}
+	if (!cell_link_active()) {
+		printf("net_test: cell: no active en1 after %.0f s\n", seconds() - start);
+		return;
+	}
+	printf("net_test: cell: en1 is active after %.1f s; DHCP asked for\n", seconds() - start);
+	dhcp("en1");
+	while (!show("en1", true) && seconds() - start < 180) {
+		usleep(250000);
+	}
+	if (!show("en1", true)) {
+		printf("net_test: cell: en1 has no address after %.1f s\n", seconds() - start);
+		return;
+	}
+	show("en1", false);
+	resolve("example.com", NULL, 0);
 }
 
 /* ---- watch ------------------------------------------------------------------------------------------ */
@@ -582,6 +638,8 @@ main(int argc, char **argv)
 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
 			} else if (strcmp(step, "wifi") == 0) {
 				wifi();
+			} else if (strcmp(step, "cell") == 0) {
+				cell();
 			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
 				watch(atof(argv[++i]));
 			} else if (strcmp(step, "wrongjoin") == 0) {
