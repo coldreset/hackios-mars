@@ -27,12 +27,13 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
 #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
 #define MAX_MEM_SIZE        0x180000000ULL        /* 6 GB; the kernel's bootstrap page tables cover 8 */
+#define WIFI_MHI_RESERVE      0x00800000ULL        /* fixed low physical arena for MHI rings */
 /*
  * A root image too big for the payload area is placed here, at a fixed
  * offset inside the kernel's memory window, once; it then survives any
  * number of kernel runs (nothing writes to it: the root is read-only).
  */
-#define RESIDENT_RD_OFFSET  0x08000000ULL
+#define RESIDENT_RD_OFFSET  0x10000000ULL        /* above 4 GB, leaving low DMA memory for Wi-Fi */
 #define RESIDENT_RD_RESERVE 0x30000000ULL         /* RAM that must remain for the kernel itself */
 #define PAGE_SIZE_MAX       0x4000ULL
 
@@ -3098,11 +3099,12 @@ choose_window(const struct payload_info *pi)
 	uint64_t claim = best_base;
 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
 	print("phys window %x size %x, claim status %x\n", best_base, best_size, s);
-	if (EFI_ERROR(s)) {
+	if (EFI_ERROR(s) || best_size <= WIFI_MHI_RESERVE) {
 		return 0;
 	}
-	win_base = best_base;
-	win_size = best_size;
+	print("wifi mhi reserve %x size %x\n", best_base, WIFI_MHI_RESERVE);
+	win_base = best_base + WIFI_MHI_RESERVE;
+	win_size = best_size - WIFI_MHI_RESERVE;
 	return 1;
 }
 

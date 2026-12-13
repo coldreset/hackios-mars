@@ -34,10 +34,14 @@ haptic   bsd/dev/hakios.haptic.c
 audio    bsd/dev/hakios.adsp.c
 audio    bsd/dev/hakios.audio.c
 audio    bsd/dev/hakios.sound.c
+audio    bsd/dev/hakios.sound_mars.c
+audio    bsd/dev/hakios.cs35l41.c
 audio    bsd/dev/hakios.speaker.c
+audio    bsd/dev/hakios.wsa.c
 audio    bsd/dev/hakios.mic.c
 audio    bsd/dev/hakios.virtio_sound.c
 audio    bsd/dev/hakios.guard.c
+audio    bsd/dev/hakios.q6voice.h
 
 power    bsd/dev/hakios.battery.c
 power    iokit/Kernel/hakios.battery.cpp
@@ -54,6 +58,9 @@ modem    bsd/dev/hakios.mpss.c
 modem    bsd/dev/hakios.cell.c
 modem    bsd/dev/hakios.qmi.c
 modem    bsd/dev/hakios.nas.c
+modem    bsd/dev/hakios.voice.c
+modem    bsd/dev/hakios.ims.h
+modem    bsd/dev/hakios.pdc.h
 modem    bsd/dev/hakios.ipa.c
 
 net      bsd/dev/hakios.net.c
@@ -68,6 +75,9 @@ power   bsd/dev/hakios.thermal.c
 power   bsd/dev/hakios.pmic.c
 power   bsd/dev/hakios.battguard.c
 bluetooth bsd/dev/hakios.bt.c
+bluetooth iokit/Kernel/hakios.bt_identity.cpp
+bluetooth bsd/dev/hakios.bt_protocol.h
+bluetooth bsd/dev/hakios.bt_firmware.h
 wifi     bsd/dev/hakios.wifi_pcie.c
 wifi     bsd/dev/hakios.radio_pcie.c
 wifi     bsd/dev/hakios.lx_pcie.c

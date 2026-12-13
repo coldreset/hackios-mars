@@ -465,7 +465,7 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 4df41ba1f61b..b5a79a02a3f5 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -147,6 +147,14 @@
+@@ -147,6 +147,15 @@
  #include <net/if_ether.h>               /* for ether_family_init() */
  #include <net/if_gif.h>                 /* for gif_init() */
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
@@ -474,6 +474,7 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
 +#include <sys/hakios.virtio_blk.h>
 +#include <sys/hakios.sparse.h>
 +#include <sys/hakios.version.h>
++#include <sys/hakios.wifi_pcie.h>
 +#if APFS
 +#include <sys/hakios.apfs_check.h>
 +#endif
@@ -489,7 +490,17 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
  
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
-@@ -976,6 +984,15 @@ bsd_init(void)
+@@ -862,6 +870,9 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling inittodr\n");
+ 	inittodr(0);
+ 
++	/* Claim low DMA memory before a large root image fragments it. */
++	hakiospcie_wifi_init_early();
++
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+ 		int err;
+@@ -976,6 +988,15 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);

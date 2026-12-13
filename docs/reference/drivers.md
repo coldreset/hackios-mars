@@ -24,9 +24,11 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_ADSP`**<br>the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too. Needs the DSP's firmware from the phone (fw-audio/) | `hakios.adsp.c` |  | `adsp=`, `adsp_again=`, `adsp_apr_wait=`, `adsp_keep=`, `adsp_listen=`, `adsp_memory=`, `adsp_new=`, `adsp_pause=` and 4 more | built |  | built | |
+| **`HAKIOS_ADSP`**<br>the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too. Needs the DSP's firmware from the phone (fw-audio/) | `hakios.adsp.c` |  | `adsp=`, `adsp_again=`, `adsp_apr_trace=`, `adsp_apr_wait=`, `adsp_keep=`, `adsp_listen=`, `adsp_memory=`, `adsp_new=` and 5 more | built |  | built | |
 | **`HAKIOS_SPEAKER`**<br>the two speaker amplifiers on I2C, and their watch of temperature and battery | `hakios.speaker.c` |  | `speaker_probe=` |  |  | built | |
-| **`HAKIOS_SOUND`**<br>the speakers playing (sound=N): what the DSP's services are told, the feeder, and the speakers' guard that limits what the amplifiers get | `hakios.sound.c`<br>`hakios.guard.c` | `HAKIOS_ADSP`, `HAKIOS_SPEAKER` | `sound=`, `sound_below=`, `sound_gain=`, `sound_guard_as=`, `sound_pause=`, `sound_secs=` |  |  | built | |
+| **`HAKIOS_SOUND`**<br>redwood's sound (sound=N): what the DSP's services are told for the TDM port 0x9000, the feeder, and the speakers' guard that limits what the amplifiers get. The amplifiers are SPEAKER's; without it the port and the stream still run and Darwin's frames reach the DSP (unheard, nothing on the AP side plays them) | `hakios.sound.c`<br>`hakios.guard.c` | `HAKIOS_ADSP` | `sound=`, `sound_below=`, `sound_gain=`, `sound_guard_as=`, `sound_pause=`, `sound_secs=` |  |  | built | |
+| **`HAKIOS_SOUND_MARS`**<br>mars's sound (sound=N): Darwin's frames to the audio DSP's AFE port 0xb000 (WSA_CDC_DMA_RX_0) through ADM/ASM and the SMMU. No TDM group, clock or slot map, no amplifier; the codec (hakios.wsa.c's WSA macro, SWR master, WSA883x, SD_N) is not up yet and is not faked | `hakios.sound_mars.c` | `HAKIOS_ADSP` |  | built |  |  | |
+| **`HAKIOS_WSA`**<br>mars WSA883x/SoundWire speaker path (skeleton: WSA macro, SWR, WSA883x, SD_N) | `hakios.wsa.c` | `HAKIOS_ADSP` |  | built | built | built | |
 | **`HAKIOS_MIC`**<br>the microphones, through the audio DSP (mic=N) | `hakios.mic.c` | `HAKIOS_ADSP`, `HAKIOS_SOUND` | `mic=`, `mic_adc=`, `mic_input=`, `mic_main=`, `mic_secs=`, `mic_tap=`, `mic_test=` |  |  | built | |
 | **`HAKIOS_VIRTIO_SOUND`**<br>QEMU's virtio sound device as the player of /dev/hakios-audio (virtio_sound=1). QEMU only | `hakios.virtio_sound.c` |  | `virtio_sound=` | built | built | built | |
 
@@ -34,7 +36,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_BT`**<br>the Bluetooth half of the WCN6750: step one, a read-only look at its three pins (bt=1), step two the supplies and the reset line (bt=2). The supply vote it needs is the PCIe radio driver's | `hakios.bt.c` | `HAKIOS_WIFI_PCIE` | `bt=`, `bt_again=`, `bt_dry=`, `bt_src=` | built |  | built | |
+| **`HAKIOS_BT`**<br>Qualcomm QCA6490/WCN6855 Bluetooth bring-up: pin and UART diagnostics, GENI-only checkpoint (bt=3 bt_dry=69), UART/RX checkpoint (bt=3 bt_dry=72), cold identity (bt=3 bt_dry=70), and rampatch/NVM (bt=3 bt_dry=71). Firmware is staged read-only from fw-bt/; the supply vote is shared with Wi-Fi. | `hakios.bt.c`<br>`hakios.bt_identity.cpp` | `HAKIOS_WIFI_PCIE` | `bt=`, `bt_again=`, `bt_dry=`, `bt_native=`, `bt_src=` | built |  | built | |
 
 ## camera
 
@@ -75,7 +77,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_QMI`**<br>QMI messages over the IPC router: how the Wi-Fi firmware's service and the modem's are spoken to | `hakios.qmi.c` |  |  | built |  | built | |
-| **`HAKIOS_MODEM`**<br>the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1, the SIM and the network registration. Research; needs fw-modem/ from the phone | `hakios.mpss.c`<br>`hakios.cell.c`<br>`hakios.nas.c`<br>`hakios.ipa.c` | `HAKIOS_QMI`, `HAKIOS_UFS` | `modem=`, `modem_again=`, `modem_apn=`, `modem_buffer=`, `modem_data_nobind=`, `modem_data_off=`, `modem_data_wait=`, `modem_dpm_off=` and 62 more | built |  | built | |
+| **`HAKIOS_MODEM`**<br>the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1, the SIM and the network registration. Research; needs fw-modem/ from the phone | `hakios.mpss.c`<br>`hakios.cell.c`<br>`hakios.nas.c`<br>`hakios.voice.c`<br>`hakios.ipa.c` | `HAKIOS_QMI`, `HAKIOS_UFS` | `modem_again=`, `modem_apn=`, `modem_buffer=`, `modem_cell_probe=`, `modem_cell_probe_dst=`, `modem_checkpoint=`, `modem_checkpoint_read=`, `modem_data_nobind=` and 156 more | built |  | built | |
 
 ## net
 
@@ -97,14 +99,15 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_UFS`**<br>the phone's UFS flash: a block device for each GPT partition (ufs=1, ufs=2), and the UFS host controller driven from the kernel (ufs_native=). THE ONLY CODE OF THE KERNEL THAT MAY WRITE TO THE PHONE (ufs_write=1, the partition `darwin` only): see tools/provenance.allow | `hakios.ufs.c`<br>`hakios.ufshc.c` |  | `ufs_bench=`, `ufs_check=`, `ufs_native_bench=`, `ufs_native_buffer=`, `ufs_native_check=`, `ufs_native_hang=`, `ufs_native_leave=`, `ufs_native_slots=` and 3 more | built |  | built | |
+| **`HAKIOS_UFS`**<br>the phone's UFS flash: a block device for each GPT partition (ufs=1, ufs=2), and the UFS host controller driven from the kernel (ufs_native=). THE ONLY CODE OF THE KERNEL THAT MAY WRITE TO THE PHONE (ufs_write=1, the partition `darwin` only): see tools/provenance.allow | `hakios.ufs.c`<br>`hakios.ufshc.c` |  | `ufs_bench=`, `ufs_check=`, `ufs_native_bench=`, `ufs_native_buffer=`, `ufs_native_check=`, `ufs_native_hang=`, `ufs_native_leave=`, `ufs_native_slots=` and 2 more | built |  | built | |
 | **`HAKIOS_VIRTIO_BLK`**<br>a disk image of the host as /dev/rvblk0 (virtio_blk=1). QEMU only | `hakios.virtio_blk.c` |  | `virtio_blk=` | built | built | built | |
 
 ## wifi
 
 | Driver | Files | Requires | Boot arguments | mars | qemu | redwood | |
 |---|---|---|---|---|---|---|
-| **`HAKIOS_WIFI`**<br>Wi-Fi of the WCN6750 (wifi=1, wifi_step=N): the DSP that runs the radio's firmware, Linux's ath11k (its object, made by tools/mk-ath11k.sh, is linked in only with this), a station, and the Apple80211 surface Darwin's wifid talks to. Needs fw-wifi/ from the phone | `hakios.wifi.c`<br>`hakios.wlfw.c`<br>`hakios.lx.c`<br>`hakios.sta.c`<br>`hakios.apple80211.c`<br>`hakios.wlan.cpp` | `HAKIOS_QMI` | `wifi=`, `wifi_again=`, `wifi_ask=`, `wifi_cal=`, `wifi_dirty=`, `wifi_file=`, `wifi_fine=`, `wifi_keep=` and 14 more |  |  | built | |
-| **`HAKIOS_WIFI_PCIE`**<br>Wi-Fi of the QCA6490 on PCIe (wifipcie=1): the links the OnePlus 9 port of the same SoC has | `hakios.wifi_pcie.c`<br>`hakios.radio_pcie.c`<br>`hakios.lx_pcie.c` | `HAKIOS_QMI` | `board_file_id_keep=`, `board_repeat_first=`, `board_total_constant=`, `cpufreq=`, `gpu=`, `hakiospcie_dma_verified=`, `hakiospcie_runtime=`, `hakiospcie_wifi=` and 14 more | built |  | built | |
+| **`HAKIOS_WIFI_STATION`**<br>The station and Apple80211 surface shared by the AHB and PCIe radios | `hakios.sta.c`<br>`hakios.apple80211.c`<br>`hakios.wlan.cpp` |  |  | built | built | built | |
+| **`HAKIOS_WIFI`**<br>Wi-Fi of the WCN6750 (wifi=1, wifi_step=N): the DSP that runs the radio's firmware, Linux's ath11k (its object, made by tools/mk-ath11k.sh, is linked in only with this), a station, and the Apple80211 surface Darwin's wifid talks to. Needs fw-wifi/ from the phone | `hakios.wifi.c`<br>`hakios.wlfw.c`<br>`hakios.lx.c` | `HAKIOS_QMI`, `HAKIOS_WIFI_STATION` | `wifi=`, `wifi_again=`, `wifi_ask=`, `wifi_cal=`, `wifi_dirty=`, `wifi_file=`, `wifi_fine=`, `wifi_keep=` and 14 more |  |  | built | |
+| **`HAKIOS_WIFI_PCIE`**<br>Wi-Fi of the QCA6490 on PCIe (wifipcie=1): the links the OnePlus 9 port of the same SoC has | `hakios.wifi_pcie.c`<br>`hakios.radio_pcie.c`<br>`hakios.lx_pcie.c` | `HAKIOS_QMI`, `HAKIOS_WIFI_STATION` | `board_file_id_keep=`, `board_repeat_first=`, `board_total_constant=`, `cpufreq=`, `gpu=`, `hakiospcie_dma_verified=`, `hakiospcie_runtime=`, `hakiospcie_wifi=` and 104 more | built |  | built | |
 
 The columns on the right are the devices' defconfigs: "built" means that defconfig builds the driver in.

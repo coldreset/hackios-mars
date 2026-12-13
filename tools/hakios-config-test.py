@@ -234,11 +234,12 @@ try:
           len(hc.SYMBOLS) >= 300 and len({s[0] for s in hc.SYMBOLS}) == len(hc.SYMBOLS), len(hc.SYMBOLS))
 
     # the drivers: compiled in, not arguments
-    check("redwood builds every driver, and they give no argument",
-          all("CONFIG_%s=y" % d.symbol in open(cfg).read() for d in hc.DRIVERS) and len(hc.DRIVERS) >= 20 and
+    check("redwood builds every driver whose default is to be built, and they give no argument",
+          all(("CONFIG_%s=y" % d.symbol in open(cfg).read()) == (d.default == "y") for d in hc.DRIVERS) and len(hc.DRIVERS) >= 20 and
           not any(x.startswith("hakios_") for x in args_of(run("args", "--config", cfg))), len(hc.DRIVERS))
     built = hc.drivers_built({})
-    check("a configuration that names no driver builds them all (their default)", all(built.values()), built)
+    check("a configuration that names no driver builds them all (their default)",
+          all(built[d.symbol] == (d.default == "y") for d in hc.DRIVERS), built)
     off = dict(hc.parse(cfg)[0])
     problems, _ = hc.check(dict(off, HAKIOS_ADSP="n"))
     check("a driver without one it requires is refused (SOUND without ADSP)", any("CONFIG_HAKIOS_SOUND requires CONFIG_HAKIOS_ADSP" in p for p in problems), problems)
@@ -267,7 +268,7 @@ try:
     check("savedefconfig keeps a driver that is left out", "# CONFIG_HAKIOS_GOODIX is not set" in r.stdout and "CONFIG_HAKIOS_BUTTONS" not in r.stdout, r.stdout)
     r = run("help", "HAKIOS_SOUND")
     check("help on a driver: its files, what it requires, what requires it",
-          "hakios.sound.c" in r.stdout and "requires: CONFIG_HAKIOS_ADSP, CONFIG_HAKIOS_SPEAKER" in r.stdout and "CONFIG_HAKIOS_MIC" in r.stdout, r.stdout)
+          "hakios.sound.c" in r.stdout and "requires: CONFIG_HAKIOS_ADSP" in r.stdout and "CONFIG_HAKIOS_MIC" in r.stdout, r.stdout)
     # `kernel`: into a tree that has what XNU's config reads, as apply.sh leaves it before the first run (loose hakios lines)
     tree = os.path.join(work, "tree")
     for d in ("bsd/conf", "iokit/conf", "config", "bsd/dev"):

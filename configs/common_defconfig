@@ -2,7 +2,7 @@
 # HakiOS common defconfig: every setting there is, with what it does.
 # Made by tools/hakios-config.py listing common -o <this file>; the values are the ones that file sets, and tests/CI check that it names every symbol.
 #
-# 406 symbols in 18 groups; 36 are set, 27 of them drivers built in.
+# 616 symbols in 18 groups; 38 are set, 29 of them drivers built in.
 #
 
 #
@@ -19,7 +19,7 @@
 CONFIG_FIRMWARE="device"
 
 #
-# Drivers built in (27)
+# Drivers built in (30)
 #
 
 # the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too. Needs the DSP's ... [hakios.adsp.c]
@@ -28,8 +28,14 @@ CONFIG_HAKIOS_ADSP=y
 # the two speaker amplifiers on I2C, and their watch of temperature and battery [hakios.speaker.c]
 CONFIG_HAKIOS_SPEAKER=y
 
-# the speakers playing (sound=N): what the DSP's services are told, the feeder, and the speakers' guard that limits ... [hakios.sound.c, hakios.guard.c; requires CONFIG_HAKIOS_ADSP, CONFIG_HAKIOS_SPEAKER]
+# redwood's sound (sound=N): what the DSP's services are told for the TDM port 0x9000, the feeder, and the speakers' ... [hakios.sound.c, hakios.guard.c; requires CONFIG_HAKIOS_ADSP]
 CONFIG_HAKIOS_SOUND=y
+
+# mars's sound (sound=N): Darwin's frames to the audio DSP's AFE port 0xb000 (WSA_CDC_DMA_RX_0) through ADM/ASM and ... [hakios.sound_mars.c; requires CONFIG_HAKIOS_ADSP]
+# CONFIG_HAKIOS_SOUND_MARS is not set
+
+# mars WSA883x/SoundWire speaker path (skeleton: WSA macro, SWR, WSA883x, SD_N) [hakios.wsa.c; requires CONFIG_HAKIOS_ADSP]
+CONFIG_HAKIOS_WSA=y
 
 # the microphones, through the audio DSP (mic=N) [hakios.mic.c; requires CONFIG_HAKIOS_ADSP, CONFIG_HAKIOS_SOUND]
 CONFIG_HAKIOS_MIC=y
@@ -37,7 +43,7 @@ CONFIG_HAKIOS_MIC=y
 # QEMU's virtio sound device as the player of /dev/hakios-audio (virtio_sound=1). QEMU only [hakios.virtio_sound.c]
 CONFIG_HAKIOS_VIRTIO_SOUND=y
 
-# the Bluetooth half of the WCN6750: step one, a read-only look at its three pins (bt=1) [hakios.bt.c]
+# Qualcomm QCA6490/WCN6855 Bluetooth bring-up: pin and UART diagnostics, GENI-only checkpoint (bt=3 bt_dry=69), ... [hakios.bt.c, hakios.bt_identity.cpp; requires CONFIG_HAKIOS_WIFI_PCIE]
 CONFIG_HAKIOS_BT=y
 
 # the cameras (cam=N): the sensors on the CCI bus and the ISP's interface. The sensors, their tables (fw-camera/) and ... [hakios.camera.c]
@@ -70,7 +76,7 @@ CONFIG_HAKIOS_BUTTONS=y
 # QMI messages over the IPC router: how the Wi-Fi firmware's service and the modem's are spoken to [hakios.qmi.c]
 CONFIG_HAKIOS_QMI=y
 
-# the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1, the SIM and the ... [hakios.mpss.c, hakios.cell.c, hakios.nas.c, hakios.ipa.c; requires CONFIG_HAKIOS_QMI, CONFIG_HAKIOS_UFS]
+# the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1, the SIM and the ... [hakios.mpss.c, hakios.cell.c, hakios.nas.c, hakios.voice.c, hakios.ipa.c; requires CONFIG_HAKIOS_QMI, CONFIG_HAKIOS_UFS]
 CONFIG_HAKIOS_MODEM=y
 
 # QEMU's virtio network device as the link behind en0 (virtio_net=1). QEMU only [hakios.virtio_net.c]
@@ -97,10 +103,13 @@ CONFIG_HAKIOS_UFS=y
 # a disk image of the host as /dev/rvblk0 (virtio_blk=1). QEMU only [hakios.virtio_blk.c]
 CONFIG_HAKIOS_VIRTIO_BLK=y
 
-# Wi-Fi of the WCN6750 (wifi=1, wifi_step=N): the DSP that runs the radio's firmware, Linux's ath11k (its object, made ... [hakios.wifi.c, hakios.wlfw.c, hakios.lx.c, hakios.sta.c, hakios.apple80211.c, hakios.wlan.cpp; requires CONFIG_HAKIOS_QMI]
+# The station and Apple80211 surface shared by the AHB and PCIe radios [hakios.sta.c, hakios.apple80211.c, hakios.wlan.cpp]
+CONFIG_HAKIOS_WIFI_STATION=y
+
+# Wi-Fi of the WCN6750 (wifi=1, wifi_step=N): the DSP that runs the radio's firmware, Linux's ath11k (its object, made ... [hakios.wifi.c, hakios.wlfw.c, hakios.lx.c; requires CONFIG_HAKIOS_QMI, CONFIG_HAKIOS_WIFI_STATION]
 CONFIG_HAKIOS_WIFI=y
 
-# Wi-Fi of the QCA6490 on PCIe (wifipcie=1): the links the OnePlus 9 port of the same SoC has [hakios.wifi_pcie.c, hakios.radio_pcie.c, hakios.lx_pcie.c; requires CONFIG_HAKIOS_QMI]
+# Wi-Fi of the QCA6490 on PCIe (wifipcie=1): the links the OnePlus 9 port of the same SoC has [hakios.wifi_pcie.c, hakios.radio_pcie.c, hakios.lx_pcie.c; requires CONFIG_HAKIOS_QMI, CONFIG_HAKIOS_WIFI_STATION]
 CONFIG_HAKIOS_WIFI_PCIE=y
 
 #
@@ -585,7 +594,7 @@ CONFIG_GPU=y
 # CONFIG_VBLUR is not set
 
 #
-# Audio and battery (33)
+# Audio and battery (34)
 #
 
 # the audio DSP; the battery level in the UI and charging state come through it [needs fw-audio/ from the phone]
@@ -608,6 +617,9 @@ CONFIG_SOUND=4
 
 # read by hakios.adsp.c (kernel)
 # CONFIG_ADSP_AGAIN is not set
+
+# read by hakios.adsp.c (kernel)
+# CONFIG_ADSP_APR_TRACE is not set
 
 # read by hakios.adsp.c (kernel)
 # CONFIG_ADSP_APR_WAIT is not set
@@ -785,7 +797,7 @@ CONFIG_WIFI=y
 # CONFIG_WIFI_WIDE is not set
 
 #
-# Cellular (53)
+# Cellular (165)
 #
 
 # the modem beside the system: its firmware, file systems, IPA, SIM, NAS [needs fw-modem/ from the phone] [requires CONFIG_UFS=2]
@@ -800,6 +812,18 @@ CONFIG_MODEM_AGAIN=y
 # a session to that APN instead of the default profile
 # CONFIG_MODEM_APN is not set
 
+# read by hakios.cell.c (kernel)
+# CONFIG_MODEM_CELL_PROBE is not set
+
+# read by hakios.cell.c (kernel)
+# CONFIG_MODEM_CELL_PROBE_DST is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_CHECKPOINT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_CHECKPOINT_READ is not set
+
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_DATA_NOBIND is not set
 
@@ -810,34 +834,205 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_MODEM_DATA_WAIT is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_DBDUMP is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_DPM_OFF is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_DRAW_TEXT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_FS_PROBE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IMEM_BOOT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IMS_APN is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IMS_FAMILY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IMS_MODIFY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IMS_PDN is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IMS_PROFILE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_INIT_IMAGE_SIZE is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_AFTER is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_BUS_OFF is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_CHANNELS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_CLK_LEVEL is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_CLK_OFF is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_CMD_DMA_AT is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_CMD_DMA_SIZE is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_CMD_PROBE is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_COMMAND_CHANNEL is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_COMMAND_RING is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_DA is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_DA_ONLY is not set
 
 # none of this. modem_ipa_data_trace=1: a line per packet.
 # CONFIG_MODEM_IPA_DATA_OFF is not set
 
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_DATA_POST is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_DATA_PRE is not set
+
 # read by hakios.cell.c, hakios.ipa.c (kernel)
 # CONFIG_MODEM_IPA_DATA_TRACE is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_DEFAULT_ROUTES is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_DIRECT_TABLES is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_FORCE_PRE_DATA is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_FW is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_FW_ALLOC is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_FW_AT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_FW_IO is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_FW_SIZE is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_GSI_CLEANUP is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_GSI_ENABLE is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_GSI_REGS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_GSI_UC_MCS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_HEADER_AT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_HEADER_IO is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_HOLD is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_INIT_HW is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_INSTALL_UL is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_ITEM is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_LEGACY_VOTE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_LOAD_ONLY is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_LOW_DMA is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_MEM_FULL is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_MEM_OFF is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_MEM_OFFSET is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_NO_AGGR is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_NO_ATTACH is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_NO_AUTH is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_NO_CHECK is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_NO_ENDPOINT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_NO_INIT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_NO_MEM is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_NO_PROBE is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_NO_STATUS is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_NO_TABLES is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_NO_WRITE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_ONLY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_PRE_DATA is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_PROBE_ONLY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_QDSS is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_QUIET is not set
@@ -846,13 +1041,94 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_MODEM_IPA_RAW is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_RECLOCK is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_REGS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_REVOTE_PRE is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_ROUTES is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_RP_DDR is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_RPROBE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_RPROBE_ON is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_RX_DUMP is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SHUTDOWN_FIRST is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SIZES is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SKIP_QMI is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_SKIP_UC is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SMMU_AFTER is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SMMU_CHECK is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_IPA_SMMU_OFF is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SMMU_SPLIT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SRAM is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_SRAM_PROBE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_STATUS_OFF is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_STOP_AFTER_CHANNELS is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_STOP_AFTER_START is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_STOP_AFTER_UC is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_TABLE_DUMP is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_TABLE_LIMIT is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_TX_DUMP is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_UC_DUMP is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_UC_WAIT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_UC_ZERO is not set
+
+# read by hakios.ipa.c (kernel)
+# CONFIG_MODEM_IPA_UL_FALLBACK is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_IPA_WAIT is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_KEEP is not set
@@ -861,10 +1137,16 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_MODEM_LISTEN is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_LOAD_STATE_FIRST is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_NAS_WAIT is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_NEW is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_NO_HASH is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_NO_IPA_QMI is not set
@@ -879,13 +1161,40 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_MODEM_ONLINE is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_PAS_PROBE is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_PAUSE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_PDC_QUERY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_QMI_TRACE is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_QUIET_READS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_READ_PROBE is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_RETURN is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_RMTFS_BLANK is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_RMTFS_DELAY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_RMTFS_HALT is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_RMTFS_MAX_SECTORS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_RMTFS_MIRROR is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_RMTFS_RW_FAKE is not set
@@ -894,10 +1203,25 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_MODEM_RMTFS_RW_OFF is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_RMTFS_SILENT_AFTER is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_RMTFS_ZERO_AFTER is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_SETTLE_OFF is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_SETUP_SKIP is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_SHARE_OFF is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_SHARE_TEST is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_SHUTDOWN_FIRST is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_SIM_PROBE_OFF is not set
@@ -909,10 +1233,28 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_MODEM_STEP is not set
 
 # read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_VOICE is not set
+
+# read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_WAIT is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_MODEM_WDA_OFF is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_WDA_QOS is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_WDS_PROFILE_INDEX is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MODEM_WDS_PROFILE_QUERY is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MPSS_SETUP_EXTRA is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_MPSS_SETUP_IMAGE is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_SOC_CMD_DB is not set
@@ -929,6 +1271,9 @@ CONFIG_MODEM_AGAIN=y
 # read by hakios.mpss.c (kernel)
 # CONFIG_SOC_IPA_FW is not set
 
+# read by hakios.ipa.c (kernel)
+# CONFIG_SOC_IPA_SRAM is not set
+
 # read by hakios.mpss.c (kernel)
 # CONFIG_SOC_IPA_STREAM is not set
 
@@ -937,6 +1282,9 @@ CONFIG_MODEM_AGAIN=y
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_SOC_MPSS_MEM is not set
+
+# read by hakios.mpss.c (kernel)
+# CONFIG_SOC_MPSS_SIZE is not set
 
 # read by hakios.mpss.c (kernel)
 # CONFIG_SOC_PAS_IPA is not set
@@ -1108,7 +1456,7 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_USB_AFTER is not set
 
 #
-# User space (59)
+# User space (153)
 #
 
 # read by kern_exit.c (kernel)
@@ -1118,16 +1466,28 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_AUTOUNLOCK is not set
 
 # read by hakios.wifi_pcie.c (kernel)
+# CONFIG_BOARD_FILE_ID_KEEP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
 # CONFIG_BOARD_REPEAT_FIRST is not set
 
 # read by hakios.wifi_pcie.c (kernel)
 # CONFIG_BOARD_TOTAL_CONSTANT is not set
 
-# read by hakios.bt.c (kernel)
+# the look, then the supplies and the reset line (the Wi-Fi half is left off)
 # CONFIG_BT is not set
 
 # the second look this many seconds later (0: no second look; 30)
 # CONFIG_BT_AGAIN is not set
+
+# level 3, then the antenna switch (gpio153) driven high and low, the two packets after each
+# CONFIG_BT_DRY is not set
+
+# read by hakios.bt.c (kernel)
+# CONFIG_BT_NATIVE is not set
+
+# read by hakios.bt.c (kernel)
+# CONFIG_BT_SRC is not set
 
 # read by inject.c (user space)
 # CONFIG_CA_METALLIB is not set
@@ -1216,6 +1576,9 @@ CONFIG_MODEM_AGAIN=y
 # the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read only
 # CONFIG_ROOT_APFS is not set
 
+# read by init.c (user space)
+# CONFIG_ROOT_PAUSE is not set
+
 # read by inject_sb.c (user space)
 # CONFIG_SWITCHER_WALLPAPER is not set
 
@@ -1249,8 +1612,23 @@ CONFIG_MODEM_AGAIN=y
 # read by init.c (user space)
 # CONFIG_VAR_HFS is not set
 
+# also write the original board's 0xfd100000 into MHI register 0xa24
+# CONFIG_WIFI_A24 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BDF_ELF is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BDF_FIXED is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BDF_SUPPORT is not set
+
 # hand ath11k only part of the board file, so its last piece carries end=1 and the radio sees a complete transfer
 # CONFIG_WIFI_BOARD_CAP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BOARD_CHUNK is not set
 
 # read by hakios.wifi_pcie.c (kernel)
 # CONFIG_WIFI_BOARD_ELF is not set
@@ -1262,7 +1640,118 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_WIFI_BOARD_PACE is not set
 
 # read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BOARD_STRIP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
 # CONFIG_WIFI_BOARD_TYPE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BOOT2_BARE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BOOT2_CAL is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_BOOT2_WAIT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CAL_DELAY is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CAL_DONE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CAL_DOWNLOAD is not set
+
+# the phone's driver uploads the calibration segment on every boot, before the board file, and ath11k's ELF branch ...
+# CONFIG_WIFI_CAL_FILE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CAL_FIRST is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CAL_REPORT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CAL_RESTORE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CEQ40 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CFG_ADD13 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CFG_DUMPRD is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CFG_NOSHADOW is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CFG_SHADOW is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CFG_TOPAZ is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CFG_VENDOR is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CREDIT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_CTXDUMP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_DAEMON_CLIENT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_DB127 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_DUMP_POOL is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_EARLY is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_FEATURE_LIST is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_FORCED_RELINK is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_FULL_RESTART is not set
+
+# another firmware file in the image's fw/ directory, for trying a different image of the same DSP; empty means the ...
+# CONFIG_WIFI_FW is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_GRANT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_IND_EXTRA is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_INIT_CMDID is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_KEEP_POOL is not set
+
+# kilobytes of host memory to offer the radio for its crash dump
+# CONFIG_WIFI_M3 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_M3_AT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_M3_INFO is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_M3DUMP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MAC_CAL is not set
 
 # round the addresses in a memory reply down to this boundary
 # CONFIG_WIFI_MEM_ALIGN is not set
@@ -1283,10 +1772,151 @@ CONFIG_MODEM_AGAIN=y
 # CONFIG_WIFI_MEM_TYPE is not set
 
 # read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MEM_WAIT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MISSION_REINIT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MISSION_RETRY is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MODE_AFTER is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MODE_NOWAIT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MODE_RAW is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MSA_FIRST is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MSA_INFO is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MSA_POST is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MSA_READY is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_MSA_TRY is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_NO_RETURN is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_NOBOARD is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_NOREGDB is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_OFF_BEFORE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
 # CONFIG_WIFI_PING is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_PINGS is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_POOL_ZERO is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_QDSS is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_QDSS_AT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_QDSS_SIZE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_QRTR_RESUME is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RAIL_CYCLE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RDDM is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RDDM_ETB is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RDDM_VEC is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_REGLOG is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RELAUNCH is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RELINK is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_REREG_DELAY is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_REVIVE is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_RX_SLOTS is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SCAN_KB is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SEG0 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SEG1 is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SKIP_BDF is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SKIP_CAP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SKIP_M3 is not set
 
 # let the board data go first, to see whether the radio only takes one board file before it stops answering
 # CONFIG_WIFI_SKIP_REGDB is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_SYSERR is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_TAIL is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_TLV_REPORT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_TXN_SKIP is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_VAYU_SEQ is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_VENDOR_INIT is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_VENDOR_SEQ is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_VENDOR_WINDOWS is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_WMI_INIT_FIRST is not set
+
+# read by hakios.wifi_pcie.c (kernel)
+# CONFIG_WIFI_WMI_NOWAIT is not set
 
 #
 # Extra arguments (1)

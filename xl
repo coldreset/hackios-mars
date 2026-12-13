@@ -33,8 +33,8 @@
 #   XL_HOME=fastboot   after a hang, keep the phone in its bootloader instead of sending it to Android (and send it
 #               there from Android): a long session of runs never waits for Android to start
 #   XL_PARK=1: the kernel's return parks the loader instead of cold-resetting the phone
-#   XL_REBOOT_AFTER=1  when the run is over, send the phone back to Android (it charges there; in the loader it does not,
-#               and its screen stays on: a phone left in the loader overnight is a flat one by morning)
+#   XL_REBOOT_AFTER=1  when the run is over, send the phone back to Android (it charges there), then wait for
+#               sys.boot_completed=1; in the loader the screen stays on and the battery does not charge
 #   XL_FIRMWARE=u-boot|silicium   what the phone's bootloader starts the loader with (default: Silicium's UEFI when its
 #               image is built, else HakiOS's U-Boot: docs/u-boot.md); either way from RAM, nothing is flashed
 #   XL_SB_DELAY seconds SpringBoard waits before it starts (default 8; see userland/src/inject_sb.c)
@@ -84,6 +84,20 @@ state() {
 	elif in_fastboot; then echo fastboot
 	elif adb get-state 2>/dev/null | grep -q device; then echo android
 	else echo absent; fi
+}
+wait_for_android_boot() {
+	local i value
+
+	for ((i = 0; i < 45; i++)); do
+		value=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '[:space:]')
+		if [ "$value" = 1 ]; then
+			echo "xl: Android boot completed (sys.boot_completed=1)"
+			return 0
+		fi
+		sleep 2
+	done
+	echo "xl: Android did not report sys.boot_completed=1 within 90 seconds"
+	return 1
 }
 wait_for() { # wait_for <state> <seconds>
 	local i
@@ -268,8 +282,14 @@ run() { # run <oem command> <label>
 	fi
 	if [ -z "$result" ]; then
 		echo "xl: no answer — the kernel hung; waiting for the watchdog to reset the phone"
+		if [ -n "$live" ] && [ "$1" != "oem selftest" ]; then
+			FB_TIMEOUT=15 fb oem log >/dev/null 2>&1 && fetch_log "$log.live"
+		fi
 		[ -f "$log.live" ] && echo "xl: what the kernel said before it stopped answering: $log.live"
-		recover_phone
+		recover_phone || true
+		if [ "${XL_HOME:-android}" = android ]; then
+			wait_for_android_boot || true
+		fi
 		return 2
 	fi
 	fetch_log "$log"
@@ -288,6 +308,10 @@ run() { # run <oem command> <label>
 	if [ -n "$XL_REBOOT_AFTER" ]; then
 		echo "xl: XL_REBOOT_AFTER: the phone goes back to Android (it charges there)"
 		fb reboot >/dev/null
+		if [ "${XL_HOME:-android}" = android ]; then
+			recover_phone || true
+			wait_for_android_boot || true
+		fi
 	fi
 }
 

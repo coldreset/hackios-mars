@@ -13,6 +13,7 @@ ADRENO_SPEED	arg	adreno_speed	GPU and display	k	hakios.adreno.c	step 17 asks the
 ADRENO_STREAM1	arg	adreno_stream1	GPU and display	k	hakios.adreno.c	step 18 leaves the core's second stream out (0) or gives it an empty context of its own (2): what the SMMU then records shows what the core
 ADRENO_WATCH	arg	adreno_watch	GPU and display	k	hakios.adreno.c	after the last step, say once a second for S seconds (default 20) that the machine is still alive, and what was written last
 ADSP_AGAIN	arg	adsp_again	Audio and battery	k	hakios.adsp.c	
+ADSP_APR_TRACE	arg	adsp_apr_trace	Audio and battery	k	hakios.adsp.c	
 ADSP_APR_WAIT	arg	adsp_apr_wait	Audio and battery	k	hakios.adsp.c	
 ADSP_KEEP	arg	adsp_keep	Audio and battery	k	hakios.adsp.c	
 ADSP_LISTEN	arg	adsp_listen	Audio and battery	k	hakios.adsp.c	
@@ -55,10 +56,14 @@ APPLOG_NAME	arg	applog_name	CPU, memory and boot	k	(patch)
 AUTOUNLOCK	arg	autounlock	User space	u	inject_sb.c	
 BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,loader.c	
 BATTMGR	arg	battmgr	Audio and battery	k	hakios.adsp.c	every property once, for the log (which number is which on this phone's firmware)
+BOARD_FILE_ID_KEEP	arg	board_file_id_keep	User space	k	hakios.wifi_pcie.c	
 BOARD_REPEAT_FIRST	arg	board_repeat_first	User space	k	hakios.wifi_pcie.c	
 BOARD_TOTAL_CONSTANT	arg	board_total_constant	User space	k	hakios.wifi_pcie.c	
 BT	arg	bt	User space	k	hakios.bt.c	the look, then the supplies and the reset line (the Wi-Fi half is left off)
 BT_AGAIN	arg	bt_again	User space	k	hakios.bt.c	the second look this many seconds later (0: no second look; 30)
+BT_DRY	arg	bt_dry	User space	k	hakios.bt.c	level 3, then the antenna switch (gpio153) driven high and low, the two packets after each
+BT_NATIVE	arg	bt_native	User space	k	hakios.bt.c	
+BT_SRC	arg	bt_src	User space	k	hakios.bt.c	
 BUTTONS	arg	buttons	Touch and buttons	k	hakios.buttons.c	
 BUTTONS_STEPS	arg	buttons_steps	Touch and buttons	k	hakios.buttons.c	
 CA_METALLIB	arg	ca_metallib	User space	u	inject.c	
@@ -169,44 +174,154 @@ MIC_SECS	arg	mic_secs	Audio and battery	k	hakios.mic.c
 MIC_TAP	arg	mic_tap	Audio and battery	k	hakios.mic.c	
 MIC_TEST	arg	mic_test	Audio and battery	k	hakios.mic.c	
 MODEM_APN	arg	modem_apn	Cellular	k	hakios.mpss.c	a session to that APN instead of the default profile
+MODEM_CELL_PROBE	arg	modem_cell_probe	Cellular	k	hakios.cell.c	
+MODEM_CELL_PROBE_DST	arg	modem_cell_probe_dst	Cellular	k	hakios.cell.c	
+MODEM_CHECKPOINT	arg	modem_checkpoint	Cellular	k	hakios.mpss.c	
+MODEM_CHECKPOINT_READ	arg	modem_checkpoint_read	Cellular	k	hakios.mpss.c	
 MODEM_DATA_NOBIND	arg	modem_data_nobind	Cellular	k	hakios.mpss.c	
 MODEM_DATA_OFF	arg	modem_data_off	Cellular	k	hakios.mpss.c	
 MODEM_DATA_WAIT	arg	modem_data_wait	Cellular	k	hakios.mpss.c	
+MODEM_DBDUMP	arg	modem_dbdump	Cellular	k	hakios.mpss.c	
 MODEM_DPM_OFF	arg	modem_dpm_off	Cellular	k	hakios.mpss.c	
+MODEM_DRAW_TEXT	arg	modem_draw_text	Cellular	k	hakios.mpss.c	
+MODEM_FS_PROBE	arg	modem_fs_probe	Cellular	k	hakios.mpss.c	
+MODEM_IMEM_BOOT	arg	modem_imem_boot	Cellular	k	hakios.mpss.c	
+MODEM_IMS_APN	arg	modem_ims_apn	Cellular	k	hakios.mpss.c	
+MODEM_IMS_FAMILY	arg	modem_ims_family	Cellular	k	hakios.mpss.c	
+MODEM_IMS_MODIFY	arg	modem_ims_modify	Cellular	k	hakios.mpss.c	
+MODEM_IMS_PDN	arg	modem_ims_pdn	Cellular	k	hakios.mpss.c	
+MODEM_IMS_PROFILE	arg	modem_ims_profile	Cellular	k	hakios.mpss.c	
+MODEM_INIT_IMAGE_SIZE	arg	modem_init_image_size	Cellular	k	hakios.mpss.c	
 MODEM_IPA	arg	modem_ipa	Cellular	k	hakios.mpss.c	
+MODEM_IPA_AFTER	arg	modem_ipa_after	Cellular	k	hakios.mpss.c	
 MODEM_IPA_BUS_OFF	arg	modem_ipa_bus_off	Cellular	k	hakios.mpss.c	
-MODEM_IPA_DATA_OFF	arg	modem_ipa_data_off	Cellular	k	hakios.ipa.c	none of this. modem_ipa_data_trace=1: a line per packet.
+MODEM_IPA_CHANNELS	arg	modem_ipa_channels	Cellular	k	hakios.ipa.c	
+MODEM_IPA_CLK_LEVEL	arg	modem_ipa_clk_level	Cellular	k	hakios.mpss.c	
+MODEM_IPA_CLK_OFF	arg	modem_ipa_clk_off	Cellular	k	hakios.mpss.c	
+MODEM_IPA_CMD_DMA_AT	arg	modem_ipa_cmd_dma_at	Cellular	k	hakios.ipa.c	
+MODEM_IPA_CMD_DMA_SIZE	arg	modem_ipa_cmd_dma_size	Cellular	k	hakios.ipa.c	
+MODEM_IPA_CMD_PROBE	arg	modem_ipa_cmd_probe	Cellular	k	hakios.ipa.c	
+MODEM_IPA_COMMAND_CHANNEL	arg	modem_ipa_command_channel	Cellular	k	hakios.ipa.c	
+MODEM_IPA_COMMAND_RING	arg	modem_ipa_command_ring	Cellular	k	hakios.ipa.c	
+MODEM_IPA_DA	arg	modem_ipa_da	Cellular	k	hakios.mpss.c	
+MODEM_IPA_DA_ONLY	arg	modem_ipa_da_only	Cellular	k	hakios.mpss.c	
+MODEM_IPA_DATA_OFF	arg	modem_ipa_data_off	Cellular	k	hakios.ipa.c,hakios.mpss.c	none of this. modem_ipa_data_trace=1: a line per packet.
+MODEM_IPA_DATA_POST	arg	modem_ipa_data_post	Cellular	k	hakios.ipa.c	
+MODEM_IPA_DATA_PRE	arg	modem_ipa_data_pre	Cellular	k	hakios.ipa.c	
 MODEM_IPA_DATA_TRACE	arg	modem_ipa_data_trace	Cellular	k	hakios.cell.c,hakios.ipa.c	
+MODEM_IPA_DEFAULT_ROUTES	arg	modem_ipa_default_routes	Cellular	k	hakios.ipa.c	
+MODEM_IPA_DIRECT_TABLES	arg	modem_ipa_direct_tables	Cellular	k	hakios.ipa.c	
+MODEM_IPA_FORCE_PRE_DATA	arg	modem_ipa_force_pre_data	Cellular	k	hakios.mpss.c	
 MODEM_IPA_FW	arg	modem_ipa_fw	Cellular	k	hakios.mpss.c	
+MODEM_IPA_FW_ALLOC	arg	modem_ipa_fw_alloc	Cellular	k	hakios.mpss.c	
 MODEM_IPA_FW_AT	arg	modem_ipa_fw_at	Cellular	k	hakios.mpss.c	
+MODEM_IPA_FW_IO	arg	modem_ipa_fw_io	Cellular	k	hakios.mpss.c	
+MODEM_IPA_FW_SIZE	arg	modem_ipa_fw_size	Cellular	k	hakios.mpss.c	
+MODEM_IPA_GSI_CLEANUP	arg	modem_ipa_gsi_cleanup	Cellular	k	hakios.ipa.c	
 MODEM_IPA_GSI_ENABLE	arg	modem_ipa_gsi_enable	Cellular	k	hakios.mpss.c	
+MODEM_IPA_GSI_REGS	arg	modem_ipa_gsi_regs	Cellular	k	hakios.mpss.c	
+MODEM_IPA_GSI_UC_MCS	arg	modem_ipa_gsi_uc_mcs	Cellular	k	hakios.mpss.c	
+MODEM_IPA_HEADER_AT	arg	modem_ipa_header_at	Cellular	k	hakios.mpss.c	
+MODEM_IPA_HEADER_IO	arg	modem_ipa_header_io	Cellular	k	hakios.mpss.c	
+MODEM_IPA_HOLD	arg	modem_ipa_hold	Cellular	k	hakios.mpss.c	
+MODEM_IPA_INIT_HW	arg	modem_ipa_init_hw	Cellular	k	hakios.mpss.c	
+MODEM_IPA_INSTALL_UL	arg	modem_ipa_install_ul	Cellular	k	hakios.mpss.c	
 MODEM_IPA_ITEM	arg	modem_ipa_item	Cellular	k	hakios.mpss.c	
+MODEM_IPA_LEGACY_VOTE	arg	modem_ipa_legacy_vote	Cellular	k	hakios.mpss.c	
+MODEM_IPA_LOAD_ONLY	arg	modem_ipa_load_only	Cellular	k	hakios.mpss.c	
+MODEM_IPA_LOW_DMA	arg	modem_ipa_low_dma	Cellular	k	hakios.ipa.c	
+MODEM_IPA_MEM_FULL	arg	modem_ipa_mem_full	Cellular	k	hakios.mpss.c	
+MODEM_IPA_MEM_OFF	arg	modem_ipa_mem_off	Cellular	k	hakios.mpss.c	
+MODEM_IPA_MEM_OFFSET	arg	modem_ipa_mem_offset	Cellular	k	hakios.ipa.c	
+MODEM_IPA_NO_AGGR	arg	modem_ipa_no_aggr	Cellular	k	hakios.ipa.c	
+MODEM_IPA_NO_ATTACH	arg	modem_ipa_no_attach	Cellular	k	hakios.mpss.c	
+MODEM_IPA_NO_AUTH	arg	modem_ipa_no_auth	Cellular	k	hakios.mpss.c	
+MODEM_IPA_NO_CHECK	arg	modem_ipa_no_check	Cellular	k	hakios.mpss.c	
+MODEM_IPA_NO_ENDPOINT	arg	modem_ipa_no_endpoint	Cellular	k	hakios.ipa.c	
+MODEM_IPA_NO_INIT	arg	modem_ipa_no_init	Cellular	k	hakios.mpss.c	
+MODEM_IPA_NO_MEM	hex	modem_ipa_no_mem	Cellular	k	hakios.mpss.c	
 MODEM_IPA_NO_PROBE	arg	modem_ipa_no_probe	Cellular	k	hakios.mpss.c	
+MODEM_IPA_NO_STATUS	arg	modem_ipa_no_status	Cellular	k	hakios.ipa.c	
+MODEM_IPA_NO_TABLES	arg	modem_ipa_no_tables	Cellular	k	hakios.ipa.c	
+MODEM_IPA_NO_WRITE	arg	modem_ipa_no_write	Cellular	k	hakios.mpss.c	
+MODEM_IPA_ONLY	arg	modem_ipa_only	Cellular	k	hakios.mpss.c	
+MODEM_IPA_PRE_DATA	arg	modem_ipa_pre_data	Cellular	k	hakios.mpss.c	
+MODEM_IPA_PROBE_ONLY	arg	modem_ipa_probe_only	Cellular	k	hakios.ipa.c	
+MODEM_IPA_QDSS	arg	modem_ipa_qdss	Cellular	k	hakios.mpss.c	
 MODEM_IPA_QUIET	arg	modem_ipa_quiet	Cellular	k	hakios.mpss.c	
 MODEM_IPA_RAW	arg	modem_ipa_raw	Cellular	k	hakios.mpss.c	
+MODEM_IPA_RECLOCK	arg	modem_ipa_reclock	Cellular	k	hakios.mpss.c	
+MODEM_IPA_REGS	arg	modem_ipa_regs	Cellular	k	hakios.mpss.c	
+MODEM_IPA_REVOTE_PRE	arg	modem_ipa_revote_pre	Cellular	k	hakios.mpss.c	
 MODEM_IPA_ROUTES	arg	modem_ipa_routes	Cellular	k	hakios.mpss.c	
+MODEM_IPA_RP_DDR	arg	modem_ipa_rp_ddr	Cellular	k	hakios.ipa.c	
+MODEM_IPA_RPROBE	arg	modem_ipa_rprobe	Cellular	k	hakios.mpss.c	
+MODEM_IPA_RPROBE_ON	arg	modem_ipa_rprobe_on	Cellular	k	hakios.mpss.c	
+MODEM_IPA_RX_DUMP	arg	modem_ipa_rx_dump	Cellular	k	hakios.ipa.c	
+MODEM_IPA_SHUTDOWN_FIRST	arg	modem_ipa_shutdown_first	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SIZES	arg	modem_ipa_sizes	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SKIP_QMI	arg	modem_ipa_skip_qmi	Cellular	k	hakios.mpss.c	
 MODEM_IPA_SKIP_UC	arg	modem_ipa_skip_uc	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SMMU_AFTER	arg	modem_ipa_smmu_after	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SMMU_CHECK	arg	modem_ipa_smmu_check	Cellular	k	hakios.mpss.c	
 MODEM_IPA_SMMU_OFF	arg	modem_ipa_smmu_off	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SMMU_SPLIT	arg	modem_ipa_smmu_split	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SRAM	arg	modem_ipa_sram	Cellular	k	hakios.mpss.c	
+MODEM_IPA_SRAM_PROBE	arg	modem_ipa_sram_probe	Cellular	k	hakios.mpss.c	
+MODEM_IPA_STATUS_OFF	arg	modem_ipa_status_off	Cellular	k	hakios.mpss.c	
+MODEM_IPA_STOP_AFTER_CHANNELS	arg	modem_ipa_stop_after_channels	Cellular	k	hakios.ipa.c	
+MODEM_IPA_STOP_AFTER_START	arg	modem_ipa_stop_after_start	Cellular	k	hakios.ipa.c	
+MODEM_IPA_STOP_AFTER_UC	arg	modem_ipa_stop_after_uc	Cellular	k	hakios.mpss.c	
+MODEM_IPA_TABLE_DUMP	arg	modem_ipa_table_dump	Cellular	k	hakios.mpss.c	
+MODEM_IPA_TABLE_LIMIT	arg	modem_ipa_table_limit	Cellular	k	hakios.ipa.c	
+MODEM_IPA_TX_DUMP	arg	modem_ipa_tx_dump	Cellular	k	hakios.ipa.c	
+MODEM_IPA_UC_DUMP	arg	modem_ipa_uc_dump	Cellular	k	hakios.mpss.c	
+MODEM_IPA_UC_WAIT	arg	modem_ipa_uc_wait	Cellular	k	hakios.mpss.c	
+MODEM_IPA_UC_ZERO	arg	modem_ipa_uc_zero	Cellular	k	hakios.mpss.c	
+MODEM_IPA_UL_FALLBACK	arg	modem_ipa_ul_fallback	Cellular	k	hakios.ipa.c	
+MODEM_IPA_WAIT	arg	modem_ipa_wait	Cellular	k	hakios.mpss.c	
 MODEM_KEEP	arg	modem_keep	Cellular	k	hakios.mpss.c	
 MODEM_LISTEN	arg	modem_listen	Cellular	k	hakios.mpss.c	
+MODEM_LOAD_STATE_FIRST	arg	modem_load_state_first	Cellular	k	hakios.mpss.c	
 MODEM_NAS_WAIT	arg	modem_nas_wait	Cellular	k	hakios.mpss.c	
 MODEM_NEW	arg	modem_new	Cellular	k	hakios.mpss.c	
+MODEM_NO_HASH	arg	modem_no_hash	Cellular	k	hakios.mpss.c	
 MODEM_NO_IPA_QMI	arg	modem_no_ipa_qmi	Cellular	k	hakios.mpss.c	
 MODEM_NO_NAV	arg	modem_no_nav	Cellular	k	hakios.mpss.c	
 MODEM_NO_TFTP	arg	modem_no_tftp	Cellular	k	hakios.mpss.c	
 MODEM_ONLINE	arg	modem_online	Cellular	k	hakios.mpss.c	
+MODEM_PAS_PROBE	arg	modem_pas_probe	Cellular	k	hakios.mpss.c	
 MODEM_PAUSE	arg	modem_pause	Cellular	k	hakios.mpss.c	
+MODEM_PDC_QUERY	arg	modem_pdc_query	Cellular	k	hakios.mpss.c	
+MODEM_QMI_TRACE	arg	modem_qmi_trace	Cellular	k	hakios.mpss.c	
+MODEM_QUIET_READS	arg	modem_quiet_reads	Cellular	k	hakios.mpss.c	
+MODEM_READ_PROBE	arg	modem_read_probe	Cellular	k	hakios.mpss.c	
 MODEM_RETURN	arg	modem_return	Cellular	k	hakios.mpss.c	
+MODEM_RMTFS_BLANK	arg	modem_rmtfs_blank	Cellular	k	hakios.mpss.c	
 MODEM_RMTFS_DELAY	arg	modem_rmtfs_delay	Cellular	k	hakios.mpss.c	
+MODEM_RMTFS_HALT	arg	modem_rmtfs_halt	Cellular	k	hakios.mpss.c	
+MODEM_RMTFS_MAX_SECTORS	arg	modem_rmtfs_max_sectors	Cellular	k	hakios.mpss.c	
+MODEM_RMTFS_MIRROR	arg	modem_rmtfs_mirror	Cellular	k	hakios.mpss.c	
 MODEM_RMTFS_RW_FAKE	arg	modem_rmtfs_rw_fake	Cellular	k	hakios.mpss.c	
 MODEM_RMTFS_RW_OFF	arg	modem_rmtfs_rw_off	Cellular	k	hakios.mpss.c	
+MODEM_RMTFS_SILENT_AFTER	arg	modem_rmtfs_silent_after	Cellular	k	hakios.mpss.c	
+MODEM_RMTFS_ZERO_AFTER	arg	modem_rmtfs_zero_after	Cellular	k	hakios.mpss.c	
+MODEM_SETTLE_OFF	arg	modem_settle_off	Cellular	k	hakios.mpss.c	
+MODEM_SETUP_SKIP	arg	modem_setup_skip	Cellular	k	hakios.mpss.c	
 MODEM_SHARE_OFF	arg	modem_share_off	Cellular	k	hakios.mpss.c	
 MODEM_SHARE_TEST	arg	modem_share_test	Cellular	k	hakios.mpss.c	
+MODEM_SHUTDOWN_FIRST	arg	modem_shutdown_first	Cellular	k	hakios.mpss.c	
 MODEM_SIM_PROBE_OFF	arg	modem_sim_probe_off	Cellular	k	hakios.mpss.c	
 MODEM_SIM_SWITCH_OFF	arg	modem_sim_switch_off	Cellular	k	hakios.mpss.c	
 MODEM_STEP	arg	modem_step	Cellular	k	hakios.mpss.c	the steps once the root is there, then back to the loader if modem_return=1 says so
+MODEM_VOICE	arg	modem_voice	Cellular	k	hakios.mpss.c	
 MODEM_WAIT	arg	modem_wait	Cellular	k	hakios.mpss.c	
 MODEM_WDA_OFF	arg	modem_wda_off	Cellular	k	hakios.mpss.c	
+MODEM_WDA_QOS	arg	modem_wda_qos	Cellular	k	hakios.mpss.c	
+MODEM_WDS_PROFILE_INDEX	arg	modem_wds_profile_index	Cellular	k	hakios.mpss.c	
+MODEM_WDS_PROFILE_QUERY	arg	modem_wds_profile_query	Cellular	k	hakios.mpss.c	
+MPSS_SETUP_EXTRA	arg	mpss_setup_extra	Cellular	k	hakios.mpss.c	
+MPSS_SETUP_IMAGE	arg	mpss_setup_image	Cellular	k	hakios.mpss.c	
 PANIC_ON_ERROR_EXIT	arg	panic_on_error_exit	User space	k	kern_exit.c	
 PMIC_LIST	arg	pmic_list	Chip, thermal and PMIC	k	hakios.pmic.c	only the clock, not the inventory of every block
 PRESS_POWER	arg	press_power	Touch and buttons	k	hakios.buttons.c	a short press of the power key that many seconds after boot, and another ten seconds later, given to Darwin as the key's own are (hakios_touch_post):
@@ -228,6 +343,7 @@ REGTRACE	arg	regtrace	CPU, memory and boot	k	(patch)
 RETURN_CPU	arg	return_cpu	CPU, memory and boot	k	loader_return.c	
 RETURN_PANIC	arg	return_panic	CPU, memory and boot	k	loader_return.c	
 ROOT_APFS	arg	root_apfs	User space	u	init.c	the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read only
+ROOT_PAUSE	arg	root_pause	User space	u	init.c	
 SERIAL	arg	serial	Loader	l	loader.c	
 SMALL_CORES	arg	small_cores	CPU, memory and boot	k	(patch)	
 SMALL_CORES_AFTER	arg	small_cores_after	CPU, memory and boot	k	GenericARMPE.cpp	
@@ -236,9 +352,11 @@ SOC_GSI_BASE	hex	soc_gsi_base	Cellular	k	hakios.ipa.c
 SOC_IMEM	hex	soc_imem	Cellular	k	hakios.mpss.c	
 SOC_IPA_BASE	hex	soc_ipa_base	Cellular	k	hakios.ipa.c	
 SOC_IPA_FW	arg	soc_ipa_fw	Cellular	k	hakios.mpss.c	
+SOC_IPA_SRAM	hex	soc_ipa_sram	Cellular	k	hakios.ipa.c	
 SOC_IPA_STREAM	arg	soc_ipa_stream	Cellular	k	hakios.mpss.c	
 SOC_IPA_STREAM_UC	arg	soc_ipa_stream_uc	Cellular	k	hakios.mpss.c	
 SOC_MPSS_MEM	hex	soc_mpss_mem	Cellular	k	hakios.mpss.c	
+SOC_MPSS_SIZE	hex	soc_mpss_size	Cellular	k	hakios.mpss.c	
 SOC_PAS_IPA	arg	soc_pas_ipa	Cellular	k	hakios.mpss.c	
 SOC_PAS_MPSS	arg	soc_pas_mpss	Cellular	k	hakios.mpss.c	
 SOC_SMEM	hex	soc_smem	Cellular	k	hakios.mpss.c,hakios.socinfo.c	where SMEM is (also the modem driver's argument; 0x80900000 on the reference phone)
@@ -301,47 +419,136 @@ VBLUR	arg	vblur	GPU and display	u	eagl.c
 VIRTIO_BLK	arg	virtio_blk	Storage and APFS	k	hakios.virtio_blk.c	
 VIRTIO_INPUT	arg	virtio_input	Touch and buttons	k	hakios.virtio_input.c	
 VIRTIO_SOUND	arg	virtio_sound	Audio and battery	k	hakios.virtio_sound.c	
+WIFI_A24	arg	wifi_a24	User space	k	hakios.wifi_pcie.c	also write the original board's 0xfd100000 into MHI register 0xa24
 WIFI_AGAIN	arg	wifi_again	Wi-Fi	k	hakios.wifi.c	start the DSP although the one before it was shut down without having acknowledged a stop: THAT HAS RESET THE PHONE, twice of two
 WIFI_ASK	arg	wifi_ask	Wi-Fi	k	hakios.wifi.c	step 14 also asks that service a question (its capabilities) and writes down the beginning of an answer
 WIFI_BA	arg	wifi_ba	Wi-Fi	k	lx_80211.c	
+WIFI_BDF_ELF	arg	wifi_bdf_elf	User space	k	hakios.wifi_pcie.c	
+WIFI_BDF_FIXED	arg	wifi_bdf_fixed	User space	k	hakios.wifi_pcie.c	
+WIFI_BDF_SUPPORT	arg	wifi_bdf_support	User space	k	hakios.wifi_pcie.c	
 WIFI_BOARD_CAP	arg	wifi_board_cap	User space	k	hakios.wifi_pcie.c	hand ath11k only part of the board file, so its last piece carries end=1 and the radio sees a complete transfer
+WIFI_BOARD_CHUNK	arg	wifi_board_chunk	User space	k	hakios.wifi_pcie.c	
 WIFI_BOARD_ELF	arg	wifi_board_elf	User space	k	hakios.wifi_pcie.c	
 WIFI_BOARD_END	arg	wifi_board_end	User space	k	hakios.wifi_pcie.c	
 WIFI_BOARD_PACE	arg	wifi_board_pace	User space	k	hakios.wifi_pcie.c	
+WIFI_BOARD_STRIP	arg	wifi_board_strip	User space	k	hakios.wifi_pcie.c	
 WIFI_BOARD_TYPE	arg	wifi_board_type	User space	k	hakios.wifi_pcie.c	
+WIFI_BOOT2_BARE	arg	wifi_boot2_bare	User space	k	hakios.wifi_pcie.c	
+WIFI_BOOT2_CAL	arg	wifi_boot2_cal	User space	k	hakios.wifi_pcie.c	
+WIFI_BOOT2_WAIT	arg	wifi_boot2_wait	User space	k	hakios.wifi_pcie.c	
 WIFI_CAL	arg	wifi_cal	Wi-Fi	k	hakios.wlfw.c	
+WIFI_CAL_DELAY	arg	wifi_cal_delay	User space	k	hakios.wifi_pcie.c	
+WIFI_CAL_DONE	arg	wifi_cal_done	User space	k	hakios.wifi_pcie.c	
+WIFI_CAL_DOWNLOAD	arg	wifi_cal_download	User space	k	hakios.wifi_pcie.c	
+WIFI_CAL_FILE	arg	wifi_cal_file	User space	k	hakios.wifi_pcie.c	the phone's driver uploads the calibration segment on every boot, before the board file, and ath11k's ELF branch never asks for one
+WIFI_CAL_FIRST	arg	wifi_cal_first	User space	k	hakios.wifi_pcie.c	
+WIFI_CAL_REPORT	arg	wifi_cal_report	User space	k	hakios.wifi_pcie.c	
+WIFI_CAL_RESTORE	arg	wifi_cal_restore	User space	k	hakios.wifi_pcie.c	
+WIFI_CEQ40	arg	wifi_ceq40	User space	k	hakios.wifi_pcie.c	
+WIFI_CFG_ADD13	arg	wifi_cfg_add13	User space	k	hakios.wifi_pcie.c	
+WIFI_CFG_DUMPRD	arg	wifi_cfg_dumprd	User space	k	hakios.wifi_pcie.c	
+WIFI_CFG_NOSHADOW	arg	wifi_cfg_noshadow	User space	k	hakios.wifi_pcie.c	
+WIFI_CFG_SHADOW	arg	wifi_cfg_shadow	User space	k	hakios.wifi_pcie.c	
+WIFI_CFG_TOPAZ	arg	wifi_cfg_topaz	User space	k	hakios.wifi_pcie.c	
+WIFI_CFG_VENDOR	arg	wifi_cfg_vendor	User space	k	hakios.wifi_pcie.c	
+WIFI_CREDIT	arg	wifi_credit	User space	k	hakios.wifi_pcie.c	
+WIFI_CTXDUMP	arg	wifi_ctxdump	User space	k	hakios.wifi_pcie.c	
+WIFI_DAEMON_CLIENT	arg	wifi_daemon_client	User space	k	hakios.wifi_pcie.c	
+WIFI_DB127	arg	wifi_db127	User space	k	hakios.wifi_pcie.c	
 WIFI_DIRTY	arg	wifi_dirty	Wi-Fi	k	hakios.wifi.c	
+WIFI_DUMP_POOL	arg	wifi_dump_pool	User space	k	hakios.wifi_pcie.c	
+WIFI_EARLY	arg	wifi_early	User space	k	hakios.wifi_pcie.c	
+WIFI_FEATURE_LIST	arg	wifi_feature_list	User space	k	hakios.wifi_pcie.c	
 WIFI_FILE	arg	wifi_file	Wi-Fi	k	hakios.wifi.c	with wifi=1: the network of fw/network is not joined at the start
 WIFI_FINE	arg	wifi_fine	Wi-Fi	k	hakios.wifi.c	such a step waits like that before every single write and call
+WIFI_FORCED_RELINK	arg	wifi_forced_relink	User space	k	hakios.wifi_pcie.c	
+WIFI_FULL_RESTART	arg	wifi_full_restart	User space	k	hakios.wifi_pcie.c	
+WIFI_FW	arg	wifi_fw	User space	k	hakios.wifi_pcie.c	another firmware file in the image's fw/ directory, for trying a different image of the same DSP; empty means the phone's own amss.bin with its
+WIFI_GRANT	arg	wifi_grant	User space	k	hakios.wifi_pcie.c	
 WIFI_HOLD	arg	wifi_hold	Wi-Fi	k	lx_bus.c	
+WIFI_IND_EXTRA	arg	wifi_ind_extra	User space	k	hakios.wifi_pcie.c	
+WIFI_INIT_CMDID	arg	wifi_init_cmdid	User space	k	hakios.wifi_pcie.c	
 WIFI_IRQ	arg	wifi_irq	Wi-Fi	k	lx_bus.c	
 WIFI_JOIN	arg	wifi_join	Wi-Fi	k	lx_bus.c	
 WIFI_KEEP	arg	wifi_keep	Wi-Fi	k	hakios.wifi.c	when the steps are over the DSP and the link stay up while the system runs, for whoever uses sys/hakios.qrtr.h; stopped when the run ends
+WIFI_KEEP_POOL	arg	wifi_keep_pool	User space	k	hakios.wifi_pcie.c	
 WIFI_LISTEN	arg	wifi_listen	Wi-Fi	k	hakios.wifi.c	how long step 14 waits for the Wi-Fi firmware's service (default 3)
 WIFI_LOUD	arg	wifi_loud	Wi-Fi	k	hakios.wifi.c	
 WIFI_LX	arg	wifi_lx	Wi-Fi	k	hakios.wifi.c,lx_bus.c	
 WIFI_LX_STEP	arg	wifi_lx_step	Wi-Fi	k	lx_base.c	
-WIFI_MAC	arg	wifi_mac	Wi-Fi	k	hakios.wifi.c	the radio's own address for the driver (hakios_wifi_radio_address() below; xl takes it from a file that is not in the repository)
+WIFI_M3	arg	wifi_m3	User space	k	hakios.wifi_pcie.c	kilobytes of host memory to offer the radio for its crash dump
+WIFI_M3_AT	arg	wifi_m3_at	User space	k	hakios.wifi_pcie.c	
+WIFI_M3_INFO	arg	wifi_m3_info	User space	k	hakios.wifi_pcie.c	
+WIFI_M3DUMP	arg	wifi_m3dump	User space	k	hakios.wifi_pcie.c	
+WIFI_MAC	arg	wifi_mac	Wi-Fi	k	hakios.wifi.c,hakios.wifi_pcie.c	the radio's own address for the driver (hakios_wifi_radio_address() below; xl takes it from a file that is not in the repository)
+WIFI_MAC_CAL	arg	wifi_mac_cal	User space	k	hakios.wifi_pcie.c	
 WIFI_MEM_ALIGN	arg	wifi_mem_align	User space	k	hakios.wifi_pcie.c	round the addresses in a memory reply down to this boundary
 WIFI_MEM_BUILD	arg	wifi_mem_build	User space	k	hakios.wifi_pcie.c	answer with a reply we compose, inside the window we mapped
 WIFI_MEM_EMPTY	arg	wifi_mem_empty	User space	k	hakios.wifi_pcie.c	answer a memory request with an empty reply
 WIFI_MEM_REAL	arg	wifi_mem_real	User space	k	hakios.wifi_pcie.c	name memory we really allocated, not a spot in the window
 WIFI_MEM_SHIFT	arg	wifi_mem_shift	User space	k	hakios.wifi_pcie.c	undo the eight bit shift in the sizes of a memory reply
 WIFI_MEM_TYPE	arg	wifi_mem_type	User space	k	hakios.wifi_pcie.c	the type field to write into each segment of a memory reply
+WIFI_MEM_WAIT	arg	wifi_mem_wait	User space	k	hakios.wifi_pcie.c	
 WIFI_MISSION	arg	wifi_mission	Wi-Fi	k	hakios.wlfw.c	
+WIFI_MISSION_REINIT	arg	wifi_mission_reinit	User space	k	hakios.wifi_pcie.c	
+WIFI_MISSION_RETRY	arg	wifi_mission_retry	User space	k	hakios.wifi_pcie.c	
+WIFI_MODE_AFTER	arg	wifi_mode_after	User space	k	hakios.wifi_pcie.c	
+WIFI_MODE_NOWAIT	arg	wifi_mode_nowait	User space	k	hakios.wifi_pcie.c	
+WIFI_MODE_RAW	arg	wifi_mode_raw	User space	k	hakios.wifi_pcie.c	
+WIFI_MSA_FIRST	arg	wifi_msa_first	User space	k	hakios.wifi_pcie.c	
+WIFI_MSA_INFO	arg	wifi_msa_info	User space	k	hakios.wifi_pcie.c	
+WIFI_MSA_POST	arg	wifi_msa_post	User space	k	hakios.wifi_pcie.c	
+WIFI_MSA_READY	arg	wifi_msa_ready	User space	k	hakios.wifi_pcie.c	
+WIFI_MSA_TRY	arg	wifi_msa_try	User space	k	hakios.wifi_pcie.c	
 WIFI_NEW	arg	wifi_new	Wi-Fi	k	hakios.wifi.c	steps K and later have not been seen to work (default: the last one)
+WIFI_NO_RETURN	arg	wifi_no_return	User space	k	hakios.wifi_pcie.c	
+WIFI_NOBOARD	arg	wifi_noboard	User space	k	hakios.wifi_pcie.c	
+WIFI_NOREGDB	arg	wifi_noregdb	User space	k	hakios.wifi_pcie.c	
+WIFI_OFF_BEFORE	arg	wifi_off_before	User space	k	hakios.wifi_pcie.c	
 WIFI_PAUSE	arg	wifi_pause	Wi-Fi	k	hakios.wifi.c	
 WIFI_PING	arg	wifi_ping	User space	k	hakios.wifi_pcie.c	
+WIFI_PINGS	arg	wifi_pings	User space	k	hakios.wifi_pcie.c	
+WIFI_POOL_ZERO	arg	wifi_pool_zero	User space	k	hakios.wifi_pcie.c	
+WIFI_QDSS	arg	wifi_qdss	User space	k	hakios.wifi_pcie.c	
+WIFI_QDSS_AT	arg	wifi_qdss_at	User space	k	hakios.wifi_pcie.c	
+WIFI_QDSS_SIZE	arg	wifi_qdss_size	User space	k	hakios.wifi_pcie.c	
+WIFI_QRTR_RESUME	arg	wifi_qrtr_resume	User space	k	hakios.wifi_pcie.c	
 WIFI_QUIET	arg	wifi_quiet	Wi-Fi	k	lx_bus.c	
 WIFI_RADIO_READ	arg	wifi_radio_read	Wi-Fi	k	hakios.wifi.c	step 16 does read (2: whatever mode the firmware is in)
+WIFI_RAIL_CYCLE	arg	wifi_rail_cycle	User space	k	hakios.wifi_pcie.c	
+WIFI_RDDM	arg	wifi_rddm	User space	k	hakios.wifi_pcie.c	
+WIFI_RDDM_ETB	arg	wifi_rddm_etb	User space	k	hakios.wifi_pcie.c	
+WIFI_RDDM_VEC	arg	wifi_rddm_vec	User space	k	hakios.wifi_pcie.c	
 WIFI_READY	arg	wifi_ready	Wi-Fi	k	hakios.wlfw.c	
+WIFI_REGLOG	arg	wifi_reglog	User space	k	hakios.wifi_pcie.c	
+WIFI_RELAUNCH	arg	wifi_relaunch	User space	k	hakios.wifi_pcie.c	
+WIFI_RELINK	arg	wifi_relink	User space	k	hakios.wifi_pcie.c	
+WIFI_REREG_DELAY	arg	wifi_rereg_delay	User space	k	hakios.wifi_pcie.c	
 WIFI_RETURN	arg	wifi_return	Wi-Fi	k	hakios.wifi.c	when all is over, go back to the loader instead of starting the system
+WIFI_REVIVE	arg	wifi_revive	User space	k	hakios.wifi_pcie.c	
+WIFI_RX_SLOTS	arg	wifi_rx_slots	User space	k	hakios.wifi_pcie.c	
 WIFI_SCAN	arg	wifi_scan	Wi-Fi	k	lx_bus.c	
+WIFI_SCAN_KB	arg	wifi_scan_kb	User space	k	hakios.wifi_pcie.c	
+WIFI_SEG0	arg	wifi_seg0	User space	k	hakios.wifi_pcie.c	
+WIFI_SEG1	arg	wifi_seg1	User space	k	hakios.wifi_pcie.c	
+WIFI_SKIP_BDF	arg	wifi_skip_bdf	User space	k	hakios.wifi_pcie.c	
+WIFI_SKIP_CAP	arg	wifi_skip_cap	User space	k	hakios.wifi_pcie.c	
+WIFI_SKIP_M3	arg	wifi_skip_m3	User space	k	hakios.wifi_pcie.c	
 WIFI_SKIP_REGDB	arg	wifi_skip_regdb	User space	k	hakios.wifi_pcie.c	let the board data go first, to see whether the radio only takes one board file before it stops answering
 WIFI_SMMU	arg	wifi_smmu	Wi-Fi	k	hakios.wifi.c	before any step: read what the boot chain has set up in the SMMU for the radio's stream (smmu_look() below; nothing is written)
 WIFI_STATION	arg	wifi_station	Wi-Fi	k	lx_bus.c	
 WIFI_STEP	arg	wifi_step	Wi-Fi	k	hakios.wifi.c	
+WIFI_SYSERR	arg	wifi_syserr	User space	k	hakios.wifi_pcie.c	
+WIFI_TAIL	arg	wifi_tail	User space	k	hakios.wifi_pcie.c	
+WIFI_TLV_REPORT	arg	wifi_tlv_report	User space	k	hakios.wifi_pcie.c	
+WIFI_TXN_SKIP	arg	wifi_txn_skip	User space	k	hakios.wifi_pcie.c	
+WIFI_VAYU_SEQ	arg	wifi_vayu_seq	User space	k	hakios.wifi_pcie.c	
+WIFI_VENDOR_INIT	arg	wifi_vendor_init	User space	k	hakios.wifi_pcie.c	
+WIFI_VENDOR_SEQ	arg	wifi_vendor_seq	User space	k	hakios.wifi_pcie.c	
+WIFI_VENDOR_WINDOWS	arg	wifi_vendor_windows	User space	k	hakios.wifi_pcie.c	
 WIFI_WAIT	arg	wifi_wait	Wi-Fi	k	hakios.wifi.c	how long step 11 watches for the DSP to say that it is up (default 10)
 WIFI_WATCH	arg	wifi_watch	Wi-Fi	k	hakios.wifi.c	
 WIFI_WIDE	arg	wifi_wide	Wi-Fi	k	lx_80211.c	
+WIFI_WMI_INIT_FIRST	arg	wifi_wmi_init_first	User space	k	hakios.wifi_pcie.c	
+WIFI_WMI_NOWAIT	arg	wifi_wmi_nowait	User space	k	hakios.wifi_pcie.c	
 XPCPROXY_IDVERSION	arg	xpcproxy_idversion	CPU, memory and boot	k	(patch)	
