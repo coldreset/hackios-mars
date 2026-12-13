@@ -1,6 +1,6 @@
 # The screen draws and does not listen
 
-On 2026-11-11 the HackiOS desktop on mars comes up in Chinese, with the wallpaper, and it
+On 2026-11-11 the HackiOS desktop on the Xiaomi 11 Pro (mars) comes up in Chinese, with the wallpaper, and it
 is a photograph: no swipe, no tap, and the power button does nothing. This is where the
 investigation stands; it was stopped on purpose, not finished.
 

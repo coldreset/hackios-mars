@@ -18,8 +18,8 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-11-13
 
-- touch (mars, ST FTM5 on `qupv3_se11_spi`): the input pipeline now posts samples to the backboard; taps, drags and the home / app-switcher swipe work (`CONFIG_HAKIOS_FOCALTECH`, `touchscreen=1`)
-- gpu (mars, Adreno 660): `gpu=1` starts the 3D core and registers the `HakiosGPU` service; `adreno_nomeasure=1` skips the unusable GCC debug clock counter on SM8350, all 21 bring-up steps pass, and CoreAnimation draws on the GPU (no software-renderer fallback)
+- touch (the Xiaomi 11 Pro / mars, ST FTM5 on `qupv3_se11_spi`): the input pipeline now posts samples to the backboard; taps, drags and the home / app-switcher swipe work (`CONFIG_HAKIOS_FOCALTECH`, `touchscreen=1`)
+- gpu (the Xiaomi 11 Pro / mars, Adreno 660): `gpu=1` starts the 3D core and registers the `HakiosGPU` service; `adreno_nomeasure=1` skips the unusable GCC debug clock counter on SM8350, all 21 bring-up steps pass, and CoreAnimation draws on the GPU (no software-renderer fallback)
 
 ## 2026-10-30
 

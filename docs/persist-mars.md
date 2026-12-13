@@ -1,4 +1,4 @@
-# 在 mars 上装第二套系统：抄 Skyward 的机制
+# 在小米 11 Pro（mars）上装第二套系统：抄 Skyward 的机制
 
 Skyward（<https://github.com/kirklin/skyward>，Rust 从零写的 recovery）解决的是同一件事：**不动分区表，在手机里装第二套系统，并且切换能扛断电**。它自己写的做法（README "How dual boot works"）：
 

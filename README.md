@@ -122,7 +122,7 @@ graph TD
 
 ## 快速开始
 
-> 以下命令以 mars 为例；完整步骤与参数见 [docs/devices/mars.md](docs/devices/mars.md) 和 [docs/getting-started/](docs/getting-started/index.md)。
+> 以下命令以小米 11 Pro（mars）为例；完整步骤与参数见 [docs/devices/mars.md](docs/devices/mars.md) 和 [docs/getting-started/](docs/getting-started/index.md)。
 
 ### 环境
 
