@@ -32,8 +32,8 @@ Packets go through the IPA, the SoC's packet engine, the way Linux's `drivers/ne
 for IPA 4.11; everything is in `drivers/modem/hakios.ipa.c` and `hakios.cell.c`.
 
 - Before the modem starts, the kernel sets up this processor's side of the IPA: four GSI
-  channels with their event rings (the command channel 5, the LAN receive channel 14, the modem
-  transmit channel 2 and the modem receive channel 7), the matching endpoints (7, 9, 2, 16:
+  channels with their event rings (the command channel 5, the LAN receive channel 14, the WAN
+  producer channel 2 and the WAN consumer channel 12), the matching endpoints (7, 9, 2, 12:
   QMAP headers, deaggregation on the way out, aggregation up to 12 KB or 500 us on the way in),
   and the IPA's filter, route and header tables through immediate commands, so that the modem
   finds valid tables and adds its own rules to them.
@@ -44,7 +44,7 @@ for IPA 4.11; everything is in `drivers/modem/hakios.ipa.c` and `hakios.cell.c`.
   adapter and routes through it. IPv6 is not carried.
 - The modem is told about this side the way ModemManager does for a phone behind the IPA
   (`net_driver == "ipa"`): **DPM Open Port** (Data Port Mapper) names the embedded port's IPA
-  endpoints (the modem receives on our TX endpoint 2 and sends on our RX endpoint 16), then **WDA
+  endpoints (the modem receives on our TX endpoint 2 and sends on our RX endpoint 12), then **WDA
   Set Data Format** sets raw IP in QMAP on it. Only then do the WDS steps run: **Bind Mux Data
   Port** (mux 1), **Set IP Family** (IPv4), **Start Network Interface** (with the APN) once NAS is
   registered, retried while the packet domain is still attaching. Skipping the DPM step was why

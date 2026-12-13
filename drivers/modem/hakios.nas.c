@@ -75,7 +75,10 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			next.registered = value[0] == 1;
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
+		} else if (message == 0x24 && (type == 0x10 || type == 0x12) && size >= 5 &&
+		    size >= (size_t)5 + value[4] && next.operator_name[0] == 0) {
+			/* hakios-nasplmn: this modem's serving-system frames carry the PLMN and its name in
+			 * TLV 0x12 (MCC, MNC, the length of the name, the name), not in 0x10. */
 			/* the current PLMN: MCC, MNC (16 bits each), the description's length and bytes */
 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1;
 
@@ -83,14 +86,33 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			next.mnc = le16(value + 2);
 			memcpy(next.operator_name, value + 5, n);
 			next.operator_name[n] = 0;
-		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
-			level = (int16_t)le16(value); radio = 12; signal = true;
-		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
-			level = (int16_t)le16(value + 2); radio = 8; signal = true;
-		} else if ((message == 0x4f || message == 0x51) && type == 0x13 && size >= 3 && !signal) {
-			level = (int8_t)value[0]; radio = 5; signal = true;
-		} else if ((message == 0x4f || message == 0x51) && type == 0x12 && size >= 1 && !signal) {
-			level = (int8_t)value[0]; radio = 4; signal = true;
+		} else if (message == 0x4f || message == 0x51) {
+			/* hakios-nasfix: the modem sends -32768 (0x8000) for a radio it has no reading for, and
+			 * the newer radios come after the older ones, so NR5G's "unavailable" used to overwrite
+			 * the real LTE RSRP in the same frame and the reading was thrown away. Keep the valid
+			 * reading of the most modern radio that has one. */
+			int16_t candidate = 0;
+			uint8_t candidate_radio = 0;
+
+			if (type == 0x17 && size >= 4) {                /* NR5G: RSRP, 1 dBm */
+				candidate = (int16_t)le16(value);
+				candidate_radio = 12;
+			} else if (type == 0x14 && size >= 6) {         /* LTE: RSSI, RSRQ, RSRP, SNR */
+				candidate = (int16_t)le16(value + 2);
+				candidate_radio = 8;
+			} else if (type == 0x13 && size >= 3) {         /* WCDMA: RSSI, 1 dBm */
+				candidate = (int8_t)value[0];
+				candidate_radio = 5;
+			} else if (type == 0x12 && size >= 1) {         /* GSM: RSSI, 1 dBm */
+				candidate = (int8_t)value[0];
+				candidate_radio = 4;
+			}
+			if (candidate_radio != 0 && candidate >= -150 && candidate <= -30 &&
+			    (!signal || candidate_radio > radio)) {
+				level = candidate;
+				radio = candidate_radio;
+				signal = true;
+			}
 		}
 	}
 	if (data[0] == 2 && (!result_seen || !success)) return 0;
@@ -115,6 +137,43 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 
 	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
 	client->answers++;
+	/* hakios-nasprobe: show every signal reading that arrives, and the serving-system frames */
+	{
+		static unsigned seen_signal, seen_serving;
+		const uint8_t *f = data;
+		unsigned message = length >= 7 ? ((unsigned)f[3] | (unsigned)f[4] << 8) : 0;
+
+		if (message == 0x4f || message == 0x51) {
+			if (seen_signal++ < 6) {
+				/* hakios-nasprobe2: the whole frame, so the TLVs can be read off */
+				char line[4 * 40 + 1];
+				static const char hex[] = "0123456789abcdef";
+				size_t n = length < 40 ? length : 40, i;
+
+				for (i = 0; i < n; i++) {
+					line[3 * i] = hex[f[i] >> 4];
+					line[3 * i + 1] = hex[f[i] & 15];
+					line[3 * i + 2] = ' ';
+				}
+				line[3 * n] = 0;
+				printf("nas-probe2: signal frame type %u message %#x, %zu bytes: %s\n",
+				    f[0], message, length, line);
+			}
+		} else if (message == 0x24 && seen_serving++ < 6) {
+			/* hakios-nasprobe3: the serving-system frame whole, to read its PLMN TLV off */
+			char line[4 * 80 + 1];
+			static const char hex[] = "0123456789abcdef";
+			size_t n = length < 80 ? length : 80, i;
+
+			for (i = 0; i < n; i++) {
+				line[3 * i] = hex[f[i] >> 4];
+				line[3 * i + 1] = hex[f[i] & 15];
+				line[3 * i + 2] = ' ';
+			}
+			line[3 * n] = 0;
+			printf("nas-probe3: serving frame %zu bytes: %s\n", length, line);
+		}
+	}
 	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
 		client->changed(client->context, &client->state);
 }

@@ -22,11 +22,12 @@
 /* ---- hakios.ipa.c: the IPA's endpoints for this processor ---- */
 
 /*
- * Set up this processor's channels and endpoints; before the modem starts, with the IPA's clock on,
- * its firmware running and its SMMU context in place (the modem driver's doing). False: no data
- * path (the log says why); everything else goes on without it.
+ * Set up this processor's channels and endpoints. If `defer_tables` is true, leave the IPA tables
+ * for hakios_ipa_tables_setup(), which the modem driver calls after the modem starts the uC.
  */
-bool hakios_ipa_data_setup(void);
+bool hakios_ipa_data_setup(bool defer_tables);
+bool hakios_ipa_tables_setup(void);
+bool hakios_ipa_install_ul_rules(const uint8_t *rules, uint32_t count);
 bool hakios_ipa_data_ready(void);
 /* One IP packet to the modem on QMAP mux `mux`. Copied. False if dropped (no room, too long). */
 bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
@@ -37,6 +38,8 @@ bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 unsigned hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length));
 /* What has gone through, for the log. */
 void hakios_ipa_status(char *to, size_t size);
+/* Read-only GSI/IPA crash snapshot; does not clear error state. */
+void hakios_ipa_crash_latch(const char *reason);
 /* The IPA endpoints of this processor's data path to and from the modem (for QMI DPM Open Port). */
 void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 
@@ -49,6 +52,9 @@ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
 /* Make en1 on the IPA's data path once hakios_ipa_data_setup() has succeeded. */
 void hakios_cell_attach(void);
+void hakios_wds_stats_request(void);
+void hakios_ipa_reassert_defaults(void);
+void hakios_ipa_reassert_uplink(void);
 
 #endif /* KERNEL */
 #endif /* _SYS_HAKIOS_IPA_H_ */

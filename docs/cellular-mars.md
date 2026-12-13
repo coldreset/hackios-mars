@@ -639,3 +639,1043 @@ Two things measured today, both with the modem ladder (step 7):
    the real image's 19,783,680, with the modem firmware truncated. Restoring `/tmp/root.apfs-full`
    made step 2 pass at once: `27 segments, 85097810 bytes of files`, the four file systems, the
    service registry.)
+
+## 2026-11-28: GSI command completion race, and a stopped loader checkpoint
+
+The live Android driver and mainline both wait for the GSI command-completion interrupt after
+writing `EV_CH_CMD` or `CH_CMD`. HakiOS only polled the ring/channel state and immediately issued
+the next command. That is a concrete ordering difference: `logs/225053-run.log` shows event ring 0
+reaching `ALLOCATED`, followed by channel 5 failing with `GSI status 0x1, error log 0x3003000`
+(`GSI_OUT_OF_RESOURCES`, type `GSI_ERR_TYPE_EVT`, EE 0, index 0).
+
+`gsi_command()` now clears the completion source before the command and waits for both the
+requested state and the command-completion source bit before clearing it. The kernel builds. A
+single RAM-boot checkpoint was attempted with the stable `modem-mcfg.apfs` control-plane image,
+but the loader did not enumerate (`xl: loader did not come up on USB (state: fastboot)`). No
+further real-device attempt was made, and `fastboot reboot` returned `OKAY` without leaving
+fastboot, so the checkpoint remains unverified.
+
+The loader failure was an invocation error: `xl` defaulted to `DEVICE=redwood` because
+`DEVICE=mars` was not exported. The recovery attempt also left `boot-recovery` in the misc
+bootloader command area; after explicitly clearing only its first 128 bytes (with user approval),
+a normal `adb reboot` booted Android from flash successfully. The full `boot_a` partition was
+verified byte-for-byte against `out/boot_a.stock.img`; no boot, system, vendor, or user-data
+partition was modified.
+
+Waiting for the command-completion source register was tried with the correct `DEVICE=mars`, but
+it hung the kernel before producing a log and was reverted. A 16-ring state scan and an
+`modem_ipa_only` checkpoint also hung; both were removed. The known state-polling path is restored.
+
+A rooted Android kprobe trace then measured the actual vendor mapping:
+
+| IPA client | client ID | GSI channel | event ring | direction |
+| --- | ---: | ---: | ---: | --- |
+| `IPA_CLIENT_APPS_WAN_PROD` | 34 | 2 | 0 | to IPA |
+| `IPA_CLIENT_APPS_WAN_LOW_LAT_PROD` | 104 | 1 | 3 | to IPA |
+| `IPA_CLIENT_APPS_WAN_COAL_CONS` | 95 | 11 | 4 | from IPA |
+| `IPA_CLIENT_APPS_WAN_CONS` | 35 | 12 | 4 | from IPA |
+| `IPA_CLIENT_APPS_WAN_LOW_LAT_CONS` | 105 | 9 | 5 | from IPA |
+
+HakiOS had used the generic mainline WAN channels 2/7. On mars the normal WAN GSI pair is channel
+2/ring 0 and channel 12/ring 4. The numbers 34 and 35 are IPA client IDs, not hardware endpoint
+register indices; using them as endpoints would program outside the endpoint register bank and is
+a likely cause of the subsequent hang. A second probe captured the hardware mapping: producer
+endpoint 2 and consumer endpoint 12. Both fit in the original 0x1000-byte IPA register window, so
+that mapping size is unchanged. The WAN channels are initialised first; command 5 and LAN 14 keep
+their mainline IDs. The temporary Android probe script was removed and the original Wi-Fi tracer
+restored.
+A subsequent `DEVICE=mars` checkpoint with this mapping still hung before producing a usable log,
+so the data path remains unverified.
+
+Using `bootcpu=7`, `XL_FOLLOW=1`, and the `modem_ipa_channels`, `modem_ipa_no_endpoint`, and
+`modem_ipa_stop_after_channels` checkpoints, the WAN channels, all four GSI channels, all four
+endpoint register blocks, channel start, and RX buffer posting were each verified independently.
+The remaining isolated stage is `tables_setup()`; a checkpoint with `modem_ipa_no_attach=1` is
+running to test it without entering the modem data session.
+
+The uC response read at `0x1e50000 + 0x0c` returned random data. A live Android kprobe has now
+settled the address question: the device tree and `ipahal_ctx->hw_type` both contain `0x13`
+(IPA v4.9), and a probe at `ipahal_read_reg_n+0x88` read runtime table version 19, register index
+63, as offset `0x10000`. With wrapper `0x1e00000` and `ipahal_get_reg_base() = 0x40000`, the
+128-byte uC shared block is therefore `0x1e50000`. The earlier `0x1e47000` conclusion came from
+reading the not-yet-inherited static version-10 entry (`0x7000`); that checkpoint hung and was
+reverted. A second checkpoint using the DT firmware region `0x8e710000` and Android's real order
+(`modem_ipa_after=1`: PIL start before SRAM/hardware initialization) also returned a random uC
+response, so neither the mapping nor the pre/post initialization order explains the missing
+`INIT_COMPLETED`.
+
+## 2026-11-28: deferred QMI completion and the GSI scratch-register correction
+
+The modem starts the IPA uC only after it accepts the AP's `INIT_DRIVER`. At that point the
+modem's IPA QMI indication `0x35` arrives and the uC response at `0x1e5000c` becomes `1`.
+HakiOS now waits for that indication before initializing the deferred AP tables, and sends
+`INIT_COMPLETE` (`0x22`) only after those tables are installed. This replaces the earlier
+incorrect order, which sent `INIT_COMPLETE` immediately after `INIT_DRIVER`.
+
+With the order corrected, all four AP GSI channels and endpoints start, but the first immediate
+command still times out with an empty event ring and a zero GSI error log. The vendor binary
+shows that route/filter/header table initialization uses `ipa3_send_cmd()` and the GSI immediate
+command endpoint; the SRAM mailbox in `ipa3_uc_send_cmd()` is used for other uC control commands,
+so replacing the table command path with that mailbox would be wrong.
+
+The actual discrepancy is in the GPI channel scratch registers. Mainline's
+`struct gsi_channel_scratch_gpi` places `max_outstanding_tre` at byte 10 and
+`outstanding_threshold` at byte 14. HakiOS wrote them at byte 0 and byte 4, leaving both effective
+fields zero. The corrected writes are:
+
+```c
+gsi_wr(CH_SCRATCH(c, 0), 0);
+gsi_wr(CH_SCRATCH(c, 1), 0);
+gsi_wr(CH_SCRATCH(c, 2), (ch->tlv * ELEMENT_SIZE) << 16);
+gsi_wr(CH_SCRATCH(c, 3), ((2 * ELEMENT_SIZE) << 16) |
+    (gsi_rd(CH_SCRATCH(c, 3)) & 0xffff));
+```
+
+This explains why channel allocation/start succeeded but the sequencer never fetched the
+immediate-command TRE after its doorbell.
+
+A second discrepancy was the command channel number. Mainline's generic v4.11 table uses
+channel 5, but the vendor `ipa3_ep_mapping` table on mars selects table index 15 for IPA v4.9.
+Its `IPA_CLIENT_APPS_CMD_PROD` entry is endpoint 7, GSI channel 6, TLV 20, AOS 24. The
+hardware-type jump table in `ipa3_get_hw_type_index()` maps `IPA_HW_v4_9` (19) to endpoint-table
+index 15; the client ID is 36 in `include/uapi/linux/msm_ipa.h`. HakiOS now uses channel 6;
+channel 5 was allocating and starting successfully but was not the vendor's AP command channel.
+
+The vendor pipe-setup jump table also selects event ring 0 for `APPS_CMD_PROD`. This is the
+common PROD ring already used by the WAN producer, not a private command ring. HakiOS now
+shares the WAN producer's event ring 0 with the command channel instead of allocating ring 1.
+The event consumer index is shared as well, so a command completion cannot be mistaken for a
+WAN producer completion (or processed twice) when traffic starts.
+
+The command TRE no longer sets `TRE_BEI`: this driver polls completions and does not need the
+"no interrupt" flag, and the vendor firmware may treat it as suppressing completion reporting.
+
+The kernel builds. The isolated checkpoint with channel 6, shared ring 0, and no `TRE_BEI`
+still timed out (`logs/115845-run.log`): channel state `STARTED`, event WP at its base, zero GSI
+error, TRE flags `0x30200`, and no local route-table update.
+
+A static decode of `gsi_program_chan_ctx()` and `ipa_gsi_setup_transfer_ring()` then gave the
+exact vendor command-channel QOS: WRR weight 15, prefetch mode 1 (`GSI_ESCAPE_BUF_ONLY`),
+empty-level threshold 0, and `DB_IN_BYTES` set, i.e. `0x0100040f`. HakiOS had prefetch mode 0 for
+the command channel (`0x0100000f`). The same vendor path leaves all four GPI scratch words at
+zero; HakiOS now matches both values instead of using mainline's nonzero scratch programming.
+The vendor-matched checkpoint still timed out (`logs/130429-run.log`): channel `STARTED`, event
+WP at its base, zero GSI error, and no route-table update.
+
+Mainline's v4.9 table omits `ENDP_INIT_CONN_TRACK_n`, but the vendor binary's
+`ipa3_cfg_ep()` explicitly calls `ipa3_cfg_conn_track()` for the AP command endpoint and writes
+the configured bypass value zero at `0x850 + 0x70 * ep`. The earlier removal was therefore
+incorrect for this firmware; the zero write is restored. A checkpoint after that removal could
+not run because `xl` failed to upload the new kernel, so it did not establish that the register
+was unnecessary. Android was restored by RAM-booting `boot_a.img`; no partition was flashed.
+
+The official `ipa3_cfg_ep()` source confirms `ipa3_cfg_ep_metadata_mask()` is called only for
+CONS/RX endpoints, not the command TX endpoint. HakiOS therefore keeps its original RX-only
+metadata-mask write; the brief TX write experiment was incorrect and has been reverted.
+
+To separate GSI transport failure from immediate-command rejection, `modem_ipa_cmd_probe=1`
+now sends one ordinary `TRE_TYPE_XFER` on the command channel before any table command. A
+normal-transfer completion would prove the ring, doorbell, and event path work; another timeout
+would localize the fault to GSI channel/event setup itself. The command-channel XFER timed out
+(`logs/145938-run.log`), so the probe now sends the same ordinary transfer on the measured WAN
+producer channel 2. This distinguishes a command-channel-specific fault from a common GSI/event
+ring fault. One attempt found the uC already ready before the modem and initialized too early;
+`modem_ipa_after=1` now forces deferral even in that case, so the probe consistently runs after
+the modem's `0x35` indication. The next attempt was blocked by a modem-side GSI initialization
+failure before the probe ran. The probe now executes immediately after AP channel start, and
+`modem_ipa_pre_data=1 modem_ipa_gsi_cleanup=1` runs it before the modem starts, removing QMI/uC
+timing from the experiment. The first pre-modem attempt found channel 2 still `STARTED` because
+the optional cleanup issued RESET/DEALLOC without STOP. Cleanup now stops each channel first
+and avoids deallocating the shared command/WAN event ring twice. Channel 2 nevertheless remained
+`STARTED`, so the probe was moved back to command channel 6 and `modem_ipa_command_ring=3` now
+gives it a private event ring. Completion on ring 3 would implicate the shared ring 0; another
+timeout would implicate command channel 6 itself. Channel 6 also timed out on private ring 3
+(`logs/153434-run.log`), so `modem_ipa_command_channel=5` now repeats the same XFER on the
+mainline channel number. The modem failed its own GSI initialization before the AP probe could
+run (`logs/154122-run.log`), so channel 5 remains untested. Further real-device retries were
+stopped and Android was restored.
+
+A standalone `modem_ipa_probe_only=1` mode now allocates and starts only the selected command
+channel/ring, without WAN/LAN channels or modem interaction. This removes both the persistent
+channel-2 state and modem timing from the XFER experiment. The first standalone run
+(`logs/161323-run.log.live`) stopped responding during IPA pre-initialization before any probe
+result was printed. It was terminated and Android was restored; no further real-device retry
+was made.
+
+## External reference cross-check (2026-11-28)
+
+The official Android `kernel/msm` GSI implementation is public at commit
+`3de6a5850be7e08e926a412b74ef65d34a5f32af`. Its `gsi_program_chan_ctx()`,
+`gsi_prime_evt_ring()`, `gsi_ring_chan_doorbell()`, and `gsi_start_channel()` confirm the
+ordering HakiOS now uses: program context and QOS, prime the event ring at its last entry,
+write doorbell MSB before LSB, then submit transfers. The vendor source also clears the
+per-event IEOB status during allocation; HakiOS should clear stale CH/EV/IEOB/global status
+before reusing GSI contexts.
+
+This rules out a basic doorbell-order or event-ring-layout mistake. The official IPA core calls
+`gsi_configure_regs()` before loading the firmware; it programs the GSI peripheral base,
+backpressure matrix, and IEP table. HakiOS had omitted that entire step. `ipa_gsi_configure()` now contains those vendor values,
+but the first direct write attempt stopped the kernel before IPA logging. Disassembly of the
+phone's newer `ipa3_pre_init()` shows the call is gated to `IPA_HW_v3_0` or a specific platform
+mode, so the older source does not establish that v4.9 should execute it. The function is
+therefore opt-in only (`modem_ipa_gsi_regs=1`) and disabled by default.
+
+References:
+
+- Android kernel/msm commit: `https://android.googlesource.com/kernel/msm/+/3de6a5850be7e08e926a412b74ef65d34a5f32af`
+- Android GSI source: `https://android.googlesource.com/kernel/msm/+/3de6a5850be7e08e926a412b74ef65d34a5f32af/drivers/platform/msm/gsi/gsi.c`
+- Mainline GSI: `https://codebrowser.dev/linux/linux/drivers/net/ipa/gsi.c.html`
+- Mainline IPA endpoint: `https://codebrowser.dev/linux/linux/drivers/net/ipa/ipa_endpoint.c.html`
+
+The vendor `gsi_ring_ch_ring_db()` and event-ring doorbell helpers program a 64-bit doorbell,
+writing the high word before the low word. HakiOS wrote only the low word. For rings above 4 GB
+that leaves the hardware's doorbell address with a stale high half. Channel and event doorbells
+now write both words. The checkpoint still timed out (`logs/131929-run.log`): channel `STARTED`,
+event WP at its base, zero GSI error, and no route-table update. The high-word fix is retained for
+correctness, but it is not sufficient to make the vendor uC consume the immediate-command TRE.
+Further real-device retries were stopped.
+
+The loader memory map shows usable DDR beginning at `0x80600000`, and the IPA SMMU context
+maps `0x80000000..0x280000000`. Several runs nevertheless allocated command rings and payloads
+at `0x554a8000`, `0x1a7b0000`, or similar addresses below that window. `dma_page()` now rejects
+and retries any allocation whose `kvtophys()` result is outside `0x80000000..0x280000000`, so
+the hardware can only receive buffers covered by the SMMU mapping. A new single-command
+checkpoint is running with this address-window correction. With the full corrected window, the
+run allocated its tables at `0xf694c000` and TRE ring at `0xf6a84000`, both inside the SMMU map,
+but the command still timed out with an empty event ring (`logs/141520-run.log`). The window fix
+is retained, but it is not the remaining cause. A rooted Android register-capture attempt via
+the `readtracefs` SELinux domain could read `kprobe_events`, but installing a temporary Magisk
+service probe was denied by Android storage/SELinux policy; no probe or service script remains.
+
+Loader recovery also showed that `xl` must be invoked with `DEVICE=mars`; otherwise it builds a
+redwood loader image and fastboot returns `OKAY` without enumerating the mars loader. Rebuilding
+the loader restored entry. The mars RMTFS assignment must include `modem_no_nav=1`: without it,
+TrustZone rejects the nonexistent NAV VMID with answer `0x56`, the modem gets no EFS buffer, and it
+never reaches IPA QMI initialization.
+
+## SM8350 IPA v4.9 source cross-check (2026-11-28)
+
+The HakiOS ports registry led to the public redwood/garnet sources and then to LineageOS's exact
+SM8350 tree. The registry's status labels are not proof by themselves (the garnet repository still
+marks cellular missing), but the LineageOS `ipa_utils.c`, `ipa_dp.c`, `ipa.c`, and
+`ipa_qmi_service.c` expose several concrete v4.11/v4.9 mismatches in HakiOS:
+
+- AP LAN RX is GSI channel 7 / endpoint 11, not channel 14 / endpoint 9. The command endpoint's
+  DMA destination and the default route must both use endpoint 11.
+- DDR QMB limits are 8 writes and 16 reads of 120 beats, not 12/13.
+- v4.9 uses three source groups and four destination groups. The old code programmed only the
+  v4.11 group-0 limits and put DRB-IP in group 2; on v4.9 DRB-IP is group 3, while groups 1 and 2
+  are DMA and uC RX. All min/max pairs are now programmed from the vendor table.
+- WAN TX uses smart prefetch (mode 2, threshold 8); command and RX channels use escape-only
+  prefetch (mode 1, threshold 0). Non-command WRR weight is 1.
+- The v4.9 local-memory map ends at `0x4850`, not `0x3000`. Modem memory is at `0x2fe8`, quota
+  statistics at `0x2510`, drop statistics at `0x2fc0`, and modem processing contexts are `0xb20`
+  bytes at `0xad0`. QMI `INIT_DRIVER` now sends those values and uses APPS_WAN_CONS (endpoint 12)
+  for control messages instead of the v4.11 endpoint 16.
+- SRAM canaries and the SRAM mapping now follow the v4.9 map. The mapping is `0x5000` bytes so
+  the uC event ring and PDN configuration regions are reachable.
+
+These are source-confirmed configuration errors, not another blind register experiment. They
+provide a coherent explanation for GSI channels reaching `STARTED` while packet processing and
+immediate-command completion stall: the old resource-group setup leaves required v4.9 groups
+unavailable, and the command DMA path points at the wrong LAN consumer.
+
+Reference:
+`https://github.com/LineageOS/android_kernel_xiaomi_sm8350/tree/lineage-24.0/techpack/dataipa/drivers/platform/msm/ipa`
+
+The kernel is rebuilt with these corrections. No real-device checkpoint has been run yet; the
+next run should first capture the v4.9 QSB/resource-group values, then perform one bounded
+command/XFER probe, and stop immediately on a hang or USB loss.
+
+### Checkpoint results
+
+The first bounded run (`logs/191732-run.log.live*`) reached the modem's `INIT_DRIVER` acceptance.
+The complete loader log shows the v4.9 hardware message (`QSB 8/7864336`, route register offset
+`0x48`) and, after the modem's `0x35` indication, the first IPv4 route-table immediate command
+completed. `modem_ipa_table_limit=1` then stopped deliberately; the local route words contained
+the table's physical address. This is the first positive evidence that the v4.9 resource-group
+and LAN-endpoint corrections allow GSI immediate-command completion.
+
+The second run removed the one-command limit. The loader log reports that deferred IPA
+initialization completed and `INIT_COMPLETE` (`0x22`) was sent. The modem then accepted its
+configuration request but asserted in `ipa_dl_prod.c:3204` with
+`pullup_len == stts_hdr_len` and gave up (`slave-kernel = 0x107`). HakiOS had disabled status on
+all endpoints; the v4.9 vendor path enables status on LAN/WAN consumers and enables suppressed
+exception status on APPS_WAN_PROD, targeting Q6_WAN_CONS endpoint 16. Endpoint status is now
+programmed to match that source. The retest still reached `INIT_COMPLETE`, DPM Open Port, WDA Set
+Data Format, WDS bind and IPv4 selection, then produced the same `pullup_len == stts_hdr_len`
+assert when the data session started. Status enable/suppress alone is therefore not the fix.
+Real-device retries are stopped.
+
+A further offline comparison with `rmnet_ipa.c` found that WAN TX QMAP extended-header fields
+were incomplete: the vendor config sets pad-valid, pad length 1, payload-length-includes-padding,
+and 4-byte alignment. Those fields are now programmed. The kernel builds, but this correction
+has not been tested on hardware. The next investigation must focus on the modem downlink
+status-header/pull-up path and the missing default WAN route/header installation, not repeat
+the already-proven GSI table initialization.
+
+The exact v4.9 memory map also exposed a table-size bug: both hashed and non-hashed filter
+tables are `0x78` bytes (15 entries), while HakiOS initialized only `0x20` bytes (the bitmap
+plus three pointers). The modem's subsequent rule writes could therefore run into the next
+region. Filter initialization now covers all 15 entries. IPA host QMI requests are also dumped
+with their raw TLVs so the next checkpoint can inspect the `0x27` configuration and `0x23`
+filter-rule payload instead of only logging a success response.
+
+The final bounded run confirmed all five table commands and `THE DATA PATH IS UP`, then DPM,
+WDA, WDS bind and IPv4 selection succeeded. The same `pullup_len == stts_hdr_len` assert still
+occurred when WDS started the session, so the filter-table size correction was necessary but
+not sufficient. The captured `0x27` request contains TLVs `0x10=3`, `0x15=6`, `0x16=0x96`,
+`0x17=0x36ee8`, `0x18=7`, `0x19=0`, `0x1a=0x30`, and `0x1b=0x40`; these match the MHI-style
+configuration request handled by `ipa_mhi_handle_ipa_config_req()` in the vendor tree. The
+`0x23` request contains 27 uplink filter rules, which HakiOS still acknowledges without
+installing. Real-device retries are stopped. Resetting the loader made USB disappear, so a
+physical power cycle is required before any further run.
+
+A no-data-session diagnostic (`modem_data_off=1 modem_ipa_table_dump=1`) then captured the
+local IPA tables after the modem installed its rules. The modem populated IPv4/IPv6 route
+indices 3 and 6 with local rule addresses and wrote the endpoint-2 uplink filter pointer, but
+the endpoint-5 downlink filter pointer still aimed at the zero rule. That sends a filter miss
+to route index 0 rather than the AP default WAN route and is consistent with the exception
+path in `ipa_dl_prod_status_excep_proc()`.
+
+The four tables now have separate DDR images (non-hashed filter `0x08`, non-hashed route
+`0x80`, hashed filter `0x100`, hashed route `0x180`). A default endpoint-5 filter rule passes
+to AP route table 8, whose default rule targets WAN consumer endpoint 12 with a raw QMAP
+header. This correction builds but has not been tested because the loader reset made USB
+disappear again.
+
+The next run installed the default filter in both hashed and non-hashed tables and still hit
+the same assert. Removing the hashed copy also did not change it. A table dump then confirmed
+the non-hashed endpoint-5 pointer and route-8 pointer were present. The rule body was moved to
+a 128-byte-aligned address as required by `IPA3_0_HW_TBL_SYSADDR_ALIGNMENT`; that run did not
+print the old assert but the watchdog reset the kernel before WDS started. Because this path
+is not yet understood, default WAN route/filter installation is now opt-in through
+`modem_ipa_default_routes=1` and disabled by default. The safe baseline retains the verified
+v4.9 hardware, table, status, context-DMA, and full filter-table corrections.
+
+The vendor `hdr_tbl_lcl=false` path was then matched by adding `HDR_INIT_SYSTEM` (opcode
+`0x0a`) with the DDR header-table address; the command completes. A TX-only status variant
+(WAN TX exception status enabled, LAN/WAN RX status disabled) still produces the same
+`pullup_len == stts_hdr_len` assert. This rules out the local/system header-table choice and
+RX status enable as the sole cause. Further real-device retries are stopped; the next step is
+binary/source analysis of `ipa_dl_prod_status_excep_proc()` in the modem image.
+
+## 2026-11-29: QMAP, UL-rule and downlink-header corrections
+
+The data path was exercised with controlled kernel-generated probes so configd/en1 DHCP was no
+longer on the critical path. `modem_cell_probe=1` now sends one UDP DNS query to the carrier DNS
+server; it does not use credentials. `modem_ipa_data_trace=1` records the QMAP transmit.
+
+Confirmed corrections:
+
+* Uplink QMAP padding and length now match vendor rmnet: `pad = (4 - length%4)%4`, the QMAP
+  length includes that pad, and the TRE length includes header, payload and pad.
+* `ipa_memory_init()` no longer zeroes the whole local SRAM. Vendor `_ipa_init_sram_v3()` writes
+  canaries only; AP tables/headers/contexts are initialized by immediate commands. The modem-owned
+  area is preserved.
+* The missing vendor `ipa3_init_q6_smem()` step was added: `DMA_SHARED_MEM` clears the modem region
+  `0x2fe8..0x37e8` from a zero DDR page.
+* The system header table now has a real QMAP mux-1 header (`00 01 00 00`) at a separate aligned
+  DDR address. The default WAN route references this header instead of an all-zero header page.
+* QMI filter-rule action encoding on this modem uses `0` for routing. Its IP-family encoding is
+  `0=IPv4`, `1=IPv6` (the public sunfish header has different values). The 27 rules are therefore
+  16 IPv4 and 11 IPv6 rules.
+* `modem_ipa_install_ul=1` translates the QMI equations with the vendor IPAHAL v4.9 algorithm,
+  installs each family in a contiguous DDR rule page with a 256-byte zero prefetch tail, and points
+  endpoint 2's plain filter slots at those tables. A zero-length equation body is valid; after
+  fixing that check, all 27 rules install (16 IPv4, 11 IPv6).
+* `FILTER_INSTALLED_NOTIF (0x24)` is sent after installation. Its mandatory empty TLV `0x03` is
+  present; the modem now answers `result=0,error=0`.
+* `modem_ipa_rp_ddr=1` programs the event-ring RP update word required by the mars device tree.
+* WDS `GET_PACKET_STATISTICS (0x24)` was added as a diagnostic. It reports modem TX/RX packet and
+  byte counters, which distinguishes “modem never saw the packet” from “AP never received it”.
+* The ineffective full-GSI cleanup, global default-pipe override, endpoint-enable write and forced
+  `IP_PACKET_INIT` loopback experiments were removed. The last one caused an SMMU fault and a modem
+  IRQ assert; it is not a valid workaround.
+
+Observed results:
+
+* ICMP to the carrier gateway reproducibly triggers
+  `ipa_util.c:2194: read_ptr >= circ_buf_ptr->mem_start_ptr` in the modem. UDP DNS does not trigger
+  that assert.
+* WDS statistics prove the UDP path in both directions at the modem:
+  `TX 1 packets/57 bytes, RX 1 packets/89 bytes` (`logs/081917-run.log`,
+  `logs/090958-run.log`, `logs/101932-run.log`). The 89-byte RX packet is the DNS response.
+* AP-side `modem_rx` remains zero and RX event-ring WP stays at its initial base. Therefore the
+  downlink packet is lost between the modem's IP stack and GSI channel 12; it is not a DNS-server
+  or configd problem.
+* Disabling RX aggregation, enabling DDR event RP, reinstalling default WAN filter/route after
+  session up, and overriding the global default pipe did not advance the RX WP.
+* Long boot-argument lists were found to truncate the trailing `soc_mpss_size=0x10000000`, causing
+  unrelated step-2 “segment 13 outside DSP memory” failures. Keep test argument lists short enough
+  to preserve the appended SoC arguments.
+
+Current assessment: control plane, modem startup and IPv4 UDP uplink are stable, and the modem
+produces the downlink response. The remaining blocker is the IPA route/endpoint handoff to AP WAN
+consumer endpoint 12. Do not repeat loader-to-loader data tests without an Android power reset, and
+do not treat `THE DATA PATH IS UP` as proof of traffic.
+
+## 2026-11-29: default-route pointer correction
+
+Local SRAM rule pointers are not absolute SRAM offsets. IPAHAL encodes a local pointer as
+`(offset / 8) * 128 + 1`, and the v4.9 filter/route consumers add their table base again when
+resolving the rule body. For example, IPv4 route pointer `0x2ef01` resolves relative offset
+`0x2ef0` plus IPv4 route base `0x508`, giving SRAM rule address `0x33f8`. The dump addresses were
+corrected accordingly; that rule is route index 3 and targets endpoint 12.
+
+The post-session dump also showed that the modem replaced endpoint 5's non-hash filter pointer
+with an exception rule while leaving its hash pointer aimed at the modem hash table. The opt-in
+`modem_ipa_default_routes=1` reassert now sets endpoint 5's IPv4/IPv6 hash pointers to the zero
+rule, its non-hash pointers to the AP default filter at `table.phys + 0x280`, and AP route index 8
+at SRAM `0x548`/`0x648` to `table.phys + 0x200`, then flushes the hash caches. The reassertion is
+confirmed in `logs/093040-run.log` and `logs/112027-run.log`; it was not an early-return problem
+after the missing `ml_io_map()` was added.
+
+IPA v4.9 consumer HOLB initialization now follows the vendor sequence: timer write followed by two
+`HOL_BLOCK_EN` writes. This did not by itself advance RX WP. DDR event-ring RP programming also
+remains opt-in for the device-tree property and did not by itself advance RX WP.
+
+The next isolated check is the combination that has not yet been tested: a successful post-session
+default-route reassert with normal RX aggregation enabled. Previous effective reassert runs also
+set `modem_ipa_no_aggr=1`; a lone 89-byte DNS response may then remain buffered instead of closing
+a receive TRE. The check must show either RX WP movement or a concrete endpoint/GSI error before
+any further register experiments are justified.
+
+`logs/113153-run.log` confirms the diagnostic path end to end: `ready 1 defaults 1`, SRAM mapping at
+`0xfffffff5461e4000`, all six pointer writes, and the success log. The same run still reports
+modem `TX 1/57, RX 1/89`, AP `from it 0`, and RX WP unchanged at `0x3d750000`. This rules out an
+early return or missing boot argument as the cause.
+
+`logs/113949-run.log` repeats the same result with normal RX aggregation enabled. Aggregation is
+therefore not the leading cause.
+
+## 2026-11-29: event WP and default-equation corrections
+
+A vendor-source audit found one concrete rule-format bug and one register-naming false lead:
+
+* GSI event context registers 4/5 are the pointer the vendor interrupt handler uses as the available
+  event position; registers 6/7 are the consumer doorbell position. HakiOS already read register 4
+  correctly. The audit's initial claim that this was a WP/RP bug was rejected after checking
+  `gsi_handle_ieob()` and `gsi_read_event_ring_rp_reg()`. Diagnostics now label the two values
+  explicitly as `RX event` and `DB` instead of `WP` and `RP`.
+* The default filter/route headers used `en_rule=0x3ff` but supplied no equation body. Vendor
+  `ipa_fltrt_generate_hw_rule_bdy()` represents an attribute-free rule as `OFFSET_MEQ32_0`
+  (`en_rule=0x20`) with a zero offset, mask and value. The default downlink filter, default WAN
+  route and UL fallback now contain the required 16-byte zero body after their 8-byte headers.
+
+The WAN consumer also now programs `ENDP_INIT_HDR_METADATA=1`; without it the generated QMAP header
+could carry mux 0 even though the session uses mux 1. `modem_ipa_rx_dump=1` adds endpoint-12, GSI
+channel/event context, TRE and first-buffer diagnostics after the WDS statistics response.
+
+`logs/115229-run.log` shows the next concrete failure mode. The default-rule reassert executed and
+read back the expected system pointers, but by the packet-statistics dump endpoint 5's non-hash
+filter pointers had been replaced with modem-local pointers again. Endpoint 12 had also been
+reprogrammed: HakiOS's setup values (`hdr=0x2800c4`, `ext=0xb`, `aggr=0x805191`, `status=0`) became
+`hdr=0`, `ext=0x800`, `aggr=0xc0a1d1`, `status=0x19`. Both RX buffers remained zero and the event
+position stayed at the ring base.
+
+The opt-in reassert now restores endpoint 12's configuration as well as the filter/route pointers.
+It runs once on session UP and again immediately before the delayed DNS probe, after the modem has
+had time to finish its asynchronous IPA configuration.
+
+The first live endpoint-reconfiguration attempt (`logs/120138-run.log`) asserted before the probe:
+`ipa_dl_prod_status_proc: Unsupported Status opcode received 0x0`. The preceding run had the same
+default rules but did not rewrite endpoint 12 and did not assert. A stop/start-wrapped retry
+(`logs/121420-run.log`) produced the identical assert even though channel 12 stopped and started
+successfully, so running-state reconfiguration is ruled out. Rewriting endpoint 12 itself is the
+common factor and is disabled again.
+
+The next isolated check is pointers-only: keep the second reassert immediately before the DNS
+probe, but do not write any endpoint registers. This tests whether the modem's later overwrite of
+endpoint 5's filter pointers was the remaining blocker while leaving the modem's endpoint-12
+configuration untouched.
+
+`logs/122303-run.log` shows the pointers-only reassert executed twice, including immediately before
+the probe, and did not assert. RX still remained zero with the modem's endpoint-12 configuration,
+so pointer overwrite is not the remaining blocker.
+
+Public upstream Linux IPA sources were then used to narrow the endpoint fix. `ipa_endpoint.c`
+programs header, header-ext, metadata mask, mode, aggregation, HOLB, deaggregation, resource group,
+sequence and status in a defined order; its v4.9 data marks AP modem RX as QMAP, aggregated,
+close-on-EOF, with status disabled. Its status opcode enum starts at 1, confirming that opcode 0 is
+an invalid/zero status header. The current reassert therefore writes only the five missing WAN RX
+fields (`HDR`, `HDR_EXT`, metadata mask, QMAP mux metadata and `STATUS=0`) and leaves the modem's
+valid aggregation configuration untouched. The first minimal test (`logs/124357-run.log`) still
+produced the opcode-0 assert. The modem's endpoint-12 value `status=0x19` means status enabled and
+status endpoint 12 on an input pipe. A status-first retry (`logs/125416-run.log`) also asserted.
+A closer vendor-source comparison then found that `ipa3_assign_policy()` explicitly sets
+`status_en=true` for `APPS_WAN_CONS`; the upstream v4.9 data is not identical to this vendor driver.
+Every asserting variant wrote `STATUS=0`, while the pointers-only variant left the modem's `0x19`
+value untouched and did not assert. The reassert now leaves `ENDP_STATUS` completely untouched and
+writes only the four QMAP header/metadata fields.
+
+## 2026-11-29: WAN consumer endpoint mapping correction
+
+Offline modem-ELF and vendor-table analysis found the principal mapping error. The exact SM8350
+IPA v4.9 table in `lineage-ipa_utils.c` maps:
+
+* `IPA_CLIENT_APPS_WAN_CONS` to IPA endpoint **20**, GSI channel **12**, TLV 9.
+* `IPA_CLIENT_Q6_LAN_CONS` to IPA endpoint **12**, GSI channel **3**, TLV 9.
+
+HakiOS had GSI channel 12 correct but used IPA endpoint 12. That meant it programmed and later
+reconfigured the modem's Q6 LAN consumer, not the AP WAN consumer. This explains all three key
+observations: the modem asynchronously restored endpoint 12, any endpoint-12 rewrite eventually
+produced a zero status opcode assert, and pointers-only runs were stable but could never deliver to
+an unconfigured AP endpoint 20.
+
+The WAN RX channel now uses endpoint 20, the default route targets endpoint 20, and diagnostics
+report the endpoint dynamically. Endpoint 12 is no longer written. The QMI endpoint advertisement
+also now reports endpoint 20 to the modem.
+
+## 2026-11-29: cellular UDP downlink verified
+
+`logs/131514-run.log` is the first complete AP-side cellular receive:
+
+* Endpoint 20 is programmed with the expected QMAP configuration (`hdr=0x2800c4`, `ext=0xb`,
+  metadata mask `0xff000000`, aggregation `0x805191`).
+* The default route targets endpoint 20 and the filter/route pointers read back correctly.
+* The DNS probe is sent at `150.849914`; `DNS probe REPLY received` appears at `150.894246`.
+* WDS reports `TX 1 packets/57 bytes, RX 1 packets/89 bytes`.
+* AP reports `from it 1 (93 bytes)`: 4-byte QMAP header plus the 89-byte IPv4 DNS response.
+* The first RX buffer begins `00 01 00 59 45 48 ...`, confirming mux 1 and an IPv4 header.
+* The modem shuts down normally with no IPA assert.
+
+This verifies real bidirectional cellular UDP traffic. `logs/132512-run.log` repeats the test without
+`modem_ipa_default_routes=1`; the default is now enabled, DNS returns in about 63 ms, and no IPA
+assert occurs. The next integration step is configd/DHCP on en1, followed by voice.
+
+## 2026-11-29: Darwin user-space networking verified
+
+The kernel link state now updates `IFF_RUNNING`, and the interface ioctl implements
+`SIOCGIFFLAGS`. The default `rc.jobs` runs `net_test cell`, which recognizes both `modem=1` and
+`modem_step=...`, waits for en1 to become active, asks configd's IPConfiguration plugin for DHCP,
+waits for an address, and resolves `example.com`.
+
+`logs/143824-run.log` verifies the full path without a kernel DNS probe:
+
+* en1 becomes active after 17.6 seconds and `net_test` asks for DHCP.
+* The kernel answers DHCP discover with an offer and request with an acknowledgement:
+  `10.13.11.200/255.255.255.0`, router `10.13.11.1`, carrier DNS servers, MTU 1500.
+* User-space processes then issue DNS queries for `example.com`, Apple services and other hosts.
+* TCP connections from trustd/geod and other daemons reach `ESTABLISHED`; Wi-Fi is not enabled in
+  this run, so this traffic uses en1.
+* The modem shuts down normally with no IPA assert.
+
+Cellular data is now usable from Darwin user space. Voice/VoLTE/VoNR is the next functional stage.
+
+### Carrier scope
+
+The kernel data path is operator-neutral: NAS, UIM, WDS, IPA and QMAP do not contain a
+carrier-specific APN or endpoint mapping. The staged MCFG image includes configs for CMCC, CU,
+CT, CBN and many international operators. Only China Mobile (`MCC 460 / MNC 07`) has been
+verified on real hardware for DHCP, DNS and TCP. Other carriers are expected to work for data
+when their APN/MBN is selected, but that is not yet a verified "all-network" claim.
+
+Voice is a separate bar: VoLTE/VoNR, SMS, emergency calling, carrier provisioning and media
+routing must each be validated per carrier. The current implementation target is single-SIM,
+single-carrier VoLTE on CMCC first; multi-carrier voice and emergency calling are not yet
+supported or proven.
+
+## 2026-11-29: Voice/IMS QMI discovery client and stability boundary
+
+A read-only `hakios.voice.c` client was added for QMI Voice `0x09`, IMSA `0x21` and IMS `0x12`.
+It opens one QRTR port per service, requests supported messages/config/all-call-info and IMS
+registration/services status, and prints response TLVs. It does not register calls, dial, answer,
+end, or change IMS settings.
+
+The client is opt-in through `modem_voice=1`. Complete logs show the QRTR registry already contains
+Voice `0x09` (version 2, instance 0, usually node 0 port 60), IMSA `0x21` (version 1, instance 0,
+port 84) and IMS `0x12` (version 1, instance 0, port 86); the earlier “service absent” conclusion
+was wrong. The shared-port lookup uses instance 0 and therefore matches these services. The first
+poll can run before asynchronous service callbacks, while the next poll is scheduled ten seconds
+later but `step_nas` exits after 7.2 seconds, so no status request may be sent. Startup prints can
+also be lost to the rolling kernel-log window.
+
+Making the client unconditional produced `logs/154915-run.log`:
+`ipa_hal.c:7646:IPA Assert: status == GSI_STATUS_SUCCESS failed`. A call-chain review now shows the
+Voice `0x001e/0x002f/0x0041`, IMSA `0x0020/0x0021` and IMS `0x0090` requests are independent
+control-plane queries: they travel QRTR/GLINK to the modem and have no HakiOS path to
+`ipa_hal_gsi_ch_init`. The assertion is a later modem-side IPA/GSI channel setup failure reported
+through SMP2P item 421. Older logs show CHID 1/EPID 6 allocation errors, but no retained log proves
+a Voice request triggered the failure. Unfiltered active status requests remain disabled; only the
+filtered single-message checkpoints below are enabled.
+
+`modem_qmi_trace=1` records only service, direction, transaction, message ID and result/error for
+Voice, IMSA, IMS and IPA QMI datagrams; TLV payloads are not logged. On an SMP2P fatal indication,
+`hakios_ipa_crash_latch()` records AP-side GSI status, error log and channel/event-ring contexts
+without clearing the error. These are diagnostics only; they do not enable call control.
+
+`adsp_apr_trace=1` records APR direction, service/domain/port, opcode, token and payload length,
+without logging payload contents. The current port has QMI call control but no IMS/RTP media path;
+the shortest route is to reuse the modem/ADSP CVS/CVP/MVM voice session and then bridge its PCM to
+the speaker/microphone routes. The next hardware checkpoint should correlate All Call Status with
+those APR services before adding any voice mixer writes.
+
+On 2026-11-30, `logs/005524-run.log` proved the full discovery checkpoint with
+`modem_no_nav=1`: RMTFS shared, IPA initialized, en1 received DHCP, NAS registered, and all three
+Voice/IMSA/IMS services appeared. `logs/010353-run.log` then restricted active requests to
+`modem_voice_service=0x09 modem_voice_message=0x1e`; Voice Supported Messages repeatedly returned
+`result 0 error 0`, no IMSA/IMS query was sent, data remained healthy and no IPA assert occurred.
+`logs/014049-run.log` repeated the same filtered test for Voice All Call Info `0x002f`, and
+`logs/014716-run.log` for Voice Config `0x0041`; both again produced only successful responses,
+healthy data and no assert. The earlier GSI assert is therefore not reproduced by these Voice
+queries. The first filtered IMSA Registration Status `0x0020` checkpoint then hung the kernel;
+the watchdog returned Android, but no new run log was produced. After readiness gating, one-shot
+filtering and pre-send snapshots, `logs/022949-run.log` returned `result 1 error 70`
+(`InvalidOperation`) with normal GSI state, and `logs/023736-run.log` did the same for IMSA
+Services Status `0x0021`. Neither safe query hung or asserted. A subsequent one-shot IMS Services
+Enabled `0x0090` query hung the kernel; the watchdog returned Android, but no new run log was
+produced. IMS queries remain disabled pending initialization analysis. A one-shot IMS Bind
+`0x0098` checkpoint (`logs/030639-run.log`) then returned `result 0 error 0` after MCFG and data
+readiness, with normal GSI and without sending `0x0090`. A fresh boot then ran Bind first and sent
+one `0x0090` only after Bind succeeded (`logs/031310-run.log`): the query returned `result 0 error 0`
+and IMS service-enable TLVs, with healthy data and no assert.
+
+`modem_ims_pdn=1` opens an isolated second WDS client on QMAP mux 2, reuses the proven DPM/WDA
+embedded-port mapping, requests 3GPP Profile 2 without overriding its stored APN or PDP family,
+and retrieves the assigned address and P-CSCF. It never calls `hakios_cell_session()` and mux 2 is excluded from en1, so the working
+default data session is unchanged. Readiness is exposed as `kern.hakios.cellular_ims_ready` with
+`cellular_ims_ip`, `cellular_ims_pcscf` and `cellular_ims_family`; IMS Bind/settings queries wait
+for this PDN when the option is enabled. The option is default-off and establishes PDN/P-CSCF
+only, not SIP registration or q6voice media.
+
+Public references confirm the wire contract: Voice indication register `0x0003` (call events TLV
+`0x13`), supported messages `0x001e`, all-call-info `0x002f`, config `0x0041`, dial/end/answer
+`0x0020/0x0021/0x0022`; IMSA registration/services status `0x0020/0x0021` and indication register
+`0x0022`; IMS enabled-setting get/set `0x0090/0x008f`. The staged CMCC `Volte_OpenMkt` MCFG was
+parsed offline: `IMS_enable=1`, `ims_operation_mode=2`, `voice_domain_pref=3`, and Profile2 is
+APN `ims` with IPv4v6 (`pdp_type=3`). Carrier configuration is therefore not the leading blocker.
+
+The client now uses one shared QRTR port, discovery-only by default, and a persistent NAS-thread
+poll. `modem_voice_status=1` enables one in-flight status request per service with timeout;
+`modem_voice_service=0x09|0x12|0x21` restricts it to one service and
+`modem_voice_message=0x....` restricts the message ID. A message filter without a service filter
+is rejected. IMSA and IMS requests wait for NAS registration, default WDS data, IPA readiness
+and an observed MCFG read. Explicit message-filtered queries are one-shot. IMS `0x0090` is blocked
+until a one-shot IMS Bind `0x0098` (`TLV 0x01`, `uint32 0`) returns success; selecting message
+`0x98` tests Bind only and never sends `0x0090`. IMSA/IMS explicit queries take a pre-send
+SMP2P/GSI snapshot.
+The old three-port, burst-request design is removed. `modem_voice_control=1` separately enables the
+call-control API: it registers call notifications, encodes Dial `0x0020`, End `0x0021` and Answer
+`0x0022`, and exposes the first reported call ID/state from All Call Status `0x002e`. The control
+gate defaults off and no production caller places calls. For a bounded diagnostic, root can write
+`kern.hakios.voice_dial`, `kern.hakios.voice_answer` or `kern.hakios.voice_end`; all three still
+require `modem_voice_control=1`, and `kern.hakios.voice_last_result` reports the last errno.
+QRTR callbacks and the persistent worker
+share a lock around service state, pending requests and close/send races. `tools/voice-test/run.sh`
+exercises delayed discovery, shared-port demultiplexing, timeout, malformed input, discovery-only
+mode, the control gate, indication registration, call-info parsing, exact dial/answer/end bytes and
+one-in-flight requests under ASan/UBSan; it passes. The public QcomBaseband bridge was also reviewed:
+it implements QMUX/QRTR, IPA data and SIM/eSIM paths, but no QMI Voice/IMSA/IMS call-control
+implementation.
+
+## 2026-11-30: active MCFG and the stored IMS profile
+
+The read-only PDC checkpoint in `logs/044546-run.log` proved that the modem itself selected
+`Volte_OpenMkt-Commercial-CMCC`, version `0xa01201e`, size 76368. This rules out a wrong staged or
+selected MCFG as the explanation for IMS activation failure.
+
+The remaining bearer failures are specific: profile-driven Start Network failed; 3GPP Profile 2
+with profile-driven family reported internal reason 208 (PDN IPv4 call disallowed); explicit
+IPv6 reported reason 1 (prefix unavailable), then reason 211 (IPv6 throttled). Before another
+Start Network attempt, `modem_wds_profile_query=1` now opens a separate read-only WDS QRTR client after NAS
+registration, waits two seconds for the serving state to settle, and sends Get Profile Settings `0x002b` for profile type 0, index 2; if that read is refused it
+retries once as EPC profile type 2. `modem_wds_profile_query=2` instead sends the same read-only
+request through the already-bound default WDS client, for vendors that ignore an unbound profile
+client. It does not create, modify or delete a profile, bind a mux, or start a bearer. The response
+name, APN and PDP type
+are logged and exposed through `kern.hakios.cellular_ims_profile_name`, `_apn`, `_pdp_type`,
+`_result` and `_error`. `logs/055939-run.log` returned `result=0/error=0` for 3GPP Profile 2:
+APN `ims`, PDP type 3 (IPv4v6), APN type mask 2 (IMS). The local profile therefore exists and is
+correctly provisioned. `logs/061228-run.log` then activated with Profile 2 only: mux 2 bound
+successfully, but Start Network returned `result=1/error=14`, call-end 1, verbose type 2 reason
+208 (`PDN IPv4 call disallowed`). The driver now stops after that refusal instead of sending the
+same request every six seconds. Combined with the earlier IPv6 prefix-unavailable/throttled
+results, the remaining blocker is the modem/carrier's IMS address-family provisioning, not the
+local APN/profile or QMAP transport. `modem_ims_family=6` is a default-off, single-shot IPv6
+diagnostic; a failed Set Family or Start Network is not retried. `logs/062211-run.log` accepted
+Set IP Family 6, then returned verbose type 9 reason 1 (IPv6 prefix unavailable) after the
+cooldown. This rules out throttling as the explanation and ends the current bearer experiments.
+
+### CU/CT offline carrier configuration
+
+The staged `modem-mcfg.apfs` contains both China Unicom and China Telecom variants. Parsing the
+MBNs read-only shows:
+
+| carrier | MCFG variant | IMS enable / mode / voice domain | default APN | IMS profile |
+|---|---|---|---|---|
+| CU | `Commercial/OpenMkt` | `0` / absent / absent | `3GNET` | `ims`, Profile 4, IPv4v6 |
+| CU | `Commercial/VoLTE` | `1` / `2` / `3` | `3GNET` | `ims`, Profile 4, IPv4v6 |
+| CT | `Commercial/VoLTE_OpenMkt` | `1` / `2` / `3` | `ctnet` | `ims`, Profile 2, IPv4v6 |
+| CT | `Commercial/hVoLTE_OpenMkt` | `1` / `2` / `3` | `ctnet` | `ims`, Profile 2, IPv4v6 |
+
+`modem_ims_profile` now selects the IMS profile index; it defaults to 2 for CMCC/CT and must be
+4 for CU. The modem-selected PDC MCFG must still be the VoLTE-enabled CU variant, not OpenMkt.
+These are offline configuration facts only: actual CU/CT registration, APN authorization, DHCP,
+DNS and VoLTE remain unverified until the corresponding SIM is inserted.
+
+### Offline voice-media readiness
+
+The APR transport already carries CORE, AFE, VSM, VPM, ASM, ADM, MVM, CVS and CVP service
+traffic, and `hakios_adsp_apr()` provides bounded request/response plus two event handlers. The
+existing playback and microphone drivers demonstrate AFE/ADM/ASM shared-memory streams, but their
+port IDs and codec setup are explicitly redwood-specific; they are not yet a mars voice route.
+The remaining voice-media layers are: CVS/CVP/MVM session opcodes and state, q6voice shared-memory
+buffers, a PCM bridge between those buffers and mars speaker/microphone paths, and a call client.
+The vendor policy confirms the AP-facing contract: `voice_tx` and `voice_rx` are PCM 16-bit streams
+at 8/16/48 kHz, routed between `Telephony Tx` and `Telephony Rx`. On the shima QRD route,
+`voicemmode1-call` enables `WSA_CDC_DMA_RX_0_Voice Mixer VoiceMMode1` for speaker downlink and
+`VoiceMMode1_Tx Mixer TX_CDC_DMA_TX_3_MMode1` for microphone uplink; the handset variant uses
+`RX_CDC_DMA_RX_0` instead of WSA. The existing HakiOS microphone driver already targets
+`TX_CDC_DMA_TX_3` (AFE port `0xb037`), but its codec setup is documented as redwood-specific and
+must be revalidated on mars. The existing playback driver targets `PRI_TDM_RX_0` (`0x9000`), not
+the mars WSA speaker path. No voice mixer or codec writes should be enabled until the IMS
+bearer/P-CSCF gate is resolved and the mars AFE port/topology is confirmed.
+
+Public q6voice source confirms the passive VoLTE control sequence: MVM service 9, CVS service 10
+and CVP service 11 on ADSP domain 4; VoLTE session index 2; session name `default volte voice`.
+The ordered opcodes are MVM version-get `0x00011378`, passive MVM create `0x000110FF`, passive
+CVS create `0x00011140`, MVM dual-control `0x00011327`, CVP create V2/V3 `0x000112BF`/`0x00013169`,
+optional CVP set-device/topology/calibration, CVP enable `0x000100C6`, MVM attach-vocproc
+`0x0001123E`, and MVM start-voice `0x00011190`. Teardown is stop-voice `0x00011192`, detach
+`0x0001123F`, deregister calibration, then destroy-session `0x0001003C`. Passive VoLTE uses no
+AP-to-DSP packet buffers; the two 4096-byte decoder/encoder buffers belong to full-control VoIP,
+not this path.
+
+`drivers/audio/hakios.q6voice.h` now contains bounded, host-tested payload builders for the
+passive session name, dual-control flag, CVP create/set-device, vocproc attach and device
+calibration registration. `hakios_apr_answer` now carries the responding DSP service/port so a
+create-session response can supply its handle. Public lahaina headers identify WSA speaker RX
+`0xB000`, handset RX `0xB030` and microphone TX `0xB037`; default topologies are TX none
+`0x10F70` and RX default `0x10F77`. The mars speaker/handset ACDB files contain
+`TX_DM_FLUENCE` (`0x10F72`) values, so the TX topology may be calibration-selected rather than
+NONE. The mars CVD version and final ACDB-selected topologies/calibration remain unverified and
+are deliberately not guessed or sent.
+
+## 2026-12-01: CT IPA filter-header correction and the remaining data boundary
+
+The first forced-install run (`logs/060944-run.log`) ended with
+`ipa_ipfltr.c:1735: IPA Assert: pkt_hdr != NULL failed`. The IPA 3.0 header in
+`hakios_ipa_install_ul_rules()` had four concrete encoding errors: priority started at the wrong
+value and was shifted at bit 27 instead of bit 32; reserved bit 58 was set instead of
+`retain_hdr` at bit 26; and the fallback rule reused priority zero. These are corrected. Rule
+priority now starts at zero and increments, the fallback uses the installed-rule count, and
+reserved bits remain clear. The QMI family/action mapping is unchanged because this modem uses
+zero-based `0=IPv4, 1=IPv6, action 0=routing`, as already established by the captured 27 rules.
+
+`logs/184747-run.log` reran the same CT command with the corrected kernel. All 27 rules installed
+(16 IPv4, 11 IPv6), the modem registered with four bars, DHCP completed and eight DNS probes were
+sent. There was no IPA assert and no modem fatal indication. WDS still reported TX 0/RX 0, AP
+IPA reported 42 packets to the modem and zero from it, and no DNS reply arrived. The header fix
+therefore removes the modem crash but does not complete the data path.
+
+The 2026-11-29 CMCC success logs provide the next discriminator. `logs/131514-run.log` and
+`logs/143824-run.log` used the modem's 27 rules without installing the AP copies and had a nonzero
+DDR event-ring pointer. `logs/081332-run.log` also left the modem rules untouched but had
+`DDR RP 0` and likewise produced WDS TX 0/RX 0. The next bounded CT checkpoint is therefore
+modem-owned rules plus `modem_ipa_rp_ddr=1`, with `modem_ipa_rx_dump=1` for RX evidence. A zero
+WDS count means the packet has not reached the modem data stack; it must not be described as a
+carrier downlink failure.
+
+`logs/185743-run.log` completed that checkpoint. The DDR ring pointer was nonzero, the modem's
+rules were left untouched, RX buffers were empty and there was no assert, but WDS still reported
+TX 0/RX 0 after eight DNS probes. The run also showed CT moving from NR (`radio 12`) to LTE
+(`radio 8`) only after the original probe series had ended. The probe limit is now 24, with WDS
+statistics refreshed after attempts 8, 16 and 24, so the next run can test the LTE serving state
+without changing IPA rules or carrier configuration. The rebuilt kernel is 16,162,600 bytes,
+SHA-256 `32c0810d6a53bae39ff5fb3fcaef8a93c8fcf56443cc98cb785f1e86f999cd85`.
+
+`logs/190753-run.log` covered 24 probes. CT was on LTE (`radio 8`) from about 191 seconds, and WDS
+still reported TX 0/RX 0 at attempts 8, 16 and 24. There was no DNS reply or assert. The AP RX
+buffers did contain three IPv6 Router Advertisements (`from it 3 / 300 bytes`), so the modem-to-AP
+IPA path is not completely dead. The next checkpoint keeps modem-owned rules and DDR RP but sets
+`modem_ipa_default_routes=0`, testing whether the per-probe endpoint-5 default filter/route rewrite
+is what prevents IPv4 uplink from reaching WDS.
+
+`logs/191726-run.log` confirmed `defaults 0`, but WDS still reported TX 0/RX 0 at attempts 8, 16
+and 24. There was no DNS reply or assert, while the AP queued 132 packets without drops. This rules
+out the default filter/route rewrite as the primary IPv4 uplink blocker. The next checkpoint used
+read-only `modem_ipa_tx_dump=1` to distinguish a GSI completion stall from IPA dropping the packet.
+
+`logs/192641-run.log` settled that distinction. The final snapshot was `next 134 done 133 events 141
+outstanding 1`; repeated CH2 completion events had `type 34 chid 2 code 2`, `GSI 0x1 error 0`, and the AP
+queued 134 packets with no drops. WDS remained TX 0/RX 0, with no DNS reply or IPA assert. GSI transport
+is therefore not the blocker: packets complete and are still not seen by the modem WDS stack. The next
+checkpoint uses the existing `modem_ipa_table_dump=1` and compares CT's IPv4/IPv6 filter pointers and
+route destinations against the working CU dump in `logs/115229-run.log`. The boundary is now IPA
+filter/route/QMAP processing or modem-facing delivery, not a stalled TX ring. Android recovery was
+verified with adb `device` and `sys.boot_completed=1`.
+
+`logs/194008-run.log` captured that table with `modem_ipa_default_routes=0` and no AP UL-rule
+installation. WDS remained TX 0/RX 0, AP queued 150 packets without drops, and the TX ring completed
+normally (`next 86 done 86 events 94 outstanding 0`). Mainline `ipa_table.c` confirms that before
+IPA v5.0, bitmap bit X+1 represents endpoint X, so HakiOS bitmap `0x248` orders the compact slots as
+endpoints 2, 5 and 8. The first IPv4 hashed and non-hashed slots are therefore endpoint 2, not
+endpoint 5: CT has `+298 = 0x809e3200` (DDR modem rule) and `+318 = 0x0002d001` (local modem rule),
+rather than the AP zero/default pointers written by initialization and by the successful CU reassert
+path. CT's `+3480`/`+34a0` exception-route regions are zero. The raw route-index-0 value is
+`+508 = 0x1f6384000`; it was initially mislabeled as the AP zero rule, but its DDR-pointer-like encoding
+requires explicit decoding before comparing it with the CU rule `0x0002ae81`. The next isolated checkpoint sets
+`modem_ipa_default_routes=1`, leaves `modem_ipa_install_ul` absent, keeps the modem-owned rules and
+dumps the tables again. Expected readback is `+298=table.phys`, `+318=table.phys+0x280` and
+`+548=table.phys+0x200`; WDS TX becoming nonzero would identify endpoint-2 filter state as the root
+cause. Android recovery for `194008` was verified with adb `device` and `sys.boot_completed=1`.
+
+
+## 2026-12-01 20:00: exact endpoint-2 pointer restoration did not restore CT data
+
+`logs/195145-run.log` used `modem_ipa_default_routes=1`, left `modem_ipa_install_ul` absent, and kept
+the modem-owned rules. Readback confirmed the intended pointers exactly: `+298 = table.phys`,
+`+318 = table.phys + 0x280`, `+548 = table.phys + 0x200`. Nevertheless WDS remained TX 0/RX 0 at
+attempts 8, 16 and 24, with no DNS reply or IPA assert. The TX ring remained healthy (`next 133 done
+132 events 140 outstanding 1`, `GSI 0x1 error 0`), and the AP queued 133 packets without drops. Exact
+endpoint-2 pointer replacement therefore does not fix CT IPv4 uplink and is rejected as the root
+cause.
+
+The same run corrected the earlier route-index-0 interpretation: `+508 = table.phys` only after the
+AP rewrite. The untouched `194008` value `0x1f6384000` is not proven to be AP zero and must not be used
+as a CT/CU discriminator until the system/local pointer encoding is confirmed. The remaining data
+boundary is actual filter/route rule content and semantics, QMAP mux selection, or modem-facing
+delivery after successful GSI completion. Android recovery was verified with adb `device` and
+`sys.boot_completed=1`.
+
+
+## 2026-12-01 20:12: native-rule readback is inconclusive until pointer decoding is known
+
+`logs/200554-run.log` kept `modem_ipa_default_routes=0` and added a targeted read at local offset
+`0x2d00`, derived from the endpoint-2 non-hashed pointer `0x0002d001`. WDS remained TX 0/RX 0 after
+24 probes, with 161 AP packets queued and no drops. The bytes at `0x2d00` do not form a valid IPA 3.0
+rule header (the first qword is `0x9ddb31fa3333d4cc`, including nonzero reserved high bits), so this
+readback does not prove that the modem rule is corrupt. Public SM8350 HAL source now confirms the encoding: local offset `0x2d00` is encoded as
+`(offset << 4) | 1 = 0x2d001`; system addresses are unchanged 128-byte-aligned physical addresses
+with bit 0 clear. The address was therefore correct, and the non-header contents remain unexplained. The raw pointer is stable across CT runs, and the old `0x2ff0`
+dump was not the rule address. Do not draw route/priority conclusions from these bytes. The same HAL source confirms IPA 3.0
+route `retain_hdr` is bit 47 (not bit 26); `hakios.ipa.c` has been corrected accordingly, although the
+fallback-only checkpoint does not use that default route. Android recovery was verified with adb
+`device` and `sys.boot_completed=1`.
+
+
+The next bounded checkpoint enables `modem_ipa_install_ul=1` plus `modem_ipa_ul_fallback=1`. It
+installs only one match-all filter per family, using the first QMI route index for each family (CT
+IPv4 route 3, IPv6 route 1), and leaves the modem route rules untouched. If WDS TX becomes nonzero,
+the native/AP rule equations are the blocker; if it remains zero, route/QMAP/modem-facing delivery
+is the next boundary.
+
+### Fallback rule-ID correction before the next checkpoint
+
+SM8350 `ipahal_fltrt_i.h` / `ipahal_fltrt.c` confirm that the 24-byte default equation is a valid
+match-all rule (`en_rule=0x20`, zero mask/value), but `rule_id=0x3ff` is the reserved filter-miss ID.
+The fallback-only build running at this point used that reserved ID, so a TX=0 result cannot reject
+the match-all hypothesis. The fallback and AP default-downlink filter have been corrected to normal
+`rule_id=1`; the next run must use the rebuilt kernel.
+
+Corrected fallback kernel: SHA-256 `5d4fdafe9ad43b04e712df0e950b805e5ec713b472839b44e1089eb0664f167c`.
+
+The same assertion also rejects `rule_id=0x3ff` for IPA 3.0 route rules; the AP default route now uses
+`rule_id=1` as well. Thus the final corrected kernel includes both filter and route ID fixes.
+
+Final corrected fallback kernel (filter and route IDs): SHA-256
+`e952a934624bbf8aaf71f4bd8c0039f65fb78238a6a960d5a1202e614e31aaff`; this supersedes `5d4fdafe...`.
+
+
+## 2026-12-01 20:28: fallback-only run did not install any AP rules
+
+`logs/202232-run.log` used the fallback-only spec, but contains no `UL rule`, no
+`uplink rules installed ... fallback-only`, no `FILTER_INSTALLED_NOTIF`, and no changed `+310`/`+410`
+pointers. The AP tables remained modem-owned (`+318=0x0002d001`). WDS was TX 0/RX 0 after 24 probes,
+but this is not a match-all negative result: the installation path did not execute. Android recovery
+was verified with adb `device` and `sys.boot_completed=1`. The next kernel logs whether the boot option
+was parsed, whether the IPA QMI host port opened, each host request, and the install function's
+ready/count/fallback state before retrying.
+
+The diagnostic kernel was rebuilt at 20:30:05 +0800 (16,162,600 bytes), SHA-256
+`cf95c5da6b62685f07b270f7d4763e85a089e815dc23073c22cdbb95bc867a36`. It supersedes the prior kernel.
+
+
+## 2026-12-01 20:39: CT IPv4 data passes, then the modem's IPA asserts
+
+`logs/203404-run.log` used the fallback-only spec and the diagnostic kernel. The AP side now has real
+IPv4 end-to-end evidence: 17 TCP sockets reached `ESTABLISHED` from `100.176.220.75` over `en1`
+(CT, MCC 460 / MNC 11), with nonzero RTTs; `net: en1 so far` reports 1590 frames sent (128,024 bytes)
+and 4509 received (6,029,671 bytes). This is the first CT IPv4 success, so the match-all fallback
+hypothesis is confirmed for forwarding.
+
+The modem then crashed at 208.9 s, about 5 s after TCP traffic began:
+
+```text
+mpss: link: THE MODEM SAYS IT HAS GIVEN UP ("slave-kernel" = 0x107)
+ipa: crash latch (SMP2P fatal in link thread): GSI status 0x1 error log 0x3205000
+    (code 5 type 3 EE 0 index 4 args 0), global 0x1 general 0 pipes 0x1f
+mpss: 11: THE MODEM'S LAST WORDS (item 421, 256 bytes):
+    "ipa_hal.c:7646:IPA Assert: status == GSI_STATUS_SUCCESS failed"
+```
+
+After the crash AP counters froze at the same values. The captured log is capped at 196,607 bytes and
+the iOS socket log overwrote the early install lines, so this run proves the data plane but does not
+preserve the `UL rule`/pointer lines. The next checkpoint must shorten the run to keep those lines and
+determine whether the GSI assert is triggered by traffic through the synthetic route or by an
+independent GSI completion defect.
+
+For that checkpoint `hakios_ipa_reassert_uplink()` was added and called before each cellular probe. It
+rewrites the saved IPv4/IPv6 first-rule pointers into the compact tables when the modem has replaced
+them, flushes the hash tables, and prints old and target pointers. This both keeps the synthetic rules
+in place and records installation success late in the log, where the early lines are not overwritten.
+Kernel at 20:45:50 +0800 (16,162,648 bytes), SHA-256
+`a6dff59e042379f2f945c0038fb2d02189da6ceff158d1f1b04346baa1452857`.
+
+The same modem assertion was found in the earlier successful CU run `logs/154915-run.log`: its AP was
+`10.101.5.132`, `geod`/`trustd` sockets reached `ESTABLISHED`, `en1` reached 1427 frames sent and
+13,957 received (19,577,853 bytes), and the modem gave up at 167.5 s with the identical
+`ipa_hal.c:7646 ... status == GSI_STATUS_SUCCESS failed`. Therefore the GSI assert is not caused by
+the CT carrier, the synthetic match-all rule, or the compact-table pointer rewrite; it is a common
+high-throughput GSI-path defect that also affects the already-working CU data path.
+
+The public GSI definitions decode the latch exactly: `code 5` is `GSI_EVT_RING_EMPTY_ERR`, `type 3` is
+`GSI_ERR_TYPE_EVT`, and `index 4` is the AP WAN-consumer event ring EV4. The defect is therefore in
+event-ring capacity/consumption, not in IPA filter or route programming. Two differences from Linux
+GSI were fixed in `hakios.ipa.c`:
+
+- Each event ring was programmed with only `ch->slots` (64) entries even though one page holds 16 KiB.
+  It is now programmed with the whole page (`PAGE_SIZE`, 1024 entries at 16 bytes each).
+- After consuming events, the event-ring doorbell wrote the address of the *last processed* entry.
+  Linux's `gsi_ring_evt_doorbell()` writes the *next available* entry; the doorbell now does the same.
+
+Kernel at 20:49:52 +0800 (16,162,648 bytes), SHA-256
+`398a544ef4f872ea7c332097a41b6ffb8d84b0699b213238f0416688aecd880c`. The next checkpoint must run
+past the previous crash time (208 s CT, 167 s CU) without `GSI_EVT_RING_EMPTY_ERR` while data continues.
+
+
+## 2026-12-01 20:54: CT data stays up past every earlier crash
+
+`logs/204859-run.log` was launched at 20:48:59, before the event-ring-fix kernel was copied into place
+at 20:49:52, so it ran the pointer-reassert kernel `a6dff59e...` with the original 64-entry event ring.
+It nevertheless reached at least 413 s with `operator "CT"`, MCC 460 / MNC 11 and radio 8 (LTE):
+
+```text
+cell: so far 10351 packets to the modem, 34087 from it; dropped 0 out, 0 in;
+      IPA: to the modem 10351 packets (729535 bytes, 0 dropped),
+      from it 34087 (46606022 bytes), ... RX event 0x1dcc0b0 DB 0x1dcc0a0 DDR RP 0x201dcc0b0
+net: en1 so far 10358 frames sent (875401 bytes), 26054 received (35591430 bytes)
+```
+
+There was no `GSI_EVT_RING_EMPTY_ERR`, no `ipa_hal.c:7646` assert, and no modem give-up through the end
+of the captured data. CT IPv4 is therefore not merely working for seconds: it remained up for more
+than six minutes and carried tens of megabytes. The earlier `203404` crash was not a deterministic
+property of CT traffic. The event-ring fix remains to be validated for headroom, but it is not required
+for this successful run.
+
+The event-ring-fix kernel `398a544e...` was then tried as `logs/205811-run.log`. It failed during IPA
+initialization, not during data: the modem answered the host requests (`0x20`, `0x35`, `0x27`) and then
+gave up at 146.4 s with the same `ipa_hal.c:7646` assert. The AP crash latch was skipped because the
+data path was never ready. Programming the 16 KiB page as a 1024-event ring is therefore rejected by
+this GSI/modem combination. Both event-ring changes were reverted; the 64-entry ring and last-processed
+doorbell are restored. The working reference remains the reassert-only kernel that produced the
+six-minute CT run.
+
+After the revert the source was rebuilt at 21:03 and run as `logs/210725-run.log`. It reached at least
+423 s with `operator "CT"`, radio 8, `en1` 7358 frames sent / 20839 received (28,310,577 bytes) and
+7548 sent / 20992 received (28,469,145 bytes) at 399 s, with no GSI error or modem give-up. Android
+was recovered with `sys.boot_completed=1`. Rebuilt kernel SHA-256
+`801a77265313b078a996c7526d878841a1f5b7d40c079b79690461e7e0ebc4ea` (16,162,648 bytes; the hash
+differs from `a6dff59e...` because every link embeds a fresh build stamp, while the event-ring code
+is byte-for-byte the reverted, proven path). CT data is now reproducibly stable across two runs.
+
+## 2026-12-01 21:31: CT IMS Profile 2 fails after mux/family; Start does not yield a handle
+
+`logs/212626-run.log` ran the isolated IMS-PDN checkpoint with a persistent IMS keepalive line. The
+last state before the modem gave way at 200.8 s was:
+
+```text
+mpss: ims keepalive: ready 0 failed 1 bound 1 family 1 handle 0 mcfg 1 ip "" pcscf ""
+ipa: crash latch (...): GSI status 0x1 error log 0x3205000
+    (code 5 type 3 EE 0 index 4 args 0)
+ipa_hal.c:7646:IPA Assert: status == GSI_STATUS_SUCCESS failed
+```
+
+Thus CT IMS reaches all preconditions: MCFG observed, WDS mux 2 bound, IP-family set. The Profile 2
+Start either was refused or timed out; no handle, address or P-CSCF followed. `logs/211712-run.log`
+(no keepalive diagnostic) completed cleanly to 431 s, so the failure is not deterministic per boot.
+The next kernel keeps `result`, `error`, `pending` and `start-pending` in the persistent line to tell a
+carrier refusal from a Start timeout/modem crash. The IPA GSI latch is the same common EV4 empty-ring
+symptom seen with data traffic, not a new IMS-specific register fault.
+
+`logs/213619-run.log` made the Start response explicit:
+
+```text
+mpss: ims keepalive: ... bound 1 family 1 handle 0 mcfg 1
+    result 1 error 14 ... pending 0 start-pending 0 ip "" pcscf ""
+```
+
+QMI `result=1` is failure and `error=14` is `CALL_FAILED`: the request was accepted and reached a call
+attempt, but the network/modem call setup failed. It is not a malformed request, missing profile, or a
+timeout. The next kernel persists call-end and verbose reasons (`call-end`, `verbose type/reason`) so
+the carrier cause (for example no service, PDP-type mismatch, or PDN throttling) is visible. Note that
+QMI Set IP Family uses 4=IPv4, 6=IPv6, 8=unspecified; value 2 is not valid and was not sent.
+
+`logs/214541-run.log` then supplied the verbose cause:
+
+```text
+mpss: ims keepalive: ... result 1 error 14 call-end 1 verbose 2/208
+```
+
+`call-end 1` is generic-unspecified and `verbose 2/208` is
+`QMI_WDS_VERBOSE_CALL_END_REASON_INTERNAL_PDN_IPV4_CALL_DISALLOWED`. This is the same 208 result seen
+earlier with the CMCC card (`061228`), not a malformed request or a QMAP problem. The request reaches
+the modem's PDN policy and is explicitly disallowed. The next checkpoint adds `modem_pdc_query=1` and
+prints the active PDC MCFG and description in the persistent line, to determine whether a CT SIM is
+still running the CMCC MCFG variant. A CT VoLTE MCFG (`VoLTE_OpenMkt` or `hVoLTE_OpenMkt`) would be the
+required carrier configuration if the active one is CMCC.
+
+`logs/215500-run.log` reran with `modem_pdc_query=1`; the persistent line still reported
+`result 1 error 14 call-end 1 verbose 2/208`, but `pdc "" ()`: the PDC selected-config query never
+produced a result on this CT boot. Therefore this run confirms the carrier-policy 208 refusal but does
+not establish whether the active MCFG is CMCC or CT. The next step is to make PDC readiness observable
+(port/service/pending) or read the active configuration from Android before attempting any PDC change.
+
+A read-only Android check on the same CT SIM gives the authoritative selection:
+
+```text
+[persist.radio.mbn_sw_sub0]: [NV#71546=7;hVoLTE_OPNMKT_CT(0x0A0113F9)]
+```
+
+So Android uses software MCFG index 7, `hVoLTE_OPNMKT_CT`, configuration ID `0x0A0113F9`. This is a CT
+VoLTE-capable MCFG and matches the offline `hVoLTE_OpenMkt` row. The remaining question is whether HakiOS
+boots with the same selection. The PDC diagnostic now prints port availability, port number, pending
+message and done state alongside the active MCFG. Kernel SHA-256
+`f0edc68e2fc1f4e2ccaf115133b205d89c286a70ce500a561039f4a56535f6d3`.
+
+`logs/220513-run.log` shows that diagnosis:
+
+```text
+ims keepalive: ... verbose 2/208 ...
+    pdc-port 1 num 26 pending 0x22 done 0 active "" desc ""
+```
+
+The PDC service and port exist (node/port 26), and the GET_SELECTED request (`0x22`) was issued, but
+it never completes (`done 0`) and no active MCFG arrives. On CT the modem does not answer this PDC
+read, so HakiOS cannot verify whether it selected the same index-7 `hVoLTE_OPNMKT_CT` config Android
+uses. The 208 carrier-policy refusal is confirmed; the MCFG-selection question remains open rather than
+resolved. No further PDC write or MCFG switch is attempted without that evidence.
+
+`logs/222026-run.log` resolved the MCFG question with a 5-second GET_SELECTED retry and persistent MCFG
+input name. The PDC query completed:
+
+```text
+pdc-port 1 num 26 pending 0x28 done 1
+active "2a2c677343c6c3051589e8458d9255bd15f608bc"
+desc "hVoLTE_OPNMKT_CT"
+mcfg-name "/readwrite/mcfg.tmp"
+```
+
+HakiOS is therefore running the CT VoLTE MCFG, the same `hVoLTE_OPNMKT_CT` selection Android reports.
+The MCFG-selection hypothesis is ruled out. CT IMS still returns `error 14`, `call-end 1`, `verbose
+2/208` (`PDN_IPV4_CALL_DISALLOWED`) with this correct configuration. The next discriminator is an
+explicit IPv6 IMS family request (`modem_ims_family=6`), which does not require a rebuild.
+
+`logs/222935-run.log` accepted the IPv6 family (`family 1`) but Start still returned `error 14`,
+`call-end 1`, `verbose 9/1` (`IPv6 prefix unavailable`). Both address families fail with the correct
+CT VoLTE MCFG. The Android baseline was fully registered on NR SA with a non-empty operator; HakiOS
+attempted the IMS Start while `operator ""` and the RAT was still settling (`radio 12`, later `radio 8`).
+The next discriminator is therefore timing/RAT, not MCFG: delay the isolated IMS PDN until the operator
+name is non-empty and the serving RAT/registration has been stable for a bounded interval, then retry
+once with the profile-driven family.

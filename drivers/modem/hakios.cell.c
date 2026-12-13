@@ -40,9 +40,15 @@ static struct {
 	uint32_t        modem_mask, modem_gateway;                      /* what the modem said, for the log */
 } session;
 static struct {
-	uint64_t        arp, dhcp, to_modem, from_modem, dropped_out, dropped_in, not_ip4;
+	uint64_t        arp, dhcp, to_modem, from_modem, dropped_out, dropped_in, not_ip4, other_mux;
 } cell_count;
-static bool cell_attached, cell_trace;
+static bool cell_attached, cell_trace, probe_sent, probe_replied;
+static bool probe_dhcp_acked;                                     /* hakios-probe2: the stack has its address */
+static unsigned probe_kind, probe_ticks, stats_ticks;
+static unsigned probe_attempts;                                   /* hakios-probe2: how many probes were sent */
+static bool stats_requested;
+static uint32_t probe_enabled, probe_destination;
+#define CELL_PROBE_ID 0x484b
 
 static inline uint32_t
 get32(const uint8_t *p)
@@ -77,6 +83,77 @@ checksum(const uint8_t *data, size_t length)
 		sum = (sum & 0xffff) + (sum >> 16);
 	}
 	return (uint16_t)~sum;
+}
+
+static void
+cell_probe_send(void)
+{
+	static const uint8_t query[29] = {
+		CELL_PROBE_ID >> 8, CELL_PROBE_ID & 0xff, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1
+	};
+	uint8_t packet[20 + 8 + sizeof(query)];
+	uint32_t enabled = 0, destination = session.dns1;
+
+	PE_parse_boot_argn("modem_cell_probe", &enabled, sizeof(enabled));
+	PE_parse_boot_argn("modem_cell_probe_dst", &destination, sizeof(destination));
+	if (probe_attempts > 1) {                        /* hakios-probe2: a retry is worth saying out loud */
+		printf("cell: this is probe attempt %u\n", probe_attempts);
+	}
+	if (!enabled || !session.up || (enabled == 1 && destination == 0)) {   /* hakios-probe2: allow a retry */
+		return;
+	}
+	hakios_ipa_reassert_uplink();
+	hakios_ipa_reassert_defaults();
+	probe_kind = enabled;
+	probe_destination = destination;
+	if (enabled == 2) {
+		bzero(packet, 28);
+		packet[0] = 0x45;
+		put16(packet + 2, 28);
+		put16(packet + 4, CELL_PROBE_ID);
+		packet[8] = 64;
+		packet[9] = 1;
+		put32(packet + 12, session.address);
+		put32(packet + 16, session.modem_gateway);
+		put16(packet + 10, checksum(packet, 20));
+		packet[20] = 8;
+		put16(packet + 22, CELL_PROBE_ID);
+		put16(packet + 24, 1);
+		put16(packet + 26, checksum(packet + 20, 8));
+		probe_sent = true;
+		if (hakios_ipa_transmit(CELL_MUX, packet, 28)) {
+			cell_count.to_modem++;
+			printf("cell: ICMP probe sent to %u.%u.%u.%u\n", session.modem_gateway >> 24,
+			    (session.modem_gateway >> 16) & 0xff, (session.modem_gateway >> 8) & 0xff, session.modem_gateway & 0xff);
+		} else {
+			cell_count.dropped_out++;
+			printf("cell: ICMP probe could not be queued\n");
+		}
+		return;
+	}
+	bzero(packet, sizeof(packet));
+	packet[0] = 0x45;
+	put16(packet + 2, sizeof(packet));
+	put16(packet + 4, CELL_PROBE_ID);
+	packet[8] = 64;
+	packet[9] = 17;
+	put32(packet + 12, session.address);
+	put32(packet + 16, destination);
+	put16(packet + 10, checksum(packet, 20));
+	put16(packet + 20, 0x1234);
+	put16(packet + 22, 53);
+	put16(packet + 24, 8 + sizeof(query));
+	memcpy(packet + 28, query, sizeof(query));
+	probe_sent = true;
+	if (hakios_ipa_transmit(CELL_MUX, packet, sizeof(packet))) {
+		cell_count.to_modem++;
+		printf("cell: DNS probe sent to %u.%u.%u.%u\n", destination >> 24,
+		    (destination >> 16) & 0xff, (destination >> 8) & 0xff, destination & 0xff);
+	} else {
+		cell_count.dropped_out++;
+		printf("cell: DNS probe could not be queued\n");
+	}
 }
 
 /* ---- ARP: the router answers for everything ---------------------------------------------------- */
@@ -211,6 +288,10 @@ dhcp_answer(const uint8_t *frame, size_t length, const uint8_t *udp)
 	memcpy(reply + 6, router_mac, 6);
 	put16(reply + 12, 0x0800);
 	cell_count.dhcp++;
+	if (kind == DHCP_ACK) {                          /* hakios-probe2: probe only once the stack has an address */
+		probe_dhcp_acked = true;
+		probe_ticks = 0;
+	}
 	printf("cell: DHCP %s answered with %s: %u.%u.%u.%u/%u.%u.%u.%u, router %u.%u.%u.%u, DNS %u.%u.%u.%u %u.%u.%u.%u, MTU %u\n",
 	    type == DHCP_DISCOVER ? "discover" : "request", kind == DHCP_OFFER ? "an offer" : kind == DHCP_ACK ? "an acknowledgement" : "a refusal",
 	    session.address >> 24, (session.address >> 16) & 0xff, (session.address >> 8) & 0xff, session.address & 0xff,
@@ -264,12 +345,27 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
 
+	if (mux != CELL_MUX) {
+		cell_count.other_mux++;
+		return;
+	}
 	if (length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
 		cell_count.dropped_in++;
 		return;
 	}
 	if (cell_trace) {
 		printf("cell: %zu bytes from the modem on mux %u (IPv%u)\n", length, mux, version);
+	}
+	if (probe_sent && !probe_replied && mux == CELL_MUX &&
+	    ((probe_kind == 2 && length == 28 && packet[9] == 1 && packet[20] == 0 &&
+	      get32(packet + 12) == session.modem_gateway && get32(packet + 16) == session.address &&
+	      (packet[22] << 8 | packet[23]) == CELL_PROBE_ID) ||
+	     (probe_kind == 1 && length >= 40 && packet[9] == 17 &&
+	      get32(packet + 12) == probe_destination && get32(packet + 16) == session.address &&
+	      (packet[20] << 8 | packet[21]) == 53 && (packet[22] << 8 | packet[23]) == 0x1234 &&
+	      (packet[28] << 8 | packet[29]) == CELL_PROBE_ID))) {
+		probe_replied = true;
+		printf("cell: %s probe REPLY received\n", probe_kind == 2 ? "ICMP" : "DNS");
 	}
 	memcpy(frame, cell_mac, 6);
 	memcpy(frame + 6, router_mac, 6);
@@ -285,13 +381,24 @@ cell_poll(void)
 	static unsigned ticks;
 	unsigned got = hakios_ipa_poll(cell_receive);
 
+	if (probe_enabled && session.up && !probe_replied && probe_dhcp_acked &&     /* hakios-probe2 */
+	    probe_attempts < 24 && ++probe_ticks >= 500) {
+		probe_ticks = 0;
+		probe_attempts++;
+		if (probe_attempts % 8 == 0) stats_requested = false;
+		cell_probe_send();
+	}
+	if (probe_sent && !stats_requested && ++stats_ticks >= 500) {
+		stats_requested = true;
+		hakios_wds_stats_request();
+	}
 	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
 		char line[256];
 
 		hakios_ipa_status(line, sizeof(line));
-		printf("cell: so far %llu packets to the modem, %llu from it; dropped %llu out, %llu in; %llu not IPv4; ARP %llu, DHCP %llu; "
+		printf("cell: so far %llu packets to the modem, %llu from it; dropped %llu out, %llu in; %llu not IPv4; %llu other mux; ARP %llu, DHCP %llu; "
 		    "IPA: %s\n", cell_count.to_modem, cell_count.from_modem, cell_count.dropped_out, cell_count.dropped_in, cell_count.not_ip4,
-		    cell_count.arp, cell_count.dhcp, line);
+		    cell_count.other_mux, cell_count.arp, cell_count.dhcp, line);
 	}
 	return got;
 }
@@ -339,6 +446,14 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, 
 	if (cell_attached) {
 		hakios_net_link_state_unit(CELL_UNIT, session.up);
 	}
+	if (session.up) {
+		hakios_ipa_reassert_defaults();
+		probe_ticks = 0;
+		probe_sent = false;                              /* hakios-probe2: a new session gets a new probe */
+		probe_replied = false;
+		probe_dhcp_acked = false;
+		probe_attempts = 0;
+	}
 }
 
 void
@@ -351,6 +466,7 @@ hakios_cell_attach(void)
 	}
 	PE_parse_boot_argn("modem_ipa_data_trace", &t, sizeof(t));
 	cell_trace = t != 0;
+	PE_parse_boot_argn("modem_cell_probe", &probe_enabled, sizeof(probe_enabled));
 	cell_attached = hakios_net_attach(&cell_link);
 	if (cell_attached && session.up) {
 		hakios_net_link_state_unit(CELL_UNIT, true);

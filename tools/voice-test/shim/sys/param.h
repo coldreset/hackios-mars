@@ -1,0 +1,4 @@
+#ifndef VOICE_TEST_PARAM_H
+#define VOICE_TEST_PARAM_H
+#define NSEC_PER_MSEC 1000000ull
+#endif
