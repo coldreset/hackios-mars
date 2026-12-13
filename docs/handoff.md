@@ -201,3 +201,25 @@ driver yet, so the device disappears from USB (`xl state` → `absent`), and the
 | Wi-Fi | toggle present, stays off (no QCA6391 driver) |
 | Bluetooth | icon greyed out (controller not brought up) |
 | Flashlight | button absent (no LED subsystem) |
+
+## 2026-12-14 04:39 — the device's own line verified on the phone
+
+Booting with `devices/mars/run.sh`'s command line — `cpus=8 rd=md0 touchscreen=1
+adsp=1 gpu=1 gl=1 adreno_nomeasure=1 cpufreq=1 sb_delay=600 fb_hz=120 fb_ca_hz=240` —
+and the two disks (`xl ramdisk userland/system.apfs`, then `XL_RAMDISK=userland/root.apfs`)
+brings up a working desktop: battery in the status bar, 120 Hz, GPU compositing.
+
+The earlier runs of this session that "worked but felt wrong" (no battery, ~10 fps,
+flat white surfaces) were exactly the line without `adsp=1`, `gpu=1`, `gl=1`,
+`fb_hz` and `fb_ca_hz`. **Reading `devices/mars/run.sh` before inventing a command
+line would have saved that hour** — it is the one place that says which switches
+this phone needs, and it refuses to start when a piece it depends on is missing.
+
+Two operational facts worth keeping:
+
+- A run ends on its own when the loader's return deadline (`XL_SECS`) expires; the
+  machine lands back on the U-Boot menu with `xl state` = `loader`, so the next run
+  needs no power cycle as long as the deadline is long enough to see the result and
+  short enough not to wait.
+- While iOS runs, `xl state` = `absent` (no gadget driver), so logs are only
+  readable after the run returns, from `logs/<HHMMSS>-run.log`.
