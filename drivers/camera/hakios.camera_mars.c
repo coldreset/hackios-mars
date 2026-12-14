@@ -950,8 +950,15 @@ ldo_off(unsigned n)
 /* ---- the camera's clocks: camcc --------------------------------------------------------------------- */
 
 #define GCC_PHYS                0x00100000UL
-#define GCC_CAMERA_AHB_CBCR     0x26004         /* yupik's; lahaina keeps it on too, offset unverified here */
-#define GCC_CAMERA_XO_CBCR      0x26028
+/* From the SM8350's own clock driver, gcc-sm8350.c: these two are among the "critical" CBCRs the
+ * Linux clock framework forces on, and the two AXI branches beside them skip their halt check
+ * because their sources are external.  Without the AHB clock the camera clock controller's
+ * registers read zero, which is exactly what they did. */
+#define GCC_CAMERA_AHB_CBCR     0x26004
+#define GCC_CAMERA_XO_CBCR      0x26018
+#define GCC_CAMERA_HF_AXI_CBCR  0x26010
+#define GCC_CAMERA_SF_AXI_CBCR  0x26014
+
 #define CAMCC_PHYS              0x0ad00000UL
 #define CAMCC_SIZE              0x20000UL
 #define MCLK_CMD_RCGR           (hw->mclk_cmd)          /* [0] update, [31] the root is off */
@@ -992,6 +999,22 @@ static void
 show_clocks(void)
 {
 	say("camera: GCC: camera AHB %#x, camera XO %#x\n", rd(gcc + GCC_CAMERA_AHB_CBCR), rd(gcc + GCC_CAMERA_XO_CBCR));
+	{
+		/* From the SM8350's clock driver: the AHB and XO branches are among the ones Linux forces
+		 * on, and the two AXI branches beside them skip their halt check because their sources are
+		 * external.  With the AHB branch off, the camera clock controller's registers read zero. */
+		static const uint32_t ccbcrs[] = { GCC_CAMERA_AHB_CBCR, GCC_CAMERA_XO_CBCR,
+						   GCC_CAMERA_HF_AXI_CBCR, GCC_CAMERA_SF_AXI_CBCR };
+		unsigned ci;
+
+		for (ci = 0; ci < sizeof(ccbcrs) / sizeof(ccbcrs[0]); ci++) {
+			uint32_t before = rd(gcc + ccbcrs[ci]);
+
+			wr(gcc + ccbcrs[ci], before | 1);
+			delay(10);
+			say("camera: GCC %#06x: %#x -> %#x\n", ccbcrs[ci], before, rd(gcc + ccbcrs[ci]));
+		}
+	}
 	say("camera: camcc: titan top GDSC %#x; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", rd(camcc + TITAN_TOP_GDSCR),
 	    rd(camcc + MCLK_CMD_RCGR), rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_M), rd(camcc + MCLK_N), rd(camcc + MCLK_D),
 	    rd(camcc + MCLK_CBCR));
@@ -1141,6 +1164,8 @@ mclk_on(uint32_t khz)
 {
 	bool pll = khz == 24000;
 
+	/* The command register's top bit is "the root is off".  This chip comes up with it set, and the
+	 * branch cannot leave its halted state while it is -- which is what "does not come on" was. */
 	found_mclk_cfg_rcgr = rd(camcc + MCLK_CFG_RCGR);
 	found_mclk_cbcr = rd(camcc + MCLK_CBCR);
 	found_mclk_mnd[0] = rd(camcc + MCLK_M);
@@ -1161,7 +1186,7 @@ mclk_on(uint32_t khz)
 	}
 	mclk_switched = true;
 	if (!camcc_put(MCLK_CFG_RCGR, (found_mclk_cfg_rcgr & ~0x371fu) | (pll ? 5u << 8 | 2u << 12 | 19u : 0u << 8 | 1u), 0x371f) ||
-	    !camcc_put(MCLK_CMD_RCGR, rd(camcc + MCLK_CMD_RCGR) | CMD_UPDATE, 0)) {
+	    !camcc_put(MCLK_CMD_RCGR, (rd(camcc + MCLK_CMD_RCGR) & ~CBCR_OFF) | CMD_UPDATE, CBCR_OFF)) {
 		return false;
 	}
 	if (!wait_bits(MCLK_CMD_RCGR, CMD_UPDATE, 0, 500)) {
