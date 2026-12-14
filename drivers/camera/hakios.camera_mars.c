@@ -81,6 +81,10 @@
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include <sys/systm.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <sys/namei.h>
+#include <sys/vfs_context.h>
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
@@ -161,7 +165,7 @@ give_up(const char *why)
 
 /* ---- pins ------------------------------------------------------------------------------------------ */
 
-#define TLMM_PHYS               0x0f000000UL        /* lahaina: pinctrl@f000000 (redwood's is 0xf100000) */
+#define TLMM_PHYS               0x0f100000UL        /* tlmm: pinctrl@f100000, 0x300000 long (sm8350.dtsi) */
 #define TLMM_SIZE               0x100000UL
 #define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
 #define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
@@ -170,8 +174,10 @@ give_up(const char *why)
 #define CFG_FUNCTION(f)         ((uint32_t)(f) << 2)
 #define CFG_DRIVE_MA(ma)        ((uint32_t)((ma) / 2 - 1) << 6)
 
-#define PIN_PMIC_SDA            4       /* the serial engine 1's I2C: the PM8008i */
-#define PIN_PMIC_SCL            5
+/* Serial engine 1's I2C, which the PM8008i is on: the phone keeps it on GPIO 8 and 9 (its
+ * qupv3_se1_i2c_pins), not on the four-sensor phone's GPIO 4 and 5. */
+#define PIN_PMIC_SDA            8
+#define PIN_PMIC_SCL            9
 
 static vm_offset_t tlmm;
 
@@ -197,7 +203,7 @@ struct sensor_hw {
 	unsigned        sda, scl, reset;
 	uint32_t        mclk_cmd, mclk_cbcr;
 	unsigned        mclk_pin;
-	struct supply   vana, vdig, vio;
+	struct supply   vana, vdig, vio, vaf;
 	unsigned        csiphy;
 	uint32_t        phy_cbcr, timer_cmd, timer_cbcr;
 	uint8_t         regs;           /* the exposure registers: REGS_OV_PAGED, REGS_SMIA or REGS_OV16 */
@@ -229,6 +235,7 @@ static const struct sensor_hw sensors[] = {
 		.name = "wide (S5KGN2)", .tab = "camera-s5kgn2.tab", .bus_name = "CCI 1 master 1", .sda = 109, .scl = 110, .reset = 16,
 		.mclk_cmd = 0xe01c, .mclk_cbcr = 0xe034, .mclk_pin = 101,
 		.vana = { SUPPLY_GPIO, 0, 2800, 66, 135 }, .vdig = { SUPPLY_LDO, 2, 1056, 0, 0 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
+		.vaf = { SUPPLY_LDO, 7, 2800, 0, 0 },
 		.csiphy = 2, .phy_cbcr = 0xe104, .timer_cmd = 0xe0e8, .timer_cbcr = 0xe100, .regs = REGS_SMIA, .bayer = 2,
 		.pattern_bayer = 2, .chip = "S5KGN2", .gain_unity = 32, .gain_max = 0x800,
 	},
@@ -412,6 +419,32 @@ bus_unwedge(struct bus *b)
 		}
 	}
 	return false;
+}
+
+/*
+ * Which bits of TLMM_GPIO_CFG say "pull up" cannot be settled from memory: the four layouts I know
+ * of put it at [1:0], [4:3], [5:3] or [7:6].  So drive each and see which one lets a quiet line sit
+ * high -- a pull-down, or no pull at all on a line nothing drives, reads 0.
+ */
+static void
+pull_probe(void)
+{
+	static const unsigned shift[] = { 0, 3, 4, 6 };
+	unsigned k;
+
+	for (k = 0; k < sizeof(shift) / sizeof(shift[0]); k++) {
+		unsigned pins[2] = { 0, 1 }, j;
+
+		for (j = 0; j < 2; j++) {
+			wr(GPIO_IO(pins[j]), 0);
+			wr(GPIO_CFG(pins[j]), (3u << shift[k]));
+		}
+		wait_ms(2);
+		say("camera: pull at bits [%u:%u]: gpio0 %u gpio1 %u\n", shift[k] + 1, shift[k],
+		    (unsigned)(rd(GPIO_IO(0)) & 1), (unsigned)(rd(GPIO_IO(1)) & 1));
+	}
+	wr(GPIO_CFG(0), 0);
+	wr(GPIO_CFG(1), 0);
 }
 
 static bool
@@ -679,10 +712,82 @@ sensor_ldo(unsigned n, unsigned mv)
 
 static uint64_t pm8008_retries;
 
+/*
+ * The PM8008i is on an I2C bus of the phone's, and which one is a number in a device tree we read
+ * out of an overlay that does not resolve it.  Ask on every pair of pins the phone declares, so a
+ * run says where it is rather than one pair per run.
+ */
+static void
+pmic_scan(void)
+{
+	static const struct { const char *name; unsigned sda, scl; } pairs[] = {
+		{ "GPIO 0/1 as the device tree names them", 0, 1 },
+		{ "GPIO 1/0, in case the two are the other way round", 1, 0 },
+	};
+	bool chip_answers_unused = false;
+
+	for (unsigned i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+		struct bus b = { .name = pairs[i].name, .sda = pairs[i].sda, .scl = pairs[i].scl };
+		pull_probe();
+		if (0) bus_take(&b);
+		say("camera: at rest, GPIO %u reads %u and GPIO %u reads %u\n",
+		    pairs[i].sda, (unsigned)((rd(GPIO_IO(pairs[i].sda)) >> 1) & 1),
+		    pairs[i].scl, (unsigned)((rd(GPIO_IO(pairs[i].scl)) >> 1) & 1));
+		bus_give_back(&b);
+		wait_ms(1);
+		static const uint16_t probe[] = { 0x0000, 0x0002, 0x0900, 0x0902, 0x0950, 0x0a00, 0x4000, 0x4600 };
+		static const uint8_t here[] = { 0x08, 0x09 };
+		unsigned k, r;
+		bool any = false;
+
+		for (k = 0; k < sizeof(here) / sizeof(here[0]); k++) {
+			say("camera: 0x%02x on %s:", here[k], pairs[i].name);
+			for (r = 0; r < sizeof(probe) / sizeof(probe[0]); r++) {
+				uint8_t w[2] = { (uint8_t)(probe[r] >> 8), (uint8_t)probe[r] };
+				uint8_t v = 0xff;
+				bool got = i2c_transfer(&b, here[k], w, 2, &v, 1);
+				any = any || got;
+				say(" %04x=%s%s", probe[r], got ? "" : "nak", got ? "" : "");
+				if (got) {
+					say("%02x", v);
+				}
+			}
+			say("\n");
+		}
+		(void)chip_answers_unused;
+	}
+}
+
+static bool
+pmic_enable_pins(void)
+{
+	static bool done;
+
+	if (done) {
+		return true;
+	}
+	if (tlmm == 0) {
+		return false;
+	}
+	/* The phone's device tree: pm8008i_active on GPIO 33 and pm8008j_active on GPIO 35, both
+	 * "gpio", bias-disable, output-high, 2 mA. */
+	wr(GPIO_CFG(33), CFG_FUNCTION(0) | CFG_OUTPUT);
+	wr(GPIO_IO(33), 2);
+	wr(GPIO_CFG(35), CFG_FUNCTION(0) | CFG_OUTPUT);
+	wr(GPIO_IO(35), 2);
+	wait_ms(2);
+	done = true;
+	say("camera: the PM8008i's chip enable (GPIO 33, and the PM8008j's 35) driven high: %#x %#x\n",
+	    (unsigned)rd(GPIO_CFG(33)), (unsigned)rd(GPIO_IO(33)));
+	return true;
+}
+
 static bool
 pm8008_get(uint8_t address, uint16_t reg, uint8_t *values, unsigned count)
 {
 	uint8_t where[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+
+	(void)pmic_enable_pins();
 
 	for (unsigned go = 0; go < PM8008_GOES; go++) {
 		if (i2c_transfer(&pmic_bus, address, where, 2, values, count)) {
@@ -1118,14 +1223,78 @@ select_sensor(unsigned i)
 static const uint8_t *ctab_power, *ctab_tables;
 static uint64_t ctab_size;
 
+/* The tables are in fw/ of the image that travels with the kernel, which hakios_image_file()
+ * reads.  When that lookup comes back empty, the same file is on a mounted volume -- the small
+ * image is mounted at /redwood by stage0 -- so try there too, by path, before giving up. */
+static const uint8_t *
+tab_from_path(const char *name, uint64_t *size)
+{
+	static const char *dirs[] = { "/redwood/fw", "/hakios/fw", "/fw" };
+	char path[80];
+	vfs_context_t context = vfs_context_kernel();
+	struct vnode_attr attributes;
+	vnode_t vnode = NULLVP;
+	uint8_t *data;
+	int left = 0, error;
+
+	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			say("camera: %s: not there\n", path);
+			continue;
+		}
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
+		    attributes.va_data_size > (64u << 20)) {
+			vnode_put(vnode);
+			continue;
+		}
+		data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+		if (data == NULL) {
+			vnode_put(vnode);
+			continue;
+		}
+		error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+		    vfs_context_ucred(context), &left, vfs_context_proc(context));
+		vnode_put(vnode);
+		if (error != 0 || left != 0) {
+			say("camera: %s: read error %d, %d bytes left\n", path, error, left);
+			kfree_data(data, attributes.va_data_size);
+			continue;
+		}
+		say("camera: the tables are at %s, %llu bytes\n", path, (unsigned long long)attributes.va_data_size);
+		*size = attributes.va_data_size;
+		return data;
+	}
+	return NULL;
+}
+
 static bool
 ctab_load(void)
 {
 	const uint8_t *at, *end;
 
 	ctab = (const struct ctab_head *)hakios_image_file("fw", hw->tab, &ctab_size, NULL);
+	if (ctab != NULL && (ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 ||
+	    ctab->modes == 0 || ctab->modes > 32)) {
+		/* The image has something under that name, but not a table: say what, then look on
+		 * the volumes that are mounted. */
+		say("camera: the image's %s is %llu bytes, magic \"%.8s\", modes %u: not a table\n", hw->tab,
+		    (unsigned long long)ctab_size, (const char *)ctab->magic, ctab->modes);
+		ctab = NULL;
+	}
+	if (ctab == NULL) {
+		const uint8_t *from_disk = tab_from_path(hw->tab, &ctab_size);
+
+		if (from_disk != NULL) {
+			ctab = (const struct ctab_head *)from_disk;
+		} else {
+			say("camera: nothing under %s on /redwood, /hakios or / either\n", hw->tab);
+		}
+	}
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
-	    ctab->modes > 16) {
+	    ctab->modes > 32) {
 		say("camera: no %s (RWCTAB02) in fw/ of the small image (made from fw-camera/ when it is built)\n", hw->tab);
 		ctab = NULL;
 		return false;
@@ -1244,7 +1413,8 @@ sensor_delay(uint32_t us)
 static bool
 power_step(const struct ctab_entry *e, bool up)
 {
-	const struct supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig : e->address == 3 ? &hw->vio : NULL;
+	const struct supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig :
+	    e->address == 3 ? &hw->vio : e->address == 4 ? &hw->vaf : NULL;
 
 	switch (e->address) {
 	case 8:
@@ -1264,7 +1434,7 @@ power_step(const struct ctab_entry *e, bool up)
 			mclk_off();
 		}
 		break;
-	case 1: case 2: case 3:
+	case 1: case 2: case 3: case 4:
 		if (s->kind == SUPPLY_NONE) {
 			give_up("a supply the device tree does not give this sensor");
 			return false;
@@ -1276,6 +1446,12 @@ power_step(const struct ctab_entry *e, bool up)
 		} else {
 			supply_off(s);
 		}
+		break;
+	case 6:
+		/* A custom GPIO, which this board's device tree does not declare for any of its four
+		 * sensors (the phone's own camera driver writes it for the module the table came from).
+		 * Passed over: the sequence that follows is what puts the rails up. */
+		say("camera: kind 6 (a custom GPIO) at %#x: not declared here, passed over\n", e->data);
 		break;
 	default:
 		say("camera: a power step of kind %u, which this does not know\n", e->address);
@@ -1701,6 +1877,110 @@ show_smmu(void)
 	}
 	say("camera: the SMMU: scr0 %#x (a stream nobody matches %s), %u match registers free, %u of %u contexts unused by them\n", scr0,
 	    scr0 & (1u << 10) ? "faults" : "passes", free_matches, free_contexts, contexts);
+}
+
+/*
+ * The PM8008i is fed by two rail votes, S12B (smpb12) and BOB (bobc1), which are RPMh resources: their
+ * registers are not in the SoC's map, the sequencer holds the votes.  Their names are what the phone's
+ * cmd_db calls them, so read them out rather than guess: every resource whose name begins with "bob"
+ * or "smp", and any that spells S12B.
+ */
+static bool rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values);
+
+/* an RPMh VRM resource's registers (rpmh-regulator.c): a level vote, and the mode */
+#define FEED_MODE       0x8
+#define FEED_MODE_HPM   7
+
+/* The levels RPMh offers for a resource, as a list. */
+static void
+say_levels(const char *name)
+{
+	uint16_t levels[16];
+	unsigned count;
+	uint32_t address = rpmh_resource(name, levels, 16, &count);
+
+	say("camera: RPMh ");
+
+	say("%s at %#x:", name, address);
+	for (unsigned l = 0; l < count; l++) {
+		say(" %u", levels[l]);
+	}
+	say("\n");
+}
+
+/*
+ * The PM8008i's LDOs are fed from two of the PM8350C's rails -- S12B into L1/L2, BOB into L3/L4/L5/L7
+ * (the phone's device tree: vdd_l1_l2-supply = <&S12B>, the rest = <&BOB>) -- and they are RPMh
+ * resources: the sequencer holds the vote, no register of the SoC's map does.  On Android the
+ * regulator framework votes them up when the cameras are opened; here nothing had, so the PM8008i
+ * had no supply at all and no bus could reach it.
+ */
+static bool
+feed_rails(bool on)
+{
+	static const char *names[] = { "smpb12", "bobc1" };
+	uint16_t levels[16];
+	unsigned count;
+	uint32_t addresses[4], values[4];
+	unsigned n = 0;
+
+	if (rsc == 0) {
+		rsc = ml_io_map(RSC_PHYS, 0x10000);
+	}
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		uint32_t base = rpmh_resource(names[i], levels, 16, &count);
+		unsigned top = count > 1 ? count - 1 : 0;
+		unsigned selector = count == 1 ? levels[0] : top;
+
+		if (base == 0) {
+			say("camera: RPMh has no levels for %s\n", names[i]);
+			return false;
+		}
+		if (on) {
+			addresses[n] = base;
+			values[n++] = selector;                     /* the rail's level, as cmd_db spells it */
+			addresses[n] = base + FEED_MODE;
+			values[n++] = FEED_MODE_HPM;
+		} else {
+			addresses[n] = base;
+			values[n++] = 0;                            /* level 0 is off */
+		}
+		say("camera: %s at %#x, %u levels, selector %u (first %u, last %u)\n", names[i], base, count, selector, levels[0], levels[top]);
+	}
+	if (n == 0 || n > 4) {
+		return false;
+	}
+	return rpmh_write(n, addresses, values);
+}
+
+static void
+cmd_db_dump(void)
+{
+	uint16_t levels[16];
+	unsigned count;
+
+	(void)rpmh_resource("cx.lvl", levels, 16, &count);
+	if (cmd_db == NULL) {
+		say("camera: no cmd_db to read\n");
+		return;
+	}
+	for (unsigned sl = 0; sl < 8; sl++) {
+		const struct cmd_db_slave *slave = &cmd_db->slave[sl];
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
+
+		if (slave->id == 0 || slave->count > 512) {
+			continue;
+		}
+		for (unsigned i = 0; i < slave->count; i++) {
+			const char *id = entry[i].id;
+
+			if (strncmp(id, "bob", 3) != 0 && strncmp(id, "smp", 3) != 0 && strncmp(id, "ldo", 3) != 0) {
+				continue;
+			}
+			say("camera: cmd_db: \"%.8s\" (slave %u) at %#x, %u bytes of levels\n", id, slave->id,
+			    entry[i].address, entry[i].length);
+		}
+	}
 }
 
 static void
@@ -4219,6 +4499,8 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t secs = 20;
 	char which[16] = "";
 
+	say("camera: the thread is up (level %u), about to wait %u s\n", level, secs);
+
 	(void)PE_parse_boot_argn("cam_after", &secs, sizeof(secs));
 	if (level == 5) {
 		camdev_make();
@@ -4240,20 +4522,43 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	wait_ms(secs * 1000);           /* (the system up first: nothing else is on these buses then) */
+	uint32_t stage = 9;
+	(void)PE_parse_boot_argn("cam_stage", &stage, sizeof(stage));
+	say("camera: stage %u of 9\n", stage);
+	if (stage <= 1) { say("camera: stopping after the first word, by cam_stage\n"); thread_terminate(current_thread()); }
+	say("camera: step 1: map the pins (%#lx)\n", (unsigned long)TLMM_PHYS);
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	say("camera: step 2: map the global clock controller\n");
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
+	say("camera: step 3: map the camera clock controller\n");
 	camcc = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	say("camera: step 4: map the PMIC arbiter\n");
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
 	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	say("camera: step 5: the maps are %s\n", (tlmm && gcc && camcc && arb_core && arb_cnfg && arb_observer) ? "all there" : "SHORT");
 	say("camera: cam=%u: the %s camera%s\n", level, hw->name, level == 5 ? ": its frames for Darwin" :
 	    level == 4 ? ": its frames through its CSIPHY and RDI 0 into memory" :
 	    level == 3 ? ": the CSID's test pattern through RDI 0 into memory" :
 	    level == 2 ? ": powered up, its chip ID read, powered down" : ": a look, reading only");
+	if (stage <= 2) { say("camera: stopping after the maps, by cam_stage\n"); thread_terminate(current_thread()); }
+	say("camera: step 6: find the PM8350C's GPIO 3\n");
 	pgpio_find();
+	if (stage <= 3) { say("camera: stopping after the PMIC arbiter, by cam_stage\n"); thread_terminate(current_thread()); }
+	say("camera: step 7: read the pins\n");
 	find_pins();
+	if (stage <= 4) { say("camera: stopping after the pins, by cam_stage\n"); thread_terminate(current_thread()); }
+	say("camera: step 8: the look\n");
+	say_levels("cx.lvl");
+	say_levels("smpb12");
+	say_levels("bobc1");
+	say("camera: the rails the PM8008i is fed from: %s\n", feed_rails(true) ? "up" : "DID NOT COME UP");
+	wait_ms(5);
+	pmic_scan();
 	look();
+	say("camera: step 9: around the sensor\n");
 	look_around();
+	say("camera: step 10: the look is done\n");
 	if (level == 3) {
 		capture_tpg();
 		power_down();

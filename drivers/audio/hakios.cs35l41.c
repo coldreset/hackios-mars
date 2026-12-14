@@ -1620,6 +1620,58 @@ power(bool on)
 
 /* ---- what the sound driver asks of the amplifiers ---------------------------------------------------- */
 
+/*
+ * What the amplifiers see of the interface they are wired to.
+ *
+ * CLOCK_DETECT_1 reports the clocks the part has actually seen; the IRQ1
+ * status and raw status registers report a receive error on the interface.
+ * Together they separate "the DSP is sending" from "the amplifier never saw
+ * a bit clock", which is the whole difference between a format problem and a
+ * wire or pin problem.  Called while the port is running.
+ */
+void
+hakios_cs35l41_status(const char *why)
+{
+	static const struct { uint32_t reg; const char *name; } regs[] = {
+		{ 0x00000000, "DEVID" },
+		{ 0x00000004, "REVID" },
+		{ 0x00014000, "CLOCK_DETECT_1" },
+		{ 0x00014004, "CLOCK_DETECT_2" },
+		{ 0x00014008, "CLOCK_DETECT_3" },
+		{ 0x0001400c, "CLOCK_DETECT_4" },
+		{ 0x00014010, "CLOCK_DETECT_5" },
+		{ 0x00004800, "ASP_CONTROL1" },
+		{ 0x00004804, "ASP_CONTROL2" },
+		{ 0x00004808, "ASP_CONTROL3" },
+		{ 0x00004854, "ASP_CONTROL4" },
+		{ 0x00011000, "GPIO_STATUS1" },
+		{ 0x00010010, "IRQ1_STATUS1" },
+		{ 0x00010014, "IRQ1_STATUS2" },
+		{ 0x00010018, "IRQ1_STATUS3" },
+		{ 0x0001001c, "IRQ1_STATUS4" },
+		{ 0x00010090, "IRQ1_RAW1" },
+		{ 0x00010094, "IRQ1_RAW2" },
+		{ 0x00010098, "IRQ1_RAW3" },
+		{ 0x0001009c, "IRQ1_RAW4" },
+	};
+	static const uint8_t amps[] = { 0x40, 0x42 };
+	uint32_t value;
+
+	say("cs35l41: what the amplifiers see (%s)\n", why);
+	for (unsigned a = 0; a < sizeof(amps); a++) {
+		for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
+			value = 0;
+			if (!amp_read(amps[a], regs[r].reg, &value)) {
+				say("cs35l41: 0x%02x %s (0x%05x): no answer\n",
+				    amps[a], regs[r].name, regs[r].reg);
+				continue;
+			}
+			say("cs35l41: 0x%02x %s (0x%05x) = 0x%08x\n",
+			    amps[a], regs[r].name, regs[r].reg, value);
+		}
+	}
+}
+
 void
 hakios_cs35l41_init(void)
 {

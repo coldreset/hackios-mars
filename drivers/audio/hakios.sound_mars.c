@@ -329,6 +329,36 @@ pins_on(void)
 	}
 }
 
+/* What the pin controller reads back for the four pins we muxed: if these are not what
+ * pins_on() wrote, the clock never leaves the SoC and the amplifiers are right to say so. */
+static uint32_t
+pin_cfg(unsigned pin)
+{
+	if (tlmm.base == 0) {
+		tlmm.base = ml_io_map(tlmm.phys, tlmm.size);
+	}
+	return rd(tlmm.base + GPIO_CFG(pin));
+}
+
+static uint32_t
+pin_io(unsigned pin)
+{
+	if (tlmm.base == 0) {
+		tlmm.base = ml_io_map(tlmm.phys, tlmm.size);
+	}
+	return rd(tlmm.base + GPIO_IO(pin));
+}
+
+static void
+pins_report(const char *why)
+{
+	say("mars-sound: %s: the pin controller at %#lx reads gpio120 cfg %#x io %#x, gpio121 cfg %#x, "
+	    "gpio122 cfg %#x io %#x, gpio124 cfg %#x (we wrote %#x to clk/ws with output enable)\n",
+	    why, (unsigned long)tlmm.phys,
+	    pin_cfg(120), pin_io(120), pin_cfg(121), pin_cfg(122), pin_io(122), pin_cfg(124),
+	    CFG_MI2S2 | CFG_8MA | CFG_OUTPUT);
+}
+
 /* A parameter for the AFE as a whole (its groups): in the packet, not in shared memory. */
 static bool
 afe_service_param(const char *what, uint32_t module, uint32_t param, const void *data, uint16_t size)
@@ -1092,6 +1122,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (level == 4) {
 		thread_t feeder;
+		unsigned dumps = 0;
 
 		feeder_runs = true;
 		if (kernel_thread_start(feeder_thread, NULL, &feeder) != KERN_SUCCESS) {
@@ -1102,9 +1133,16 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_deallocate(feeder);
 		hakios_audio_set_sink("the mars speakers (CS35L41 on TERT_MI2S_RX, AFE port 0x1004, hakios.sound_mars.c)", darwin_sink);
 		say("mars-sound: WHAT DARWIN PLAYS GOES TO TERT_MI2S_RX (PORT 0x1004) from here on, until the run ends\n");
+		hakios_cs35l41_status("just before Darwin writes");
+		pins_report("just before Darwin writes");
 		lck_mtx_unlock(&mars_sound_lock);
 		while (!stopping) {
 			sleep_ms(5000);
+			if (!stopping && dumps < 3) {
+				dumps++;
+				hakios_cs35l41_status("five seconds in");
+			pins_report("five seconds in");
+			}
 			if (!stopping) {
 				say("mars-sound: Darwin wrote %llu frames, %llu went to the DSP (the rest of the periods: %llu frames of "
 				    "silence), %u periods given back, %u underflows\n", darwin_frames, fed_frames, silent_frames,

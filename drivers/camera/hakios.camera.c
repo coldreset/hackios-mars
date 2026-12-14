@@ -78,6 +78,10 @@
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include <sys/systm.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <sys/namei.h>
+#include <sys/vfs_context.h>
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
@@ -1102,14 +1106,79 @@ select_sensor(unsigned i)
 static const uint8_t *ctab_power, *ctab_tables;
 static uint64_t ctab_size;
 
+/* The tables are in fw/ of the image that travels with the kernel, which hakios_image_file()
+ * reads.  When that lookup comes back empty, the same file is on a mounted volume -- the small
+ * image is mounted at /redwood by stage0, and /hakios is the name it had -- so try there too,
+ * by path, before giving up. */
+static const uint8_t *
+tab_from_path(const char *name, uint64_t *size)
+{
+	static const char *dirs[] = { "/redwood/fw", "/hakios/fw", "/fw" };
+	char path[80];
+	vfs_context_t context = vfs_context_kernel();
+	struct vnode_attr attributes;
+	vnode_t vnode = NULLVP;
+	uint8_t *data;
+	int left = 0, error;
+
+	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			say("camera: %s: not there\n", path);
+			continue;
+		}
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
+		    attributes.va_data_size > (64u << 20)) {
+			vnode_put(vnode);
+			continue;
+		}
+		data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+		if (data == NULL) {
+			vnode_put(vnode);
+			continue;
+		}
+		error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+		    vfs_context_ucred(context), &left, vfs_context_proc(context));
+		vnode_put(vnode);
+		if (error != 0 || left != 0) {
+			say("camera: %s: read error %d, %d bytes left\n", path, error, left);
+			kfree_data(data, attributes.va_data_size);
+			continue;
+		}
+		say("camera: the tables are at %s, %llu bytes\n", path, (unsigned long long)attributes.va_data_size);
+		*size = attributes.va_data_size;
+		return data;
+	}
+	return NULL;
+}
+
 static bool
 ctab_load(void)
 {
 	const uint8_t *at, *end;
 
 	ctab = (const struct ctab_head *)hakios_image_file("fw", hw->tab, &ctab_size, NULL);
+	if (ctab != NULL && (ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 ||
+	    ctab->modes == 0 || ctab->modes > 32)) {
+		/* The image has something under that name, but not a table: say what, then look on
+		 * the volumes that are mounted. */
+		say("camera: the image's %s is %llu bytes, magic \"%.8s\", modes %u: not a table\n", hw->tab,
+		    (unsigned long long)ctab_size, (const char *)ctab->magic, ctab->modes);
+		ctab = NULL;
+	}
+	if (ctab == NULL) {
+		const uint8_t *from_disk = tab_from_path(hw->tab, &ctab_size);
+
+		if (from_disk != NULL) {
+			ctab = (const struct ctab_head *)from_disk;
+		} else {
+			say("camera: nothing under %s on /redwood, /hakios or / either\n", hw->tab);
+		}
+	}
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
-	    ctab->modes > 16) {
+	    ctab->modes > 32) {
 		say("camera: no %s (RWCTAB02) in fw/ of the small image (made from fw-camera/ when it is built)\n", hw->tab);
 		ctab = NULL;
 		return false;

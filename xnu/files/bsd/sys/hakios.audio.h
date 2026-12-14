@@ -84,7 +84,9 @@ bool hakios_cs35l41_prepare(void);
 bool hakios_cs35l41_start(void);
 bool hakios_cs35l41_healthy(void);
 void hakios_cs35l41_stop(void);
-void hakios_cs35l41_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
+void hakios_cs35l41_quiesce(void);
+/** what the amplifiers see of the interface they are wired to (CLOCK_DETECT_1, IRQ1 status), at @why */
+void hakios_cs35l41_status(const char *why);     /* powered down at once, without sleeping: on a panic's way out */
 
 /*
  * The speakers' guard (drivers/audio/hakios.guard.c): what the samples go through in the feeder on their
