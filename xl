@@ -258,6 +258,9 @@ run() { # run <oem command> <label>
 	fi
 	local live=; live_loader && live=1
 	fb $1 >/dev/null
+	# (the loader answers "idle" for a moment after oem run, before the kernel says it is
+	#  running: polling at once ends the wait and fetches a log the kernel has not written yet)
+	[ "$1" = "oem run" ] && sleep 4
 	if [ -n "$live" ] && [ "$1" != "oem selftest" ]; then
 		# the loader goes on answering: ask every two seconds until the result is no longer "running".
 		# XL_FOLLOW=N: fetch the log as it stands every N seconds as well, so that a phone that

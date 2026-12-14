@@ -203,7 +203,7 @@ struct sensor_hw {
 	unsigned        sda, scl, reset;
 	uint32_t        mclk_cmd, mclk_cbcr;
 	unsigned        mclk_pin;
-	struct supply   vana, vdig, vio, vaf;
+	struct supply   vana, vdig, vio, vaf, vcustom1;
 	unsigned        csiphy;
 	uint32_t        phy_cbcr, timer_cmd, timer_cbcr;
 	uint8_t         regs;           /* the exposure registers: REGS_OV_PAGED, REGS_SMIA or REGS_OV16 */
@@ -218,47 +218,55 @@ enum {
 	REGS_OV16,                      /* OmniVision, 16-bit addresses: exposure 0x3500.., gain 0x3508, VTS 0x380e, hold 0x3208 */
 };
 /*
- * The numbers below are the phone's own dtbo, the overlay whose qcom,board-id is <0x10008 0x00>:
- * cam-sensor0 csiphy 2, CCI 1, MCLK1 pin 101, reset 16, cam_vana 0x83 (2,800,000 uV), cam_vdig 0x82
- * (1,056,000 uV); cam-sensor1 csiphy 3, CCI 0, MCLK0 pin 100, reset 17; cam-sensor2 csiphy 1, CCI 1,
- * MCLK3 pin 103, reset 117; cam-sensor3 csiphy 0, CCI 0, MCLK2 pin 102, reset 106.
+ * The numbers below are the phone's live device tree, read from the running Android at
+ * /sys/firmware/devicetree/base (2026-12-14): the merged tree ABL hands the kernel, not an
+ * overlay picked out of dtbo.img -- dtbo.img holds several overlays with the same
+ * qcom,board-id <0x10008 0x00> and only one of them is the one this phone uses.
  *
- * The vendor kernel's mars-sm8350-camera-sensor.dtsi is a different variant of this board -- its
- * front sensor is on csiphy 5 and MCLK5, and its wide sensor's cam_vana is 2.2 V switched by GPIO 12
- * (it still carries the comment about the module it replaced, OV48C at 2.8 V). Adopting its numbers
- * would move four correct sensors onto pins they are not wired to, so the dtbo wins every disagreement.
+ * cam-sensor0 (wide)   csiphy 1, CCI 1 (GPIO 109/110), MCLK1 (GPIO 101), reset 16,
+ *                      VANA camera_wide_vana_ldo 2.2 V via GPIO 12, VDIG camera_wide_dvdd_ldo
+ *                      1.1 V via GPIO 175, VIO PM8008i L5, VAF PM8008i L7;
+ * cam-sensor1 (front)  csiphy 5, CCI 0 (GPIO 107/108), MCLK5 (GPIO 105), reset 17,
+ *                      VANA camera_front_vana_ldo 2.8 V via GPIO 93, VDIG camera_front_dvdd_ldo
+ *                      1.05 V via GPIO 93, VIO PM8008i L5;
+ * cam-sensor2 (ultra)  csiphy 2, CCI 0 (GPIO 107/108), MCLK2 (GPIO 102), reset 117,
+ *                      VANA PM8008i L4, VDIG PM8008i L2, VIO PM8008i L5;
+ * cam-sensor3 (tele)   csiphy 0, CCI 1 (GPIO 109/110), MCLK0 (GPIO 100), reset 106,
+ *                      VANA PM8008i L3, VDIG PM8008i L1, VIO PM8008i L5, VAF PM8350c L9.
+ *
+ * The csiphy branch clocks and the phytimer clocks are from the vendor camcc-lahaina.c:
+ * csiphy0..5 enable/halt 0xe0c4, 0xe0e4, 0xe104, 0xe128, 0xe148, 0xe168;
+ * csi0..5phytimer cmd 0xe0a8, 0xe0c8, 0xe0e8, 0xe10c, 0xe12c, 0xe14c and
+ * cbcr 0xe0c0, 0xe0e0, 0xe100, 0xe124, 0xe144, 0xe164.
  */
 static const struct sensor_hw sensors[] = {
-	{       /* cam-sensor0: S5KGN2, CCI 1 master 1 (GPIO 109/110), reset GPIO 16, MCLK1 (GPIO 101), csiphy 2;
-		 * VANA: camera_wide_vana_ldo, a fixed 2.8 V regulator switched by GPIO 66 (ramp 135 us).
+	{       /* cam-sensor0: S5KGN2, csiphy 1, CCI 1 master 1 (GPIO 109/110), reset GPIO 16, MCLK1 (GPIO 101).
 		 * C-PHY: three trios (the module file says so), the one sensor here that is not D-PHY. */
 		.name = "wide (S5KGN2)", .tab = "camera-s5kgn2.tab", .bus_name = "CCI 1 master 1", .sda = 109, .scl = 110, .reset = 16,
 		.mclk_cmd = 0xe01c, .mclk_cbcr = 0xe034, .mclk_pin = 101,
-		.vana = { SUPPLY_GPIO, 0, 2800, 66, 135 }, .vdig = { SUPPLY_LDO, 2, 1056, 0, 0 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
-		.vaf = { SUPPLY_LDO, 7, 2800, 0, 0 },
-		.csiphy = 2, .phy_cbcr = 0xe104, .timer_cmd = 0xe0e8, .timer_cbcr = 0xe100, .regs = REGS_SMIA, .bayer = 2,
+		.vana = { SUPPLY_GPIO, 0, 2200, 12, 135 }, .vdig = { SUPPLY_GPIO, 0, 1100, 175, 135 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
+		.vaf = { SUPPLY_LDO, 7, 3104, 0, 0 }, .vcustom1 = { SUPPLY_LDO, 6, 3104, 0, 0 },
+		.csiphy = 1, .phy_cbcr = 0xe0e4, .timer_cmd = 0xe0c8, .timer_cbcr = 0xe0e0, .regs = REGS_SMIA, .bayer = 2,
 		.pattern_bayer = 2, .chip = "S5KGN2", .gain_unity = 32, .gain_max = 0x800,
 	},
-	{       /* cam-sensor1: S5K3T2, CCI 0 master 0 (GPIO 107/108), reset GPIO 17, MCLK0 (GPIO 100), csiphy 3 */
+	{       /* cam-sensor1: S5K3T2, csiphy 5, CCI 0 master 0 (GPIO 107/108), reset GPIO 17, MCLK5 (GPIO 105) */
 		.name = "front (S5K3T2)", .tab = "camera-s5k3t2.tab", .bus_name = "CCI 0 master 0", .sda = 107, .scl = 108, .reset = 17,
-		.mclk_cmd = 0xe000, .mclk_cbcr = 0xe018, .mclk_pin = 100,
-		.vana = { SUPPLY_LDO, 5, 2800, 0, 0 }, .vdig = { SUPPLY_LDO, 1, 1200, 0, 0 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
-		.csiphy = 3, .phy_cbcr = 0xe128, .timer_cmd = 0xe10c, .timer_cbcr = 0xe124, .regs = REGS_SMIA, .bayer = 2,
+		.mclk_cmd = 0xe08c, .mclk_cbcr = 0xe0a4, .mclk_pin = 105,
+		.vana = { SUPPLY_GPIO, 0, 2800, 93, 135 }, .vdig = { SUPPLY_GPIO, 0, 1050, 93, 135 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
+		.csiphy = 5, .phy_cbcr = 0xe168, .timer_cmd = 0xe14c, .timer_cbcr = 0xe164, .regs = REGS_SMIA, .bayer = 2,
 		.pattern_bayer = 2, .chip = "S5K3T2", .gain_unity = 32, .gain_max = 0x800,
 	},
-	{       /* cam-sensor2: OV13B10, CCI 1 master 1 (GPIO 109/110), reset GPIO 117, MCLK3 (GPIO 103), csiphy 1 */
-		.name = "ultra-wide (OV13B10)", .tab = "camera-ov13b10.tab", .bus_name = "CCI 1 master 1", .sda = 109, .scl = 110, .reset = 117,
-		.mclk_cmd = 0xe054, .mclk_cbcr = 0xe06c, .mclk_pin = 103,
-		.vana = { SUPPLY_LDO, 4, 2700, 0, 0 }, .vdig = { SUPPLY_LDO, 1, 1200, 0, 0 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
-		.csiphy = 1, .phy_cbcr = 0xe0e4, .timer_cmd = 0xe0c8, .timer_cbcr = 0xe0e0, .regs = REGS_OV16, .bayer = 3,
+	{       /* cam-sensor2: OV13B10, csiphy 2, CCI 0 master 0 (GPIO 107/108), reset GPIO 117, MCLK2 (GPIO 102) */
+		.name = "ultra-wide (OV13B10)", .tab = "camera-ov13b10.tab", .bus_name = "CCI 0 master 0", .sda = 107, .scl = 108, .reset = 117,
+		.mclk_cmd = 0xe038, .mclk_cbcr = 0xe050, .mclk_pin = 102,
+		.vana = { SUPPLY_LDO, 4, 2700, 0, 0 }, .vdig = { SUPPLY_LDO, 2, 1056, 0, 0 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
+		.csiphy = 2, .phy_cbcr = 0xe104, .timer_cmd = 0xe0e8, .timer_cbcr = 0xe100, .regs = REGS_OV16, .bayer = 3,
 		.pattern_bayer = 2, .chip = "OV13B10", .gain_unity = 0x100, .gain_max = 0xf80,
 	},
-	{       /* cam-sensor3: OV08A10 (the tele, despite "macro" in its dtb supply's name; it has an actuator),
-		 * CCI 0 master 0 (GPIO 107/108), reset GPIO 106, MCLK2 (GPIO 102), csiphy 0;
-		 * VDIG: camera_macro_vdig_ldo, a fixed 1.2 V regulator switched by GPIO 74 (ramp 135 us) */
-		.name = "tele (OV08A10)", .tab = "camera-ov08a10.tab", .bus_name = "CCI 0 master 0", .sda = 107, .scl = 108, .reset = 106,
-		.mclk_cmd = 0xe038, .mclk_cbcr = 0xe050, .mclk_pin = 102,
-		.vana = { SUPPLY_LDO, 3, 2800, 0, 0 }, .vdig = { SUPPLY_GPIO, 0, 1200, 74, 135 }, .vio = { SUPPLY_LDO, 6, 1800, 0, 0 },
+	{       /* cam-sensor3: OV08A10 (tele), csiphy 0, CCI 1 master 1 (GPIO 109/110), reset GPIO 106, MCLK0 (GPIO 100) */
+		.name = "tele (OV08A10)", .tab = "camera-ov08a10.tab", .bus_name = "CCI 1 master 1", .sda = 109, .scl = 110, .reset = 106,
+		.mclk_cmd = 0xe000, .mclk_cbcr = 0xe018, .mclk_pin = 100,
+		.vana = { SUPPLY_LDO, 3, 2800, 0, 0 }, .vdig = { SUPPLY_LDO, 1, 1200, 0, 0 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
 		.csiphy = 0, .phy_cbcr = 0xe0c4, .timer_cmd = 0xe0a8, .timer_cbcr = 0xe0c0, .regs = REGS_OV16, .bayer = 3,
 		.pattern_bayer = 2, .chip = "OV08A10", .gain_unity = 0x100, .gain_max = 0xf80,
 	},
@@ -276,7 +284,7 @@ show_pin(unsigned pin, const char *what)
 }
 
 /* The pins written while powered up, as they were found, to be put back: the reset pin, MCLK's, a supply's. */
-static uint32_t found_reset_cfg, found_reset_io, found_mclk_cfg, found_vana_cfg, found_vana_io;
+static uint32_t found_reset_cfg, found_reset_io, found_mclk_cfg;
 static bool pins_found;
 
 /* the sensor's reset and MCLK pins as they are now (to be put back when it is powered down) */
@@ -306,10 +314,12 @@ struct bus {
 static struct bus pmic_bus = { .name = "the PM8008i's I2C", .sda = PIN_PMIC_SDA, .scl = PIN_PMIC_SCL };
 static struct bus cci_bus;              /* the sensor's (from hw) */
 
+static unsigned i2c_half_us = 5;        /* the half period of the hand-driven I2C, in microseconds */
+
 static void
 half_bit(void)
 {
-	spin_us(5);                     /* 100 kHz at most */
+	spin_us(i2c_half_us);           /* 100 kHz at most, unless cam_i2c_us= slows it */
 }
 
 static void
@@ -477,22 +487,36 @@ bus_take(struct bus *b)
  * A transaction: `out' (the register's address, and for a write the data) written, then for a read
  * `in_count' bytes read after a repeated start. False if anybody did not acknowledge.
  */
+/* 0 = answered, 1 = bus not at rest, 2 = address byte, 3 = data byte, 4 = read address byte */
+static unsigned i2c_fail_stage;
+
 static bool
 i2c_transfer(struct bus *b, uint8_t address, const uint8_t *out, unsigned out_count, uint8_t *in, unsigned in_count)
 {
 	bool answered;
 
+	i2c_fail_stage = 0;
 	if (!bus_take(b)) {
+		i2c_fail_stage = 1;
 		return false;
 	}
 	i2c_start(b);
 	answered = i2c_write(b, (uint8_t)(address << 1));
+	if (!answered) {
+		i2c_fail_stage = 2;
+	}
 	for (unsigned i = 0; answered && i < out_count; i++) {
 		answered = i2c_write(b, out[i]);
+		if (!answered && i2c_fail_stage == 0) {
+			i2c_fail_stage = 3;
+		}
 	}
 	if (answered && in_count != 0) {
 		i2c_start(b);
 		answered = i2c_write(b, (uint8_t)(address << 1 | 1));
+		if (!answered && i2c_fail_stage == 0) {
+			i2c_fail_stage = 4;
+		}
 		for (unsigned i = 0; answered && i < in_count; i++) {
 			in[i] = i2c_read(b, i + 1 < in_count);
 		}
@@ -691,9 +715,9 @@ pgpio_read_all(uint8_t *regs)
 static bool
 sensor_ldo(unsigned n, unsigned mv)
 {
-	const struct supply *all[4] = { &hw->vana, &hw->vdig, &hw->vio, &hw->vaf };
+	const struct supply *all[5] = { &hw->vana, &hw->vdig, &hw->vio, &hw->vaf, &hw->vcustom1 };
 
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < 5; i++) {
 		/* A module file's power step names the supply and whether to switch it on (the value
 		 * is 1, not a voltage), so a value below a millivolt asks only that the rail is one
 		 * of this sensor's. */
@@ -859,9 +883,9 @@ ldo_on(unsigned n, unsigned mv)
 		return false;
 	}
 	if (mv < 1000) {
-		const struct supply *all[4] = { &hw->vana, &hw->vdig, &hw->vio, &hw->vaf };
+		const struct supply *all[5] = { &hw->vana, &hw->vdig, &hw->vio, &hw->vaf, &hw->vcustom1 };
 
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < 5; i++) {
 			if (all[i]->kind == SUPPLY_LDO && all[i]->ldo == n) {
 				mv = all[i]->mv;
 				break;
@@ -967,7 +991,7 @@ ldo_off(unsigned n)
 #define MCLK_N                  (hw->mclk_cmd + 12)
 #define MCLK_D                  (hw->mclk_cmd + 16)
 #define MCLK_CBCR               (hw->mclk_cbcr)         /* [0] enable, [31] the clock is off */
-#define TITAN_TOP_GDSCR         0xc194          /* [0] collapse, [11] keep the registers, [31] on */
+#define TITAN_TOP_GDSCR         0xc120          /* [0] collapse, [11] keep the registers, [31] on. reg=<0xad0c120 0x04> in this phone's DT (cam_cc_titan_top_gdsc) */
 #define CBCR_OFF                (1u << 31)
 #define CMD_UPDATE              1u
 #define CMD_ROOT_EN             2u      /* [1] force the root on */
@@ -1170,6 +1194,37 @@ pll2_down(void)
 	say("camera: camcc's PLL2 off (mode %#x)\n", rd(camcc + PLL2_BASE + PLL2_MODE));
 }
 
+/* camcc's AHB bus clocks.  The clock controller's registers need them, and without them the
+ * MCLK branch stays halted whatever its RCG says.  Android has them on long before it asks for
+ * an MCLK. */
+static bool
+ahb_on(void)
+{
+	static const struct { const char *name; uint32_t cbcr; } b[] = {
+		{ "cpas_ahb", 0xc0d0 }, { "core_ahb", 0xc12c },
+	};
+
+	say("camera: slow_ahb RCG cmd %#x cfg %#x\n", rd(camcc + 0x7058), rd(camcc + 0x705c));
+	for (unsigned i = 0; i < sizeof(b) / sizeof(b[0]); i++) {
+		uint32_t found = rd(camcc + b[i].cbcr);
+
+		say("camera: %s (camcc %#x) reads %#x\n", b[i].name, b[i].cbcr, found);
+		if (!(found & 1)) {
+			wr(camcc + b[i].cbcr, found | 1);
+			for (unsigned waited = 0; rd(camcc + b[i].cbcr) & CBCR_OFF; waited += 10) {
+				if (waited > 500) {
+					say("camera: %s does not come on (%#x)\n", b[i].name, rd(camcc + b[i].cbcr));
+					give_up("an AHB clock that does not come on");
+					return false;
+				}
+				spin_us(10);
+			}
+		}
+		say("camera: %s now %#x\n", b[i].name, rd(camcc + b[i].cbcr));
+	}
+	return true;
+}
+
 /* MCLK at 19.2 MHz from the crystal itself, or at 24 MHz from PLL2 (khz: the module file's rate) */
 static bool
 mclk_on(uint32_t khz)
@@ -1185,6 +1240,9 @@ mclk_on(uint32_t khz)
 	found_mclk_mnd[2] = rd(camcc + MCLK_D);
 	if (found_mclk_cbcr & 1) {
 		give_up("MCLK is on already (somebody else's)");
+		return false;
+	}
+	if (!ahb_on()) {
 		return false;
 	}
 	if (pll) {
@@ -1431,9 +1489,46 @@ sensor_address(void)
 	return (uint8_t)(ctab->slave >> 1);    /* (the module file's is the 8-bit one) */
 }
 
-static bool chip_enable_switched, powered, reset_driven, vana_gpio_switched;
+/*
+ * The pins a switched fixed-regulator supply was turned on with, and how they were found: one
+ * sensor can have two (the wide sensor's VANA and VDIG), so one saved pin is not enough.
+ */
+struct gpio_saved { uint16_t gpio; uint32_t cfg, io; bool on; };
+static struct gpio_saved gpio_saved[4];
+static unsigned gpio_saved_n;
 
-/* A GPIO-switched supply (the wide sensor's VANA, the ultra-wide's VDIG): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
+static struct gpio_saved *
+gpio_saved_for(uint16_t gpio, bool save)
+{
+	for (unsigned i = 0; i < gpio_saved_n; i++) {
+		if (gpio_saved[i].gpio == gpio) {
+			return &gpio_saved[i];
+		}
+	}
+	if (!save || gpio_saved_n == sizeof(gpio_saved) / sizeof(gpio_saved[0])) {
+		return NULL;
+	}
+	gpio_saved[gpio_saved_n].gpio = gpio;
+	gpio_saved[gpio_saved_n].cfg = 0;
+	gpio_saved[gpio_saved_n].io = 0;
+	gpio_saved[gpio_saved_n].on = false;
+	return &gpio_saved[gpio_saved_n++];
+}
+
+static bool
+gpio_supply_switched(void)
+{
+	for (unsigned i = 0; i < gpio_saved_n; i++) {
+		if (gpio_saved[i].on) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool chip_enable_switched, powered, reset_driven;
+
+/* A GPIO-switched supply (the wide sensor's VANA and VDIG, the front sensor's two): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
 static bool
 supply_on(const struct supply *s)
 {
@@ -1441,9 +1536,17 @@ supply_on(const struct supply *s)
 		return ldo_on(s->ldo, s->mv);
 	}
 	if (s->kind == SUPPLY_GPIO) {
-		found_vana_cfg = rd(GPIO_CFG(s->gpio));
-		found_vana_io = rd(GPIO_IO(s->gpio));
-		vana_gpio_switched = true;
+		struct gpio_saved *g = gpio_saved_for(s->gpio, true);
+
+		if (g == NULL) {
+			give_up("more switched supplies than pins saved");
+			return false;
+		}
+		if (!g->on) {
+			g->cfg = rd(GPIO_CFG(s->gpio));
+			g->io = rd(GPIO_IO(s->gpio));
+			g->on = true;
+		}
 		wr(GPIO_IO(s->gpio), 2);
 		wr(GPIO_CFG(s->gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
 		if ((rd(GPIO_CFG(s->gpio)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) || !(rd(GPIO_IO(s->gpio)) & 2)) {
@@ -1463,13 +1566,17 @@ supply_off(const struct supply *s)
 {
 	if (s->kind == SUPPLY_LDO) {
 		ldo_off(s->ldo);
-	} else if (s->kind == SUPPLY_GPIO && vana_gpio_switched) {
-		wr(GPIO_IO(s->gpio), 0);
-		spin_us(10);
-		wr(GPIO_IO(s->gpio), found_vana_io & 2);
-		wr(GPIO_CFG(s->gpio), found_vana_cfg);
-		vana_gpio_switched = false;
-		say("camera: gpio%u back as it was found: the fixed regulator off\n", s->gpio);
+	} else if (s->kind == SUPPLY_GPIO) {
+		struct gpio_saved *g = gpio_saved_for(s->gpio, false);
+
+		if (g != NULL && g->on) {
+			wr(GPIO_IO(s->gpio), 0);
+			spin_us(10);
+			wr(GPIO_IO(s->gpio), g->io & 2);
+			wr(GPIO_CFG(s->gpio), g->cfg);
+			g->on = false;
+			say("camera: gpio%u back as it was found: the fixed regulator off\n", s->gpio);
+		}
 	}
 }
 
@@ -1488,7 +1595,8 @@ static bool
 power_step(const struct ctab_entry *e, bool up)
 {
 	const struct supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig :
-	    e->address == 3 ? &hw->vio : e->address == 4 ? &hw->vaf : NULL;
+	    e->address == 3 ? &hw->vio : e->address == 4 ? &hw->vaf :
+	    e->address == 6 ? &hw->vcustom1 : NULL;
 
 	switch (e->address) {
 	case 8:
@@ -1508,7 +1616,7 @@ power_step(const struct ctab_entry *e, bool up)
 			mclk_off();
 		}
 		break;
-	case 1: case 2: case 3: case 4:
+	case 1: case 2: case 3: case 4: case 6:
 		if (s->kind == SUPPLY_NONE) {
 			give_up("a supply the device tree does not give this sensor");
 			return false;
@@ -1520,12 +1628,6 @@ power_step(const struct ctab_entry *e, bool up)
 		} else {
 			supply_off(s);
 		}
-		break;
-	case 6:
-		/* A custom GPIO, which this board's device tree does not declare for any of its four
-		 * sensors (the phone's own camera driver writes it for the module the table came from).
-		 * Passed over: the sequence that follows is what puts the rails up. */
-		say("camera: kind 6 (a custom GPIO) at %#x: not declared here, passed over\n", e->data);
 		break;
 	default:
 		say("camera: a power step of kind %u, which this does not know\n", e->address);
@@ -1542,7 +1644,7 @@ static void
 power_down(void)
 {
 	bool was = powered || mclk_switched || gdsc_switched || reset_driven || chip_enable_switched || pgpio_changed ||
-	    vana_gpio_switched;
+	    gpio_supply_switched();
 	uint32_t count = 0;
 	const struct ctab_entry *e = ctab != NULL ? ctab_block(ctab_power, 2, "pwrdn", &count) : NULL;
 
@@ -1696,6 +1798,24 @@ power_up(void)
 	return true;
 }
 
+static void
+sample_mclk(void)
+{
+	unsigned ones = 0, changes = 0;
+	bool prev = (rd(GPIO_IO(hw->mclk_pin)) & 1) != 0;
+
+	for (unsigned i = 0; i < 4000; i++) {
+		bool v = (rd(GPIO_IO(hw->mclk_pin)) & 1) != 0;
+
+		ones += v;
+		if (v != prev) {
+			changes++;
+		}
+		prev = v;
+	}
+	say("camera: the MCLK pin (gpio%u) sampled 4000 times: %u high, %u level changes\n", hw->mclk_pin, ones, changes);
+}
+
 static bool
 read_chip_id(void)
 {
@@ -1710,16 +1830,33 @@ read_chip_id(void)
 	 * unanswered transfer used to end the camera for the rest of the run. It is asked again, for as
 	 * long as the sensor's own data sheet would have it waiting.
 	 */
-	unsigned go;
+	unsigned go, phase;
 
-	for (go = 0; go < 20; go++) {
-		if (i2c_transfer(&cci_bus, sensor_address(), out == 2 ? where : where + 1, out, id, in)) {
+	for (phase = 0; phase < 2; phase++) {
+		for (go = 0; go < 50; go++) {
+			if (i2c_transfer(&cci_bus, sensor_address(), out == 2 ? where : where + 1, out, id, in)) {
+				break;
+			}
+			wait_ms(2);
+		}
+		if (go < 50) {
 			break;
 		}
-		wait_ms(2);
+		say("camera: the %s sensor still does not answer at %#04x (stage %u); reset pulse %s\n", hw->name,
+		    sensor_address(), i2c_fail_stage, phase == 0 ? "now" : "not again");
+		if (phase == 0) {
+			reset_pin(false);
+			wait_ms(2);
+			reset_pin(true);
+			wait_ms(5);
+		}
 	}
-	if (go == 20) {
-		say("camera: the %s sensor does not answer at %#04x\n", hw->name, sensor_address());
+	if (phase == 2) {
+		uint8_t one = 0, id1[4] = { 0, 0, 0, 0 };
+		bool ok1 = i2c_transfer(&cci_bus, sensor_address(), &one, 1, id1, in);
+
+		say("camera: the %s sensor does not answer at %#04x (stage %u); one-byte register address: %s, stage %u\n",
+		    hw->name, sensor_address(), i2c_fail_stage, ok1 ? "answered" : "not answered", i2c_fail_stage);
 		return false;
 	}
 	if (go != 0) {
@@ -1731,6 +1868,38 @@ read_chip_id(void)
 	say("camera: the %s sensor's chip ID: %#06x (%s)\n", hw->name, chip, (chip & ctab->id_mask) == (ctab->id & ctab->id_mask) ?
 	    "as Android expects" : "NOT what Android expects");
 	return (chip & ctab->id_mask) == (ctab->id & ctab->id_mask);
+}
+
+/*
+ * What the pins and the sensor's bus look like once the power sequence is over: the pins themselves, the
+ * bus with no pull-up of ours (the board's are then the only thing holding it high), and who answers on it.
+ */
+static void
+cci_look(void)
+{
+	unsigned sda = hw->sda, scl = hw->scl;
+	unsigned found = 0;
+
+	show_pin(hw->reset, "the sensor's reset, after power-up");
+	show_pin(hw->mclk_pin, "the sensor's MCLK, after power-up");
+	show_pin(sda, "the sensor's CCI data, after power-up");
+	show_pin(scl, "the sensor's CCI clock, after power-up");
+	wr(GPIO_IO(sda), 0);
+	wr(GPIO_CFG(sda), 0);
+	wr(GPIO_IO(scl), 0);
+	wr(GPIO_CFG(scl), 0);
+	spin_us(200);
+	say("camera: the CCI pins with no pull of ours: data (gpio%u) %u, clock (gpio%u) %u, half period %u us\n", sda,
+	    (unsigned)(rd(GPIO_IO(sda)) & 1), scl, (unsigned)(rd(GPIO_IO(scl)) & 1), i2c_half_us);
+	for (unsigned a = 0x08; a <= 0x77; a++) {
+		uint8_t w[2] = { 0x00, 0x00 }, v = 1;
+
+		if (i2c_transfer(&cci_bus, (uint8_t)a, w, 2, &v, 1)) {
+			say("camera: something answers at 0x%02x on the sensor's CCI bus: 0x0000 reads %02x\n", a, v);
+			found++;
+		}
+	}
+	say("camera: %u of 112 addresses answered on the sensor's CCI bus\n", found);
 }
 
 /*
@@ -2005,39 +2174,49 @@ say_levels(const char *name)
  * regulator framework votes them up when the cameras are opened; here nothing had, so the PM8008i
  * had no supply at all and no bus could reach it.
  */
+#define FEED_ENABLE     0x4             /* VRM registers (vendor qcom-rpmh-regulator.c):
+							   0x0 = voltage in millivolts, 0x4 = enable, 0x8 = mode */
+
+struct feed_rail {
+	const char *name;
+	uint32_t millivolts;            /* device tree init-voltage */
+	uint32_t mode;                  /* 6 = AUTO (SMPS and BOB), 7 = HPM (LDO) */
+};
+
 static bool
 feed_rails(bool on)
 {
-	static const char *names[] = { "smpb12", "bobc1" };
+	static const struct feed_rail rails[] = {
+		{ "smpb12", 1256, 6 },  /* pm8350_s12: L1/L2 of the PM8008i (pm8008i_l1/l2-supply) */
+		{ "bobc1", 3008, 6 },   /* pm8350c_bob: L3/L4/L6/L7 of the PM8008i */
+		{ "smpc1", 1880, 6 },   /* pm8350c_s1: L5 of the PM8008i (its VIO, 1.8 V) */
+		{ "ldoc7", 3008, 7 },   /* pm8350c_l7: feeds camera_wide_dvdd_ldo (1.1 V, gpio 175) */
+	};
 	uint16_t levels[16];
 	unsigned count;
-	uint32_t addresses[4], values[4];
+	uint32_t addresses[12], values[12];
 	unsigned n = 0;
 
 	if (rsc == 0) {
 		rsc = ml_io_map(RSC_PHYS, 0x10000);
 	}
-	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		uint32_t base = rpmh_resource(names[i], levels, 16, &count);
-		unsigned top = count > 1 ? count - 1 : 0;
-		unsigned selector = count == 1 ? levels[0] : top;
+	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+		uint32_t base = rpmh_resource(rails[i].name, levels, 16, &count);
 
 		if (base == 0) {
-			say("camera: RPMh has no levels for %s\n", names[i]);
+			say("camera: RPMh has no resource %s\n", rails[i].name);
 			return false;
 		}
+		say("camera: %s at %#x: %s %u mV, mode %u\n", rails[i].name, base, on ? "on at" : "off", rails[i].millivolts, rails[i].mode);
 		if (on) {
-			addresses[n] = base;
-			values[n++] = selector;                     /* the rail's level, as cmd_db spells it */
-			addresses[n] = base + FEED_MODE;
-			values[n++] = FEED_MODE_HPM;
+			addresses[n] = base;                values[n++] = rails[i].millivolts;
+			addresses[n] = base + FEED_MODE;    values[n++] = rails[i].mode;
+			addresses[n] = base + FEED_ENABLE;  values[n++] = 1;
 		} else {
-			addresses[n] = base;
-			values[n++] = 0;                            /* level 0 is off */
+			addresses[n] = base + FEED_ENABLE;  values[n++] = 0;
 		}
-		say("camera: %s at %#x, %u levels, selector %u (first %u, last %u)\n", names[i], base, count, selector, levels[0], levels[top]);
 	}
-	if (n == 0 || n > 4) {
+	if (n == 0 || n > 12) {
 		return false;
 	}
 	return rpmh_write(n, addresses, values);
@@ -2968,7 +3147,7 @@ paths_down(void)
 static bool
 titan_up(void)
 {
-	static vm_offset_t csiphys[4];
+	static vm_offset_t csiphys[6];
 
 	if (csid == 0) {
 		csid = ml_io_map(CSID_PHYS, 0x1000);
@@ -4667,6 +4846,8 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		power_down();
 	} else if (level >= 2) {
 		if (ctab_load() && power_up() && healthy()) {
+			sample_mclk();
+			cci_look();
 			(void)read_chip_id();
 			(void)healthy();
 			show_ldos();
@@ -4687,6 +4868,14 @@ hakios_camera_init(void)
 		return;
 	}
 	level = level > 5 ? 5 : level;
+	{
+		uint32_t us = 0;
+
+		if (PE_parse_boot_argn("cam_i2c_us", &us, sizeof(us)) && us >= 1 && us <= 200) {
+			i2c_half_us = us;
+			printf("camera: the hand-driven I2C half period is %u us (cam_i2c_us)\n", us);
+		}
+	}
 	uint32_t fake_n = 0;
 
 	fake = level == 5 && PE_parse_boot_argn("cam_fake", &fake_n, sizeof(fake_n)) && fake_n != 0;
