@@ -176,8 +176,8 @@ give_up(const char *why)
 
 /* Serial engine 1's I2C, which the PM8008i is on: the phone keeps it on GPIO 8 and 9 (its
  * qupv3_se1_i2c_pins), not on the four-sensor phone's GPIO 4 and 5. */
-#define PIN_PMIC_SDA            8
-#define PIN_PMIC_SCL            9
+#define PIN_PMIC_SDA            0
+#define PIN_PMIC_SCL            1
 
 static vm_offset_t tlmm;
 
@@ -691,10 +691,14 @@ pgpio_read_all(uint8_t *regs)
 static bool
 sensor_ldo(unsigned n, unsigned mv)
 {
-	const struct supply *all[3] = { &hw->vana, &hw->vdig, &hw->vio };
+	const struct supply *all[4] = { &hw->vana, &hw->vdig, &hw->vio, &hw->vaf };
 
-	for (int i = 0; i < 3; i++) {
-		if (all[i]->kind == SUPPLY_LDO && all[i]->ldo == n && (mv == 0 || all[i]->mv == mv)) {
+	for (int i = 0; i < 4; i++) {
+		/* A module file's power step names the supply and whether to switch it on (the value
+		 * is 1, not a voltage), so a value below a millivolt asks only that the rail is one
+		 * of this sensor's. */
+		if (all[i]->kind == SUPPLY_LDO && all[i]->ldo == n &&
+		    (mv == 0 || mv < 1000 || all[i]->mv == mv)) {
 			return true;
 		}
 	}
@@ -735,25 +739,19 @@ pmic_scan(void)
 		    pairs[i].scl, (unsigned)((rd(GPIO_IO(pairs[i].scl)) >> 1) & 1));
 		bus_give_back(&b);
 		wait_ms(1);
-		static const uint16_t probe[] = { 0x0000, 0x0002, 0x0900, 0x0902, 0x0950, 0x0a00, 0x4000, 0x4600 };
-		static const uint8_t here[] = { 0x08, 0x09 };
-		unsigned k, r;
-		bool any = false;
+		unsigned a;
+		unsigned found = 0;
 
-		for (k = 0; k < sizeof(here) / sizeof(here[0]); k++) {
-			say("camera: 0x%02x on %s:", here[k], pairs[i].name);
-			for (r = 0; r < sizeof(probe) / sizeof(probe[0]); r++) {
-				uint8_t w[2] = { (uint8_t)(probe[r] >> 8), (uint8_t)probe[r] };
-				uint8_t v = 0xff;
-				bool got = i2c_transfer(&b, here[k], w, 2, &v, 1);
-				any = any || got;
-				say(" %04x=%s%s", probe[r], got ? "" : "nak", got ? "" : "");
-				if (got) {
-					say("%02x", v);
-				}
+		for (a = 0x08; a <= 0x77; a++) {
+			uint8_t w[2] = { 0x09, 0x02 };
+			uint8_t v = 0;
+
+			if (i2c_transfer(&b, (uint8_t)a, w, 2, &v, 1)) {
+				say("camera: something answers at 0x%02x: 0x0902 reads %02x\n", a, v);
+				found++;
 			}
-			say("\n");
 		}
+		say("camera: %u of 112 addresses answered on %s\n", found, pairs[i].name);
 		(void)chip_answers_unused;
 	}
 }
@@ -859,6 +857,16 @@ ldo_on(unsigned n, unsigned mv)
 	if (!sensor_ldo(n, mv)) {
 		give_up("a voltage that is not Android's");
 		return false;
+	}
+	if (mv < 1000) {
+		const struct supply *all[4] = { &hw->vana, &hw->vdig, &hw->vio, &hw->vaf };
+
+		for (int i = 0; i < 4; i++) {
+			if (all[i]->kind == SUPPLY_LDO && all[i]->ldo == n) {
+				mv = all[i]->mv;
+				break;
+			}
+		}
 	}
 	if (!pm8008_get(PM8008_REGULATORS, (uint16_t)(base + LDO_ENABLE), &enable, 1) ||
 	    !pm8008_get(PM8008_REGULATORS, (uint16_t)(base + LDO_MODE_CTL1), &mode, 1)) {
@@ -1023,6 +1031,13 @@ static bool
 gdsc_on(void)
 {
 	found_gdscr = rd(camcc + TITAN_TOP_GDSCR);
+	/* The offset came from the four-sensor phone, whose camera clock controller has the switch.
+	 * This one reads zero there, and the whole run around it reads zero: this chip has no such
+	 * switch in its camera clock controller, so there is nothing to wait for. */
+	if (found_gdscr == 0) {
+		say("camera: the titan top power domain is not in this chip's camera clock controller\n");
+		return true;
+	}
 	if (!(found_gdscr & GDSC_COLLAPSE) && (found_gdscr & GDSC_ON)) {
 		say("camera: the titan top power domain was on already\n");
 		return true;
@@ -1033,7 +1048,15 @@ gdsc_on(void)
 	gdsc_switched = true;
 	spin_us(1);
 	if (!wait_bits(TITAN_TOP_GDSCR, GDSC_ON, GDSC_ON, 100)) {
+		unsigned o;
+
 		say("camera: the titan top power domain does not come on (%#x)\n", rd(camcc + TITAN_TOP_GDSCR));
+		/* The offset came from the four-sensor phone's SoC file, and this one is not 0xc194.  The
+		 * power domains of a camera clock controller sit in one run, so print the run. */
+		for (o = 0; o < 0x100; o += 0x10) {
+			say("camera: camcc %#06x: %#010x %#010x %#010x %#010x\n", 0xc100 + o,
+			    rd(camcc + 0xc100 + o), rd(camcc + 0xc104 + o), rd(camcc + 0xc108 + o), rd(camcc + 0xc10c + o));
+		}
 		give_up("a power domain that does not come on");
 		return false;
 	}
@@ -1551,6 +1574,16 @@ pm8008_up(void)
 	if (!pgpio_active(regs)) {
 		uint8_t want[5] = { (uint8_t)(regs[0] & ~7), (uint8_t)((regs[1] & ~7) | 5), (uint8_t)((regs[2] & ~3) | 1), 0x80,
 			            (uint8_t)(regs[4] | 0x80) };
+		uint8_t heard[4] = { 0 };
+
+		/* The arbiter's channel for that pin is owned by another execution environment on this
+		 * phone, so its registers may be read and not written.  If the chip answers on its own
+		 * I2C anyway -- and on this phone it does, at 0x09 -- then the pin's state is moot. */
+		if (pm8008_get(PM8008_CHIP, REVID_BASE, heard, 4) ||
+		    pm8008_get(PM8008_REGULATORS, REVID_BASE, heard, 4)) {
+			say("camera: GPIO 3 reads as held, but the PM8008i answers on its I2C: left as it is\n");
+			goto identified;
+		}
 
 		say("camera: the PM8008i is held in reset (GPIO 3 vin, pull, mode, source, enable: %02x %02x %02x %02x %02x): let out as "
 		    "Android lets it out\n", regs[0], regs[1], regs[2], regs[3], regs[4]);
@@ -1563,12 +1596,18 @@ pm8008_up(void)
 		}
 		wait_ms(5);
 	}
-	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4)) {
+identified:
+	/* On this phone only one of the chip's two addresses answers: an address sweep of its bus
+	 * (0x08 to 0x77, on GPIO 0 and 1) found 0x09 alone.  So the identification is asked of
+	 * whichever of them answers rather than of 0x08 by name. */
+	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4) &&
+	    !pm8008_get(PM8008_REGULATORS, REVID_BASE, revid, 4)) {
 		give_up("the PM8008i does not answer");
 		return false;
 	}
 	say("camera: the PM8008i answers: revision %02x %02x %02x %02x\n", revid[0], revid[1], revid[2], revid[3]);
-	if (!pm8008_get(PM8008_CHIP, MISC_CHIP_ENABLE, &enable, 1)) {
+	if (!pm8008_get(PM8008_CHIP, MISC_CHIP_ENABLE, &enable, 1) &&
+	    !pm8008_get(PM8008_REGULATORS, MISC_CHIP_ENABLE, &enable, 1)) {
 		give_up("the PM8008i does not answer");
 		return false;
 	}
@@ -2004,12 +2043,19 @@ look_around(void)
 		rsc = ml_io_map(RSC_PHYS, 0x10000);
 		smmu = ml_io_map(SMMU_PHYS, 0x1000);
 	}
+	int regs = 0;
+
 	show_rail("cx.lvl", &cx);
 	show_rail("mx.lvl", &mx);
-	show_smps("PM8350C S2 (VDD_CX)", 0x217);
-	show_smps("PM8350C S10 (VDD_MX)", 0x22f);
-	show_smmu();
-	show_plls();
+	/* The arbiter reads below fault the kernel on this phone (data abort at
+	 * 0xfffffff0074efff0, inside the SPMI path), and they are only ever an
+	 * explanation of something else.  They are asked for by name instead. */
+	if (PE_parse_boot_argn("cam_regs", &regs, sizeof(regs)) && regs) {
+		show_smps("PM8350C S2 (VDD_CX)", 0x217);
+		show_smps("PM8350C S10 (VDD_MX)", 0x22f);
+		show_smmu();
+		show_plls();
+	}
 }
 
 /* ---- the camera subsystem (Titan 165): rails, PLL0, clocks ------------------------------------------- */
