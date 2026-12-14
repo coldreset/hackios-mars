@@ -970,6 +970,7 @@ ldo_off(unsigned n)
 #define TITAN_TOP_GDSCR         0xc194          /* [0] collapse, [11] keep the registers, [31] on */
 #define CBCR_OFF                (1u << 31)
 #define CMD_UPDATE              1u
+#define CMD_ROOT_EN             2u      /* [1] force the root on */
 #define GDSC_COLLAPSE           1u
 #define GDSC_ON                 (1u << 31)
 
@@ -1014,6 +1015,17 @@ show_clocks(void)
 			delay(10);
 			say("camera: GCC %#06x: %#x -> %#x\n", ccbcrs[ci], before, rd(gcc + ccbcrs[ci]));
 		}
+	}
+	{
+		/* camcc-lahaina.c, right before it registers the clocks:
+		 *	Keep clocks always enabled: cam_cc_gdsc_clk
+		 *	regmap_update_bits(regmap, 0xc148, BIT(0), BIT(0));
+		 * Without this gate the camera clock controller's branches read back enabled and halted. */
+		uint32_t b = rd(camcc + 0xc148);
+
+		wr(camcc + 0xc148, b | 1);
+		delay(10);
+		say("camera: cam_cc_gdsc_clk (0xc148): %#x -> %#x\n", b, rd(camcc + 0xc148));
 	}
 	say("camera: camcc: titan top GDSC %#x; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", rd(camcc + TITAN_TOP_GDSCR),
 	    rd(camcc + MCLK_CMD_RCGR), rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_M), rd(camcc + MCLK_N), rd(camcc + MCLK_D),
@@ -1185,15 +1197,29 @@ mclk_on(uint32_t khz)
 		}
 	}
 	mclk_switched = true;
-	if (!camcc_put(MCLK_CFG_RCGR, (found_mclk_cfg_rcgr & ~0x371fu) | (pll ? 5u << 8 | 2u << 12 | 19u : 0u << 8 | 1u), 0x371f) ||
-	    !camcc_put(MCLK_CMD_RCGR, (rd(camcc + MCLK_CMD_RCGR) & ~CBCR_OFF) | CMD_UPDATE, CBCR_OFF)) {
+	/* The order is Linux clk_rcg2_shared_force_enable_clear(): force the root on first, then give it
+	 * its rate, then let hardware have the root back.  Setting the enable and the new ratio in one
+	 * write left the ratio at zero whenever the root came on. */
+	wr(camcc + MCLK_CMD_RCGR, (rd(camcc + MCLK_CMD_RCGR) & ~CBCR_OFF) | CMD_ROOT_EN);
+	if (!wait_bits(MCLK_CMD_RCGR, CBCR_OFF, 0, 500)) {
+		say("camera: MCLK's RCG root will not come on (cmd %#x)\n", rd(camcc + MCLK_CMD_RCGR));
+		give_up("a root that does not come on");
 		return false;
 	}
+	/* cam_cc_mclk1_clk_src carries HW_CLK_CTRL_MODE, and the vendor RCG driver ORs CFG bit 20 into
+	 * the configuration whenever that flag is set. */
+	if (!camcc_put(MCLK_CFG_RCGR, (found_mclk_cfg_rcgr & ~0x10371fu) | 0x100000u | (pll ? 5u << 8 | 2u << 12 | 19u : 0u << 8 | 1u), 0x10371f)) {
+		return false;
+	}
+	wr(camcc + MCLK_CMD_RCGR, rd(camcc + MCLK_CMD_RCGR) | CMD_UPDATE);
 	if (!wait_bits(MCLK_CMD_RCGR, CMD_UPDATE, 0, 500)) {
 		say("camera: MCLK's RCG does not take its configuration (cmd %#x)\n", rd(camcc + MCLK_CMD_RCGR));
 		give_up("an RCG that does not update");
 		return false;
 	}
+	/* The force-enable bit is left set: clearing it drops ROOT_OFF straight back to 1 (cmd
+	 * 0x80000000), because nothing else is holding the root on yet. */
+	say("camera: MCLK root on, cfg %#x, cmd %#x\n", rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_CMD_RCGR));
 	if (!camcc_put(MCLK_CBCR, found_mclk_cbcr | 1, 1)) {
 		return false;
 	}
