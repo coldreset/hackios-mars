@@ -190,11 +190,12 @@ static vm_offset_t tlmm;
  * registers are laid out. Boot-arg cam_sensor=macro|wide|front|ultra picks one (default: the macro,
  * and for cam=5 the wide).
  */
-enum { SUPPLY_NONE, SUPPLY_LDO, SUPPLY_GPIO };
+enum { SUPPLY_NONE, SUPPLY_LDO, SUPPLY_GPIO, SUPPLY_RPMH };
 struct supply {
 	uint8_t         kind, ldo;      /* SUPPLY_LDO: PM8008i LDO n ... */
 	uint16_t        mv;             /* ... at this set point (the device tree's) */
 	uint16_t        gpio, ramp_us;  /* SUPPLY_GPIO: the pin, active high, and the regulator's ramp */
+	const char *    rpmh;           /* SUPPLY_RPMH: its resource name in cmd_db (the tele's VAF: pm8350c_l9 = "ldoc9") */
 };
 struct sensor_hw {
 	const char *    name;
@@ -229,9 +230,9 @@ enum {
  * cam-sensor1 (front)  csiphy 5, CCI 0 (GPIO 107/108), MCLK5 (GPIO 105), reset 17,
  *                      VANA camera_front_vana_ldo 2.8 V via GPIO 93, VDIG camera_front_dvdd_ldo
  *                      1.05 V via GPIO 93, VIO PM8008i L5;
- * cam-sensor2 (ultra)  csiphy 2, CCI 0 (GPIO 107/108), MCLK2 (GPIO 102), reset 117,
+ * cam-sensor2 (ultra)  csiphy 2, CCI 1 master 0 (GPIO 111/112), MCLK2 (GPIO 102), reset 117,
  *                      VANA PM8008i L4, VDIG PM8008i L2, VIO PM8008i L5;
- * cam-sensor3 (tele)   csiphy 0, CCI 1 (GPIO 109/110), MCLK0 (GPIO 100), reset 106,
+ * cam-sensor3 (tele)   csiphy 0, CCI 1 master 1 (GPIO 113/114), MCLK0 (GPIO 100), reset 106,
  *                      VANA PM8008i L3, VDIG PM8008i L1, VIO PM8008i L5, VAF PM8350c L9.
  *
  * The csiphy branch clocks and the phytimer clocks are from the vendor camcc-lahaina.c:
@@ -256,17 +257,18 @@ static const struct sensor_hw sensors[] = {
 		.csiphy = 5, .phy_cbcr = 0xe168, .timer_cmd = 0xe14c, .timer_cbcr = 0xe164, .regs = REGS_SMIA, .bayer = 2,
 		.pattern_bayer = 2, .chip = "S5K3T2", .gain_unity = 32, .gain_max = 0x800,
 	},
-	{       /* cam-sensor2: OV13B10, csiphy 2, CCI 0 master 0 (GPIO 107/108), reset GPIO 117, MCLK2 (GPIO 102) */
-		.name = "ultra-wide (OV13B10)", .tab = "camera-ov13b10.tab", .bus_name = "CCI 0 master 0", .sda = 107, .scl = 108, .reset = 117,
+	{       /* cam-sensor2: OV13B10, csiphy 2, CCI 1 master 0 (GPIO 111/112), reset GPIO 117, MCLK2 (GPIO 102) */
+		.name = "ultra-wide (OV13B10)", .tab = "camera-ov13b10.tab", .bus_name = "CCI 1 master 0", .sda = 111, .scl = 112, .reset = 117,
 		.mclk_cmd = 0xe038, .mclk_cbcr = 0xe050, .mclk_pin = 102,
 		.vana = { SUPPLY_LDO, 4, 2700, 0, 0 }, .vdig = { SUPPLY_LDO, 2, 1056, 0, 0 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
 		.csiphy = 2, .phy_cbcr = 0xe104, .timer_cmd = 0xe0e8, .timer_cbcr = 0xe100, .regs = REGS_OV16, .bayer = 3,
 		.pattern_bayer = 2, .chip = "OV13B10", .gain_unity = 0x100, .gain_max = 0xf80,
 	},
-	{       /* cam-sensor3: OV08A10 (tele), csiphy 0, CCI 1 master 1 (GPIO 109/110), reset GPIO 106, MCLK0 (GPIO 100) */
-		.name = "tele (OV08A10)", .tab = "camera-ov08a10.tab", .bus_name = "CCI 1 master 1", .sda = 109, .scl = 110, .reset = 106,
+	{       /* cam-sensor3: OV08A10 (tele), csiphy 0, CCI 1 master 1 (GPIO 113/114), reset GPIO 106, MCLK0 (GPIO 100) */
+		.name = "tele (OV08A10)", .tab = "camera-ov08a10.tab", .bus_name = "CCI 1 master 1", .sda = 113, .scl = 114, .reset = 106,
 		.mclk_cmd = 0xe000, .mclk_cbcr = 0xe018, .mclk_pin = 100,
 		.vana = { SUPPLY_LDO, 3, 2800, 0, 0 }, .vdig = { SUPPLY_LDO, 1, 1200, 0, 0 }, .vio = { SUPPLY_LDO, 5, 1800, 0, 0 },
+		.vaf = { SUPPLY_RPMH, 0, 2856, 0, 0, "ldoc9" },
 		.csiphy = 0, .phy_cbcr = 0xe0c4, .timer_cmd = 0xe0a8, .timer_cbcr = 0xe0c0, .regs = REGS_OV16, .bayer = 3,
 		.pattern_bayer = 2, .chip = "OV08A10", .gain_unity = 0x100, .gain_max = 0xf80,
 	},
@@ -1528,10 +1530,16 @@ gpio_supply_switched(void)
 
 static bool chip_enable_switched, powered, reset_driven;
 
+/* A sensor supply that is one of RPMh's own rails (the tele's VAF, pm8350c_l9). */
+static bool rpmh_rail(const char *name, uint32_t millivolts, bool on);
+
 /* A GPIO-switched supply (the wide sensor's VANA and VDIG, the front sensor's two): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
 static bool
 supply_on(const struct supply *s)
 {
+	if (s->kind == SUPPLY_RPMH) {
+		return rpmh_rail(s->rpmh, s->mv, true);
+	}
 	if (s->kind == SUPPLY_LDO) {
 		return ldo_on(s->ldo, s->mv);
 	}
@@ -1564,7 +1572,9 @@ supply_on(const struct supply *s)
 static void
 supply_off(const struct supply *s)
 {
-	if (s->kind == SUPPLY_LDO) {
+	if (s->kind == SUPPLY_RPMH) {
+		(void)rpmh_rail(s->rpmh, s->mv, false);
+	} else if (s->kind == SUPPLY_LDO) {
 		ldo_off(s->ldo);
 	} else if (s->kind == SUPPLY_GPIO) {
 		struct gpio_saved *g = gpio_saved_for(s->gpio, false);
@@ -1786,6 +1796,24 @@ power_up(void)
 		return false;
 	}
 	powered = true;
+	/*
+	 * The wide sensor's VANA switch (gpio12) is found already high when our run starts
+	 * (something earlier in boot leaves it on).  Drop both fixed supplies for a moment
+	 * before the module file's sequence so the sensor sees a clean power-on ramp.
+	 */
+	if (hw->vana.kind == SUPPLY_GPIO && hw->vdig.kind == SUPPLY_GPIO && hw->vana.gpio != hw->vdig.gpio) {
+		say("camera: wide's fixed supplies were gpio%u cfg %#x io %#x, gpio%u cfg %#x io %#x; dropping them for 10 ms\n",
+		    hw->vana.gpio, rd(GPIO_CFG(hw->vana.gpio)), rd(GPIO_IO(hw->vana.gpio)),
+		    hw->vdig.gpio, rd(GPIO_CFG(hw->vdig.gpio)), rd(GPIO_IO(hw->vdig.gpio)));
+		wr(GPIO_IO(hw->vana.gpio), 0);
+		wr(GPIO_CFG(hw->vana.gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		wr(GPIO_IO(hw->vdig.gpio), 0);
+		wr(GPIO_CFG(hw->vdig.gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		wait_ms(10);
+		say("camera: wide's fixed supplies now low (gpio%u reads %u, gpio%u reads %u)\n",
+		    hw->vana.gpio, (rd(GPIO_IO(hw->vana.gpio)) >> 1) & 1,
+		    hw->vdig.gpio, (rd(GPIO_IO(hw->vdig.gpio)) >> 1) & 1);
+	}
 	if (!pm8008_up()) {
 		return false;
 	}
@@ -1802,9 +1830,12 @@ static void
 sample_mclk(void)
 {
 	unsigned ones = 0, changes = 0;
+	uint64_t t0, t1, ns = 0;
+	unsigned khz;
 	bool prev = (rd(GPIO_IO(hw->mclk_pin)) & 1) != 0;
 
-	for (unsigned i = 0; i < 4000; i++) {
+	t0 = mach_absolute_time();
+	for (unsigned i = 0; i < 200000; i++) {
 		bool v = (rd(GPIO_IO(hw->mclk_pin)) & 1) != 0;
 
 		ones += v;
@@ -1813,7 +1844,15 @@ sample_mclk(void)
 		}
 		prev = v;
 	}
-	say("camera: the MCLK pin (gpio%u) sampled 4000 times: %u high, %u level changes\n", hw->mclk_pin, ones, changes);
+	t1 = mach_absolute_time();
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	if (ns == 0) {
+		ns = 1;
+	}
+	khz = (unsigned)((changes * 500000ULL) / ns);        /* transitions per second / 2, in kHz */
+	say("camera: the MCLK pin (gpio%u): 200000 reads in %u.%03u ms (%u ns each), %u high, %u level changes -> about %u.%03u MHz\n",
+	    hw->mclk_pin, (unsigned)(ns / 1000000), (unsigned)((ns / 1000) % 1000), (unsigned)(ns / 200000), ones, changes,
+	    khz / 1000, khz % 1000);
 }
 
 static bool
@@ -2188,7 +2227,7 @@ feed_rails(bool on)
 {
 	static const struct feed_rail rails[] = {
 		{ "smpb12", 1256, 6 },  /* pm8350_s12: L1/L2 of the PM8008i (pm8008i_l1/l2-supply) */
-		{ "bobc1", 3008, 6 },   /* pm8350c_bob: L3/L4/L6/L7 of the PM8008i */
+		{ "bobc1", 3200, 6 },   /* pm8350c_bob: L3/L4/L6/L7 of the PM8008i (the sensor asks 3.2 V for cam_bob) */
 		{ "smpc1", 1880, 6 },   /* pm8350c_s1: L5 of the PM8008i (its VIO, 1.8 V) */
 		{ "ldoc7", 3008, 7 },   /* pm8350c_l7: feeds camera_wide_dvdd_ldo (1.1 V, gpio 175) */
 	};
@@ -2220,6 +2259,34 @@ feed_rails(bool on)
 		return false;
 	}
 	return rpmh_write(n, addresses, values);
+}
+
+/* One of RPMh's own rails as a sensor supply: voltage in mV, mode, then enabled (or disabled). */
+static bool
+rpmh_rail(const char *name, uint32_t millivolts, bool on)
+{
+	uint16_t levels[1];
+	unsigned count;
+	uint32_t base = rpmh_resource(name, levels, 1, &count), addresses[3], values[3];
+	bool done;
+
+	if (base == 0) {
+		say("camera: RPMh has no resource %s (a sensor supply)\n", name);
+		give_up("a supply that is not in cmd_db");
+		return false;
+	}
+	if (on) {
+		addresses[0] = base;                  values[0] = millivolts;
+		addresses[1] = base + FEED_MODE;      values[1] = FEED_MODE_HPM;
+		addresses[2] = base + FEED_ENABLE;    values[2] = 1;
+		done = rpmh_write(3, addresses, values);
+	} else {
+		addresses[0] = base + FEED_ENABLE;    values[0] = 0;
+		done = rpmh_write(1, addresses, values);
+	}
+	say("camera: RPMh %s (%#x) %s at %u mV, mode %u: %s\n", name, base, on ? "on" : "off", millivolts, FEED_MODE_HPM,
+	    done ? "took" : "DID NOT SAY IT TOOK");
+	return done;
 }
 
 static void
