@@ -113,6 +113,7 @@ DARWIN_JOBS=${JOBS-"
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.sleepd com.apple.geod com.apple.navd
 	com.apple.mediaserverd
+	com.apple.nanoregistryd com.apple.nanoregistrylaunchd
 	com.apple.SpringBoard
 "}
 # Darwin's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
@@ -629,7 +630,14 @@ for module in ../fw-camera/com.qti.sensormodule.hakios_*.bin; do
 	[ -f "$module" ] || continue
 	sensor=$(basename "$module" .bin | sed 's/^com\.qti\.sensormodule\.hakios_[a-z]*_\([a-z0-9]*\)_.*/\1/')
 	mkdir -p root/fw
-	../tools/camsensor.py "$module" "root/fw/camera-$sensor.tab" >/dev/null
+	if ! ../tools/camsensor.py "$module" "root/fw/camera-$sensor.tab" >/dev/null; then
+		if [ -f "../fw-camera/camera-$sensor.tab" ]; then
+			cp "../fw-camera/camera-$sensor.tab" "root/fw/camera-$sensor.tab"
+			echo "build.sh: $module: not a module file; camera-$sensor.tab taken from fw-camera" >&2
+		else
+			echo "build.sh: $module: not a module file and no camera-$sensor.tab" >&2
+		fi
+	fi
 done
 # ... and their colour tuning (libhakios.media's processor, src/camera_isp.c), made by tools/camtuning.py out of the
 # cameras' tuning files beside them, com.qti.tuned.hakios_<maker>_<sensor>_<camera>.bin: camera-<sensor>.isp
@@ -637,7 +645,14 @@ for tuned in ../fw-camera/com.qti.tuned.hakios_*.bin; do
 	[ -f "$tuned" ] || continue
 	sensor=$(basename "$tuned" .bin | sed 's/^com\.qti\.tuned\.hakios_[a-z]*_\([a-z0-9]*\)_.*/\1/')
 	mkdir -p root/fw
-	../tools/camtuning.py "$tuned" "root/fw/camera-$sensor.isp" >/dev/null
+	if ! ../tools/camtuning.py "$tuned" "root/fw/camera-$sensor.isp" >/dev/null; then
+		if [ -f "../fw-camera/camera-$sensor.isp" ]; then
+			cp "../fw-camera/camera-$sensor.isp" "root/fw/camera-$sensor.isp"
+			echo "build.sh: $tuned: not a tuning file of the kind known here; camera-$sensor.isp taken from fw-camera" >&2
+		else
+			echo "build.sh: $tuned: not a tuning file of the kind known here; camera-$sensor.isp left out" >&2
+		fi
+	fi
 done
 # ... and with ADSP=1 the image of the audio DSP, from the same place into ../fw-audio (drivers/audio/hakios.adsp.c):
 # adsp.mdt and adsp.b02 to adsp.b36, 20 MB. Only when asked for: beside GL=1 the payload would be more than the 64 MB

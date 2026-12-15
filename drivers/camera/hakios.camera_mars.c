@@ -181,6 +181,21 @@ give_up(const char *why)
 
 static vm_offset_t tlmm;
 
+/* eGPIO: a pin with egpio_present (read-only bit 11) is driven from a power island until
+ * egpio_enable (bit 12) is set; the vendor's msm_pinmux_set_mux sets it on every mux change.
+ * The wide sensor's VDIG switch (gpio175) is such a pin (cfg reads 0xa00 without it). */
+#define CFG_EGPIO_PRESENT       (1u << 11)
+#define CFG_EGPIO_ENABLE        (1u << 12)
+
+static void
+gpio_cfg_write(uint32_t pin, uint32_t v)
+{
+	if (rd(GPIO_CFG(pin)) & CFG_EGPIO_PRESENT) {
+		v |= CFG_EGPIO_ENABLE;
+	}
+	wr(GPIO_CFG(pin), v);
+}
+
 /*
  * The four sensors, as the phone's own dtbo has them (cam-sensor0 the wide, cam-sensor1 the front,
  * cam-sensor2 the ultra-wide, cam-sensor3 the tele): the pins of their CCI master (taken by hand),
@@ -303,7 +318,7 @@ static void
 reset_pin(bool high)
 {
 	wr(GPIO_IO(hw->reset), high ? 2 : 0);
-	wr(GPIO_CFG(hw->reset), CFG_OUTPUT | CFG_DRIVE_MA(2));         /* GPIO, no pull, 2 mA: Android's cam_sensor_active_* */
+	gpio_cfg_write(hw->reset, CFG_OUTPUT | CFG_DRIVE_MA(2));      /* GPIO, no pull, 2 mA: Android's cam_sensor_active_* */
 }
 
 /* ---- I2C by hand (as in hakios.haptic.c) ---------------------------------------------------------- */
@@ -328,7 +343,7 @@ static void
 line(unsigned pin, bool high)
 {
 	wr(GPIO_IO(pin), 0);
-	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
+	gpio_cfg_write(pin, CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
 }
 
 static bool
@@ -1000,7 +1015,7 @@ ldo_off(unsigned n)
 #define GDSC_COLLAPSE           1u
 #define GDSC_ON                 (1u << 31)
 
-static vm_offset_t gcc, camcc;
+static vm_offset_t gcc, camcc, cci;
 static uint32_t found_mclk_cfg_rcgr, found_mclk_cbcr, found_gdscr, found_mclk_mnd[3];
 static bool gdsc_switched, mclk_switched, pll2_switched;
 
@@ -1288,7 +1303,7 @@ mclk_on(uint32_t khz)
 		give_up("a clock that does not come on");
 		return false;
 	}
-	wr(GPIO_CFG(hw->mclk_pin), CFG_FUNCTION(1) | CFG_DRIVE_MA(4));    /* cam_mclk, no pull, 4 mA: cam_macro_mclk_active, cam_wide_mclk_active */
+	gpio_cfg_write(hw->mclk_pin, CFG_FUNCTION(1) | CFG_DRIVE_MA(4)); /* cam_mclk, no pull, 4 mA: cam_macro_mclk_active, cam_wide_mclk_active */
 	say("camera: MCLK on at %u.%u MHz (RCG cfg %#x, branch %#x)\n", khz / 1000, khz % 1000 / 100, rd(camcc + MCLK_CFG_RCGR),
 	    rd(camcc + MCLK_CBCR));
 	return true;
@@ -1556,7 +1571,7 @@ supply_on(const struct supply *s)
 			g->on = true;
 		}
 		wr(GPIO_IO(s->gpio), 2);
-		wr(GPIO_CFG(s->gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		gpio_cfg_write(s->gpio, CFG_OUTPUT | CFG_DRIVE_MA(2));
 		if ((rd(GPIO_CFG(s->gpio)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) || !(rd(GPIO_IO(s->gpio)) & 2)) {
 			give_up("a supply's pin that does not read back");
 			return false;
@@ -1646,6 +1661,10 @@ power_step(const struct ctab_entry *e, bool up)
 	}
 	/* (capped at 100 ms, as the sensor tables' delays are: a corrupt table must not keep the rails up or spin for minutes) */
 	sensor_delay(e->delay_us > 100000 ? 100000 : e->delay_us);
+	if (up) {
+		/* generous slack: Android's regulator/clk framework spreads these steps several ms apart */
+		sensor_delay(6000);
+	}
 	return true;
 }
 
@@ -1796,6 +1815,7 @@ power_up(void)
 		return false;
 	}
 	powered = true;
+	reset_pin(false);	/* hold the sensor in reset, as the vendor's gpio request does */
 	/*
 	 * The wide sensor's VANA switch (gpio12) is found already high when our run starts
 	 * (something earlier in boot leaves it on).  Drop both fixed supplies for a moment
@@ -1806,9 +1826,9 @@ power_up(void)
 		    hw->vana.gpio, rd(GPIO_CFG(hw->vana.gpio)), rd(GPIO_IO(hw->vana.gpio)),
 		    hw->vdig.gpio, rd(GPIO_CFG(hw->vdig.gpio)), rd(GPIO_IO(hw->vdig.gpio)));
 		wr(GPIO_IO(hw->vana.gpio), 0);
-		wr(GPIO_CFG(hw->vana.gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		gpio_cfg_write(hw->vana.gpio, CFG_OUTPUT | CFG_DRIVE_MA(2));
 		wr(GPIO_IO(hw->vdig.gpio), 0);
-		wr(GPIO_CFG(hw->vdig.gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
+		gpio_cfg_write(hw->vdig.gpio, CFG_OUTPUT | CFG_DRIVE_MA(2));
 		wait_ms(10);
 		say("camera: wide's fixed supplies now low (gpio%u reads %u, gpio%u reads %u)\n",
 		    hw->vana.gpio, (rd(GPIO_IO(hw->vana.gpio)) >> 1) & 1,
@@ -1913,11 +1933,217 @@ read_chip_id(void)
  * What the pins and the sensor's bus look like once the power sequence is over: the pins themselves, the
  * bus with no pull-up of ours (the board's are then the only thing holding it high), and who answers on it.
  */
+/* ---- the camera control interface (CCI 0) as hardware: the same chip-ID read through its own engine ---- */
+
+#define CCI_PHYS                0xac4f000UL
+#define CCI_CLK_CMD             0xc098          /* cam_cc_cci_0_clk_src RCG (cmd at +0, cfg at +4) */
+#define CCI_CLK_CFG             0xc09c
+#define CCI_CLK_CBCR            0xc0b0          /* cam_cc_cci_0_clk: the branch */
+
+static bool android_camera_clocks(void);
+
+static bool
+cci_wait(uint32_t offset, uint32_t mask, uint32_t want, uint32_t us)
+{
+	for (uint32_t waited = 0; waited <= us; waited += 10) {
+		if ((rd(cci + offset) & mask) == want) {
+			return true;
+		}
+		spin_us(10);
+	}
+	return false;
+}
+
+/*
+ * The same read as i2c_transfer() does by hand, but through the CCI controller's own I2C engine:
+ * camcc's cci_0 clock (the crystal at 19.2 MHz, RCG source 0 divider 1), the two pins muxed to
+ * cci_i2c (function 1, pull-up, 4 mA: the dtbo's cci0_active), the controller reset, the
+ * standard-mode timings from the device tree, then the queue: SET_PARAM, LOCK, WRITE_DISABLE_P
+ * (the register address), READ, UNLOCK, and the trigger. Wide (CCI 0 master 1) only for now.
+ */
+static bool
+cci_hw_test(void)
+{
+	uint32_t found_cmd, found_cfg, found_cbcr, found_sda_cfg, found_sda_io, found_scl_cfg, found_scl_io;
+	uint8_t data[4] = { 0, 0, 0, 0 };
+	uint32_t num = ctab->data_bytes >= 1 && ctab->data_bytes <= 4 ? ctab->data_bytes : 2;
+	uint32_t addr_type = ctab->address_bytes == 2 ? 2 : 1;
+	uint32_t reg = ctab->id_address & (addr_type == 2 ? 0xffffu : 0xffu);
+	uint32_t qoff = 0x500;        /* master 1, queue 0: 0x300 + 0x200 * 1 */
+	uint32_t moff = 0x200;        /* master 1's register page (0x100 * (master + 1)) */
+	uint32_t status, level, i, got = 0;
+	bool fast;
+
+	if (hw_index != 0) {
+		return false;
+	}
+	if (cci == 0) {
+		cci = ml_io_map(CCI_PHYS, 0x1000);
+	}
+	if (cci == 0) {
+		say("camera: CCI hw: no map for %#lx\n", (unsigned long)CCI_PHYS);
+		return false;
+	}
+	say("camera: CCI hw: version %#x, before: clk cmd %#x cfg %#x cbcr %#x; pins %u/%u cfg %#x/%#x io %#x/%#x\n",
+	    rd(cci), rd(camcc + CCI_CLK_CMD), rd(camcc + CCI_CLK_CFG), rd(camcc + CCI_CLK_CBCR),
+	    hw->sda, hw->scl, rd(GPIO_CFG(hw->sda)), rd(GPIO_CFG(hw->scl)), rd(GPIO_IO(hw->sda)), rd(GPIO_IO(hw->scl)));
+	found_cmd = rd(camcc + CCI_CLK_CMD);
+	found_cfg = rd(camcc + CCI_CLK_CFG);
+	found_cbcr = rd(camcc + CCI_CLK_CBCR);
+	found_sda_cfg = rd(GPIO_CFG(hw->sda));
+	found_sda_io = rd(GPIO_IO(hw->sda));
+	found_scl_cfg = rd(GPIO_CFG(hw->scl));
+	found_scl_io = rd(GPIO_IO(hw->scl));
+
+	/* the pins: cci_i2c is function 1 on gpio 109/110 (v_pinctrl-lahaina.c PINGROUP(109, cci_i2c, ...)), pull-up, 4 mA */
+	wr(GPIO_IO(hw->sda), 0);
+	wr(GPIO_IO(hw->scl), 0);
+	gpio_cfg_write(hw->sda, CFG_FUNCTION(1) | CFG_PULL_UP | CFG_DRIVE_MA(4));
+	gpio_cfg_write(hw->scl, CFG_FUNCTION(1) | CFG_PULL_UP | CFG_DRIVE_MA(4));
+
+	/* the clock: Android's own set first (PLL0 at 600, cci_0 at 37.5), or the crystal's 19.2 MHz with divider 1 */
+	fast = android_camera_clocks();
+	if (!fast && !(found_cbcr & 1)) {
+		wr(camcc + CCI_CLK_CMD, (found_cmd & ~CBCR_OFF) | CMD_ROOT_EN);
+		if (!wait_bits(CCI_CLK_CMD, CBCR_OFF, 0, 500)) {
+			say("camera: CCI hw: the clock root will not come on (cmd %#x)\n", rd(camcc + CCI_CLK_CMD));
+			goto done;
+		}
+		wr(camcc + CCI_CLK_CFG, (found_cfg & ~0x10371fu) | 0x100000u | 1u);
+		wr(camcc + CCI_CLK_CMD, rd(camcc + CCI_CLK_CMD) | CMD_UPDATE);
+		if (!wait_bits(CCI_CLK_CMD, CMD_UPDATE, 0, 500)) {
+			say("camera: CCI hw: the RCG does not update (cmd %#x)\n", rd(camcc + CCI_CLK_CMD));
+			goto done;
+		}
+		wr(camcc + CCI_CLK_CBCR, found_cbcr | 1u);
+		if (!wait_bits(CCI_CLK_CBCR, CBCR_OFF, 0, 500)) {
+			say("camera: CCI hw: the clock branch does not come on (%#x)\n", rd(camcc + CCI_CLK_CBCR));
+			goto done;
+		}
+	}
+	say("camera: CCI hw: clock cmd %#x cfg %#x cbcr %#x; hw_version %#x\n", rd(camcc + CCI_CLK_CMD),
+	    rd(camcc + CCI_CLK_CFG), rd(camcc + CCI_CLK_CBCR), rd(cci));
+
+	/* the reset (cam_cci_init_master: the mask, then 1) */
+	wr(cci + 0x04, 0x0f73f3f7u);
+	wr(cci + 0x04, 0x1u);
+	(void)cci_wait(0x0c0c, 0x01000000u, 0x01000000u, 100000);
+	say("camera: CCI hw: reset status0 %#x status1 %#x\n", rd(cci + 0x0c0c), rd(cci + 0x0c18));
+
+	/* the interrupts: mask, clear, global clear; and the read threshold (cam_cci_init) */
+	wr(cci + 0x0c04, 0x7fff7ff7u);
+	wr(cci + 0x0c08, 0x7fff7ff7u);
+	wr(cci + 0x0c10, 0x00110000u);
+	wr(cci + 0x0c14, 0x00110000u);
+	wr(cci + 0x0c00, 0x1u);
+	wr(cci + 0x0120, 0x30u);
+	wr(cci + 0x0220, 0x30u);
+
+	/* the custom-mode timings from the device tree (&i2c_freq_custom_cci0), which Android's wide probe uses
+	 * (freq_mode 3 = custom): thigh 16, tlow 22, tsu_sto 17, tsu_sta 18, thd_dat 16, thd_sta 15,
+	 * tbuf 24, scl_stretch_en 1, trdhld 3, tsp 3; the clock is still the crystal's 19.2 MHz for now */
+	wr(cci + moff + 0x00, (0x10u << 16) | 0x16u);          /* SCL_CTL: thigh, tlow */
+	wr(cci + moff + 0x04, (0x11u << 16) | 0x12u);          /* SDA_CTL_0: tsu_sto, tsu_sta */
+	wr(cci + moff + 0x08, (0x10u << 16) | 0x0fu);          /* SDA_CTL_1: thd_dat, thd_sta */
+	wr(cci + moff + 0x0c, 0x18u);                          /* SDA_CTL_2: tbuf */
+	wr(cci + moff + 0x10, (0x01u << 8) | (0x03u << 4) | 0x03u);   /* MISC_CTL: scl_stretch_en, trdhld, tsp */
+
+	/* the queue: SET_PARAM, LOCK, WRITE_DISABLE_P (the register address), READ, UNLOCK */
+	{
+		uint32_t sid = ctab->slave >> 1;
+		uint32_t val;
+		uint32_t cmds[5];
+		unsigned n = 0;
+
+		cmds[n++] = 1u | (sid << 4);            /* SET_PARAM: the command, the 7-bit slave address */
+		cmds[n++] = 6u;                         /* LOCK */
+		val = 11u | (addr_type << 4);           /* WRITE_DISABLE_P */
+		for (i = 0; i < addr_type; i++) {
+			val |= ((reg >> (i << 3)) & 0xffu) << ((addr_type - i) << 3);
+		}
+		cmds[n++] = val;
+		cmds[n++] = 10u | (num << 4);           /* READ: this many bytes */
+		cmds[n++] = 7u;                         /* UNLOCK */
+		for (i = 0; i < n; i++) {
+			wr(cci + qoff + 0x10, cmds[i]);     /* LOAD_DATA = 0x310 + qoff */
+		}
+		val = rd(cci + qoff + 0x04);            /* CUR_WORD_CNT */
+		wr(cci + qoff + 0x00, val);             /* EXEC_WORD_CNT */
+		say("camera: CCI hw: queued %u words, cur count %u, start %#x\n", n, val, 1u << 2);
+		wr(cci + 0x08, 1u << 2);            /* CCI_QUEUE_START: master 1 (bit 2), queue 0 */
+	}
+	{
+		uint32_t waited = 0;
+
+		while (waited <= 100000) {
+			status = rd(cci + 0x0c0c);
+			if (status & 0x00001000u) {         /* I2C_M1_RD_DONE */
+				break;
+			}
+			if (status & 0x60ee6000u) {         /* M1 error mask, NACK included */
+				break;
+			}
+			spin_us(10);
+			waited += 10;
+		}
+		say("camera: CCI hw: after %u us status0 %#x status1 %#x\n", waited, status, rd(cci + 0x0c18));
+		if (!(status & 0x00001000u)) {
+			say("camera: CCI hw: the read did not finish (status0 %#x)\n", status);
+			say("camera: CCI hw: at the NACK: M1 timing %#x %#x %#x %#x %#x, read level %u, exec words %u, cur %u, reset %#x, Q0 control %#x\n",
+			    rd(cci + moff + 0x00), rd(cci + moff + 0x04), rd(cci + moff + 0x08), rd(cci + moff + 0x0c), rd(cci + moff + 0x10),
+			    rd(cci + moff + 0x1c), rd(cci + qoff + 0x00), rd(cci + qoff + 0x04), rd(cci + 0x04), rd(cci + 0x08));
+			goto done;
+		}
+	}
+	level = rd(cci + moff + 0x1c);              /* READ_BUF_LEVEL = 0x11c + 0x100 * master */
+	say("camera: CCI hw: read buffer level %u\n", level);
+	while (level-- > 0) {
+		uint32_t rv = rd(cci + moff + 0x18);    /* READ_DATA = 0x118 + 0x100 * master */
+
+		for (i = 0; i < 4 && got < num; i++) {
+			if (got == 0 && i == 0) {
+				continue;               /* the first byte is the slave address the controller echoes */
+			}
+			data[got++] = (rv >> (i * 8)) & 0xff;
+		}
+	}
+	{
+		uint32_t chip = 0;
+
+		for (i = 0; i < got; i++) {
+			chip = chip << 8 | data[i];
+		}
+		say("camera: CCI hw: the wide sensor's chip ID: %#06x (%s) [bytes %02x %02x, %u read]\n", chip,
+		    got >= 2 && (chip & ctab->id_mask) == (ctab->id & ctab->id_mask) ? "as Android expects" : "not what Android expects",
+		    data[0], got > 1 ? data[1] : 0, got);
+	}
+
+done:
+	/* clear the controller's status, put the pins and the clock back as they were found */
+	wr(cci + 0x0c08, rd(cci + 0x0c0c));
+	wr(cci + 0x0c14, rd(cci + 0x0c18));
+	wr(cci + 0x0c00, 0x1u);
+	wr(GPIO_CFG(hw->sda), found_sda_cfg);
+	wr(GPIO_IO(hw->sda), found_sda_io);
+	wr(GPIO_CFG(hw->scl), found_scl_cfg);
+	wr(GPIO_IO(hw->scl), found_scl_io);
+	if (!(found_cbcr & 1)) {
+		wr(camcc + CCI_CLK_CBCR, found_cbcr);
+		wr(camcc + CCI_CLK_CFG, found_cfg);
+		wr(camcc + CCI_CLK_CMD, found_cmd);
+	}
+	say("camera: CCI hw: done, pins %#x/%#x, clock cbcr %#x\n", rd(GPIO_CFG(hw->sda)), rd(GPIO_CFG(hw->scl)),
+	    rd(camcc + CCI_CLK_CBCR));
+	return false;
+}
+
+
 static void
 cci_look(void)
 {
 	unsigned sda = hw->sda, scl = hw->scl;
 	unsigned found = 0;
+
 
 	show_pin(hw->reset, "the sensor's reset, after power-up");
 	show_pin(hw->mclk_pin, "the sensor's MCLK, after power-up");
@@ -1939,6 +2165,7 @@ cci_look(void)
 		}
 	}
 	say("camera: %u of 112 addresses answered on the sensor's CCI bus\n", found);
+	cci_hw_test();
 }
 
 /*
@@ -2139,8 +2366,8 @@ show_smps(const char *what, uint16_t id)
 #define SMMU_IDR1               0x024
 #define SMMU_SMR(n)             (0x800 + 4 * (n))       /* bit 31 valid, [30:16] mask, [14:0] stream */
 #define SMMU_S2CR(n)            (0xc00 + 4 * (n))       /* [17:16] 0 translate 1 bypass 2 fault, [7:0] context */
-#define IFE_STREAM              0x800                   /* dt: msm_cam_smmu_ife, iommus 0x800.. 0xce0, mask 0x4e0 */
-#define IFE_STREAM_MASK         0x4e0
+#define IFE_STREAM              0x800                   /* dt: msm_cam_smmu_ife, iommus 0x800/0x440, 0x840/0x440, 0xc00/0x440, 0xc40/0x440 */
+#define IFE_STREAM_MASK         0x440
 
 static vm_offset_t smmu;
 
@@ -2227,38 +2454,57 @@ feed_rails(bool on)
 {
 	static const struct feed_rail rails[] = {
 		{ "smpb12", 1256, 6 },  /* pm8350_s12: L1/L2 of the PM8008i (pm8008i_l1/l2-supply) */
-		{ "bobc1", 3200, 6 },   /* pm8350c_bob: L3/L4/L6/L7 of the PM8008i (the sensor asks 3.2 V for cam_bob) */
+		{ "bobc1", 3304, 6 },   /* pm8350c_bob: L3/L4/L6/L7 of the PM8008i (the sensor asks 3.2 V for cam_bob) */
 		{ "smpc1", 1880, 6 },   /* pm8350c_s1: L5 of the PM8008i (its VIO, 1.8 V) */
 		{ "ldoc7", 3008, 7 },   /* pm8350c_l7: feeds camera_wide_dvdd_ldo (1.1 V, gpio 175) */
+		/* The rest of the rails Android keeps enabled at idle (reg_state.txt): one of them may be
+		 * what the wide sensor's VANA/VDIG switches are fed from.  They are only turned on here. */
+		{ "ldob2", 3072, 7 },   /* pm8350_l2 */
+		{ "ldob5", 880, 7 },    /* pm8350_l5 */
+		{ "ldob6", 1200, 7 },   /* pm8350_l6 */
+		{ "ldob7", 2504, 7 },   /* pm8350_l7 */
+		{ "ldob9", 1200, 7 },   /* pm8350_l9 */
+		{ "ldoc1", 1800, 7 },   /* pm8350c_l1 */
+		{ "ldoc2", 1800, 7 },   /* pm8350c_l2 */
+		{ "ldoc9", 2856, 7 },   /* pm8350c_l9 */
+		{ "ldoc11", 3000, 7 },  /* pm8350c_l11 */
+		{ "ldoc12", 1800, 7 },  /* pm8350c_l12 */
+		{ "ldoc13", 3000, 7 },  /* pm8350c_l13 */
+		{ "ldoe7", 2800, 7 },   /* pmr735a_l7 */
 	};
 	uint16_t levels[16];
-	unsigned count;
-	uint32_t addresses[12], values[12];
-	unsigned n = 0;
+	unsigned count, total = sizeof(rails) / sizeof(rails[0]);
 
 	if (rsc == 0) {
 		rsc = ml_io_map(RSC_PHYS, 0x10000);
 	}
-	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
-		uint32_t base = rpmh_resource(rails[i].name, levels, 16, &count);
+	/* rpmh_write sends at most 16 commands per TCS write: five rails are 15 commands (or 5 when off). */
+	for (unsigned first = 0; first < total; first += 5) {
+		uint32_t addresses[15], values[15];
+		unsigned n = 0, last = first + 5 < total ? first + 5 : total;
 
-		if (base == 0) {
-			say("camera: RPMh has no resource %s\n", rails[i].name);
+		for (unsigned i = first; i < last; i++) {
+			uint32_t base = rpmh_resource(rails[i].name, levels, 16, &count);
+
+			if (base == 0) {
+				say("camera: RPMh has no resource %s (skipped)\n", rails[i].name);
+				continue;
+			}
+			say("camera: %s at %#x: %s %u mV, mode %u\n", rails[i].name, base, on ? "on at" : "off", rails[i].millivolts, rails[i].mode);
+			if (on) {
+				addresses[n] = base;                values[n++] = rails[i].millivolts;
+				addresses[n] = base + FEED_MODE;    values[n++] = rails[i].mode;
+				addresses[n] = base + FEED_ENABLE;  values[n++] = 1;
+			} else if (i < 4) {
+				/* Only the four original rails are turned off again; the rest stay as Android has them. */
+				addresses[n] = base + FEED_ENABLE;  values[n++] = 0;
+			}
+		}
+		if (n != 0 && (n > 15 || !rpmh_write(n, addresses, values))) {
 			return false;
 		}
-		say("camera: %s at %#x: %s %u mV, mode %u\n", rails[i].name, base, on ? "on at" : "off", rails[i].millivolts, rails[i].mode);
-		if (on) {
-			addresses[n] = base;                values[n++] = rails[i].millivolts;
-			addresses[n] = base + FEED_MODE;    values[n++] = rails[i].mode;
-			addresses[n] = base + FEED_ENABLE;  values[n++] = 1;
-		} else {
-			addresses[n] = base + FEED_ENABLE;  values[n++] = 0;
-		}
 	}
-	if (n == 0 || n > 12) {
-		return false;
-	}
-	return rpmh_write(n, addresses, values);
+	return true;
 }
 
 /* One of RPMh's own rails as a sensor supply: voltage in mV, mode, then enabled (or disabled). */
@@ -2338,6 +2584,8 @@ look_around(void)
 
 	if (rsc == 0) {
 		rsc = ml_io_map(RSC_PHYS, 0x10000);
+	}
+	if (smmu == 0) {
 		smmu = ml_io_map(SMMU_PHYS, 0x1000);
 	}
 	int regs = 0;
@@ -2388,7 +2636,7 @@ look_around(void)
 #define TCS_ACTIVE_MODE         (1u << 16)
 #define TCS_TRIGGER             (1u << 24)
 #define MSGID_WRITE_WAITED      (8u | 1u << 8 | 1u << 16)
-#define CAMERA_TCS              1                       /* the second TCS for requests made at once (the audio DSP's driver takes the first) */
+#define CAMERA_TCS              2                       /* the first TCS of the ACTIVE group (tcs-config: WAKE 0-1, ACTIVE 2-4, SLEEP 5-7) */
 #define CX_LEVEL                128                     /* SVS */
 #define MX_LEVEL                192                     /* SVS_L1 */
 
@@ -2453,6 +2701,24 @@ rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
 	return done != 0;
 }
 
+static bool
+mmcx_vote(bool on)
+{
+	uint16_t levels[16];
+	unsigned count = 0;
+	uint32_t address = rpmh_resource("mmcx.lvl", levels, 16, &count), value;
+	bool done;
+
+	if (address == 0 || count == 0) {
+		say("camera: RPMh has no mmcx.lvl (levels %u)\n", count);
+		return false;
+	}
+	value = on ? levels[count - 1] : 0;
+	done = rpmh_write(1, &address, &value);
+	say("camera: RPMh %s mmcx (%#x) position %u\n", done ? "took" : "DID NOT SAY IT TOOK", address, value);
+	return done;
+}
+
 /* CX and MX at the camera's levels, or given back (`on' false). True: RPMh has said done. */
 static bool
 rails(bool on)
@@ -2508,7 +2774,7 @@ pll0_up(void)
 		uint32_t offset, value;
 	} config[] = {                  /* camcc-yupik.c: cam_cc_pll0_config ("1200MHz Configuration"); CAL_L as clk-alpha-pll.c's default */
 		{ PLL_L_VAL, 0x3e }, { PLL_CAL_L_VAL, 0x44 }, { PLL_ALPHA_VAL, 0x8000 }, { PLL_CONFIG_CTL, 0x20485699 },
-		{ PLL_CONFIG_CTL_U, 0x00002261 }, { PLL_CONFIG_CTL_U1, 0x329a299c }, { PLL_USER_CTL, 0x00003101 },
+		{ PLL_CONFIG_CTL_U, 0x00002261 }, { PLL_CONFIG_CTL_U1, 0x2a9a699c }, { PLL_USER_CTL, 0x00003100 },
 		{ PLL_USER_CTL_U, 0x00000805 }, { PLL_USER_CTL_U1, 0x00000000 },
 	};
 
@@ -2558,6 +2824,59 @@ pll0_down(void)
 	say("camera: camcc's PLL0 off (mode %#x)\n", rd(camcc + PLL_MODE));
 }
 
+/* The clocks Android's probe turns on before its first read (cam_cci / cam_cpas): PLL0's even
+ * output at 600 MHz, camnoc_axi 300, fast_ahb 100, cci_0 37.5 (the custom timing in its cycles). */
+static bool
+android_camera_clocks(void)
+{
+	static const struct { const char *name; uint32_t cmd, src, div; } r[] = {
+		{ "camnoc_axi", 0xc0d4, 2, 3 },    /* 600 / 2 */
+		{ "fast_ahb", 0x703c, 2, 11 },     /* 600 / 6 */
+		{ "cci_0", 0xc098, 2, 31 },        /* 600 / 16 */
+	};
+	static const struct { const char *name; uint32_t cbcr; } b[] = {
+		{ "camnoc_axi", 0xc0f0 }, { "cci_0", 0xc0b0 },
+	};
+	unsigned i;
+
+	if (rd(camcc + 0xc0b0) & 1u) {
+		say("camera: the cci_0 branch is on already (%#x)\n", rd(camcc + 0xc0b0));
+		return true;
+	}
+	if (!pll0_up()) {
+		return false;
+	}
+	for (i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
+		uint32_t cmd = rd(camcc + r[i].cmd), cfg = rd(camcc + r[i].cmd + 4);
+
+		wr(camcc + r[i].cmd, (cmd & ~CBCR_OFF) | CMD_ROOT_EN);
+		if (!wait_bits(r[i].cmd, CBCR_OFF, 0, 500)) {
+			say("camera: %s: the root will not come on (cmd %#x)\n", r[i].name, rd(camcc + r[i].cmd));
+			return false;
+		}
+		wr(camcc + r[i].cmd + 4, (cfg & ~0x10371fu) | 0x100000u | (r[i].src << 8) | r[i].div);
+		wr(camcc + r[i].cmd, rd(camcc + r[i].cmd) | CMD_UPDATE);
+		if (!wait_bits(r[i].cmd, CMD_UPDATE, 0, 500)) {
+			say("camera: %s: the RCG does not update (cmd %#x)\n", r[i].name, rd(camcc + r[i].cmd));
+			return false;
+		}
+		say("camera: %s: RCG cfg %#x cmd %#x\n", r[i].name, rd(camcc + r[i].cmd + 4), rd(camcc + r[i].cmd));
+	}
+	for (i = 0; i < sizeof(b) / sizeof(b[0]); i++) {
+		uint32_t found = rd(camcc + b[i].cbcr);
+
+		if (!(found & 1u)) {
+			wr(camcc + b[i].cbcr, found | 1u);
+		}
+		if (!wait_bits(b[i].cbcr, CBCR_OFF, 0, 500)) {
+			say("camera: %s does not come on (%#x)\n", b[i].name, rd(camcc + b[i].cbcr));
+			return false;
+		}
+		say("camera: %s on (%#x)\n", b[i].name, rd(camcc + b[i].cbcr));
+	}
+	return true;
+}
+
 /* An RCG set (source, divider field 2n - 1, no M/N) and updated; then branches on. */
 struct rcg {
 	const char *    name;
@@ -2580,10 +2899,11 @@ struct branch {
 	bool            set;
 };
 static struct branch branches[] = {
-	{ "gcc camera_hf_axi", true, 0x26010 }, { "gcc camera_sf_axi", true, 0x2601c },
+	{ "gcc camera_hf_axi", true, 0x26010 }, { "gcc camera_sf_axi", true, 0x26014 },
 	{ "cpas_ahb", false, 0xc0d0 }, { "camnoc_axi", false, 0xc0f0 }, { "csiphyN", false, 0 },
 	{ "csiNphytimer", false, 0 },
 	{ "ife_lite_0_csid", false, 0xc034 }, { "ife_lite_0_cphy_rx", false, 0xc03c }, { "ife_lite_0", false, 0xc018 },
+	{ "ife_lite_0_ahb", false, 0xc040 }, { "ife_lite_0_axi", false, 0xc044 },
 };
 
 static bool
@@ -2623,7 +2943,7 @@ clocks_up(void)
 			return false;
 		}
 		b->set = true;
-		for (unsigned waited = 0; rd(base + b->cbcr) & CBCR_OFF; waited += 10) {
+		for (unsigned waited = 0; !b->gcc && (rd(base + b->cbcr) & CBCR_OFF); waited += 10) {
 			if (waited > 500) {
 				say("camera: the branch %s does not come on (%#x)\n", b->name, rd(base + b->cbcr));
 				give_up("a clock that does not come on");
@@ -2767,20 +3087,41 @@ smmu_find(void)
 		say("camera: the SMMU's layout is not the one known here\n");
 		return false;
 	}
+	uint32_t free_match = ~0u, free_smr = 0, free_s2cr = 0, ours = ~0u, ours_smr = 0, ours_s2cr = 0;
+
+	uint32_t nvalid = 0, nfree = 0;
 	for (uint32_t n = 0; n < (idr0 & 0xff) && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(smmu + SMMU_SMR(n)), s2cr = rd(smmu + SMMU_S2CR(n));
 
 		if (smr >> 31) {
+			nvalid++;
 			used[s2cr & 0xff] = true;
-			if ((((smr & 0x7fff) ^ IFE_STREAM) & ~((smr >> 16 & 0x7fff) | IFE_STREAM_MASK)) == 0) {
-				say("camera: SMMU match register %u (%#x) is somebody's for the IFEs' streams: left alone\n", n, smr);
-				return false;
+			if ((IFE_STREAM_MASK & (smr >> 16 & 0x7fff)) == IFE_STREAM_MASK &&
+			    !(((smr & 0x7fff) ^ IFE_STREAM) & ~(smr >> 16 & 0x7fff)) && ours == ~0u) {
+				ours = n;
+				ours_smr = smr;
+				ours_s2cr = s2cr;
 			}
-		} else if (smmu_match == ~0u) {
-			smmu_match = n;
-			smmu_old_smr = smr;
-			smmu_old_s2cr = s2cr;
+		} else {
+			nfree++;
+			if (free_match == ~0u) {
+				free_match = n;
+				free_smr = smr;
+				free_s2cr = s2cr;
+			}
 		}
+	}
+	say("camera: SMMU match registers: %u valid, %u free of %u\n", nvalid, nfree, idr0 & 0xff);
+	if (ours != ~0u) {
+		smmu_match = ours;
+		smmu_old_smr = ours_smr;
+		smmu_old_s2cr = ours_s2cr;
+		say("camera: SMMU match register %u (%#x, context %u) already routes the IFEs' streams: taking it over, to put back afterwards\n",
+		    ours, ours_smr, ours_s2cr & 0xff);
+	} else if (free_match != ~0u) {
+		smmu_match = free_match;
+		smmu_old_smr = free_smr;
+		smmu_old_s2cr = free_s2cr;
 	}
 	for (smmu_context_n = 0; smmu_context_n < (idr1 & 0xff) && used[smmu_context_n]; smmu_context_n++) {
 	}
@@ -2810,6 +3151,16 @@ smmu_put(vm_offset_t base, uint32_t offset, uint32_t value, uint32_t check)
 }
 
 /* The frames' memory behind FRAME_ADDRESSES for the IFEs' streams, through a free context with tables of ours. */
+static void
+smmu_probe(void)
+{
+	uint32_t id0 = rd(smmu + SMMU_IDR0), id1 = rd(smmu + SMMU_IDR1), scr0 = rd(smmu + SMMU_SCR0);
+
+	say("camera: SMMU probe: ID0 %#x ID1 %#x SCR0 %#x\n", id0, id1, scr0);
+	say("camera: SMMU probe: SMR(%u) %#x S2CR(%u) %#x\n", smmu_match, rd(smmu + SMMU_SMR(smmu_match)),
+	    smmu_match, rd(smmu + SMMU_S2CR(smmu_match)));
+}
+
 static bool
 smmu_up(void)
 {
@@ -2872,6 +3223,7 @@ smmu_up(void)
 		return false;
 	}
 	smmu_on = true;
+	smmu_probe();
 	if (!smmu_put(smmu, SMMU_S2CR(smmu_match), smmu_context_n, 0x300ff) ||
 	    !smmu_put(smmu, SMMU_SMR(smmu_match), 1u << 31 | (uint32_t)IFE_STREAM_MASK << 16 | IFE_STREAM, ~0u)) {
 		lck_mtx_unlock(&hakios_smmu_lock);
@@ -2982,45 +3334,41 @@ smmu_down(void)
 #define RAW10_STRIDE(width)     (((width) * 10 / 8 + 15) & ~15u)
 
 #define IFE_HW_VERSION          0x0000
-#define IFE_GLOBAL_RESET        0x0018
-#define IFE_IRQ_MASK0           0x005c
-#define IFE_IRQ_MASK1           0x0060
-#define IFE_IRQ_CLEAR0          0x0064
-#define IFE_IRQ_CLEAR1          0x0068
-#define IFE_IRQ_STATUS0         0x006c
-#define IFE_IRQ_STATUS1         0x0070
-#define IFE_IRQ_GLOBAL_CLEAR    0x0058
-#define IFE_VIOLATION_STATUS    0x007c
-#define IFE_REG_UPDATE          0x04ac
-#define BUS_HW_VERSION          0x2000
-#define BUS_CGC_OVD             0x200c
-#define BUS_IRQ_MASK1           0x2048
-#define BUS_IRQ_CLEAR0          0x2050
-#define BUS_IRQ_CLEAR1          0x2054
-#define BUS_IRQ_CLEAR2          0x2058
-#define BUS_IRQ_STATUS0         0x205c
-#define BUS_IRQ_STATUS1         0x2060
-#define BUS_IRQ_STATUS2         0x2064
-#define BUS_IRQ_GLOBAL_CLEAR    0x2068
-#define BUS_COMP_ERROR          0x206c
-#define BUS_ADDR_SYNC_FRAME_HDR 0x2080
-#define BUS_ADDR_SYNC_NO_SYNC   0x2084
-#define BUS_TEST_CTRL           0x211c
-#define WM0_STATUS0             0x2200
-#define WM0_STATUS1             0x2204
-#define WM0_CFG                 0x2208
-#define WM0_IMAGE_ADDR          0x2214
-#define WM0_IMAGE_ADDR_OFFSET   0x2218
-#define WM0_WIDTH               0x221c
-#define WM0_HEIGHT              0x2220
-#define WM0_PACKER              0x2224
-#define WM0_STRIDE              0x2228
-#define WM0_IRQ_SUB_PERIOD      0x2248
-#define WM0_IRQ_SUB_PATTERN     0x224c
-#define WM0_FRAMEDROP_PERIOD    0x2250
-#define WM0_FRAMEDROP_PATTERN   0x2254
-#define WM0_FRAME_INC           0x2258
-#define WM0_BURST_LIMIT         0x225c
+#define IFE_GLOBAL_RESET        0x000c          /* cam_vfe_top_ver3_reg_offset_common.global_reset_cmd (lite) */
+#define IFE_REG_UPDATE          0x0020          /* reg_update_cmd: bit 0 is RDI 0's update (lite) */
+#define IFE_IRQ_CMD             0x0024          /* irq_cmd: bit 0 global clear (lite) */
+#define IFE_IRQ_MASK0           0x0028
+#define IFE_IRQ_MASK1           0x002c
+#define IFE_IRQ_MASK2           0x0030
+#define IFE_IRQ_CLEAR0          0x0034
+#define IFE_IRQ_CLEAR1          0x0038
+#define IFE_IRQ_CLEAR2          0x003c
+#define IFE_IRQ_STATUS0         0x0040
+#define IFE_IRQ_STATUS1         0x0044
+#define IFE_IRQ_STATUS2         0x0048
+#define IFE_IRQ_GLOBAL_CLEAR    0x0024          /* (IFE_IRQ_CMD bit 0, written as 1) */
+#define IFE_TOP_DEBUG_CFG       0x0074
+#define BUS_HW_VERSION          0x1a00
+#define BUS_CGC_OVD             0x1a08
+#define BUS_TEST_CTRL           0x1adc
+#define BUS_IRQ_MASK0           0x1a18
+#define BUS_IRQ_MASK1           0x1a1c
+#define BUS_IRQ_CLEAR0          0x1a20
+#define BUS_IRQ_CLEAR1          0x1a24
+#define BUS_IRQ_STATUS0         0x1a28
+#define BUS_IRQ_STATUS1         0x1a2c
+#define BUS_IRQ_GLOBAL_CLEAR    0x1a30
+#define WM0_CFG                 0x1c00
+#define WM0_IMAGE_ADDR          0x1c04
+#define WM0_FRAME_INC           0x1c08
+#define WM0_IMAGE_CFG_0         0x1c0c
+#define WM0_IMAGE_CFG_2         0x1c14
+#define WM0_PACKER              0x1c18
+#define WM0_IRQ_SUB_PERIOD      0x1c30
+#define WM0_IRQ_SUB_PATTERN     0x1c34
+#define WM0_FRAMEDROP_PERIOD    0x1c38
+#define WM0_FRAMEDROP_PATTERN   0x1c3c
+#define WM0_BURST_LIMIT         0x1c64
 
 static vm_offset_t csid, ife, csiphy;
 static bool csid_running, ife_running, tpg_running;
@@ -3051,45 +3399,59 @@ wait_reg(vm_offset_t base, uint32_t offset, uint32_t mask, uint32_t want, uint32
 	return false;
 }
 
-/* cam_ife_csid_global_reset() and reset_regs(): interrupts masked and cleared, then the registers, then the hardware. */
+/* cam_ife_csid_ver1_prepare_reset(), hw_reset(), sw_reset(): the vendor driver's order --
+ * the hardware reset first (strobe 0x1e), then the software one (1). */
 static bool
 csid_reset(void)
 {
+	say("camera: CSID-lite 0 before reset: version %#x top irq %#x mask %#x\n", rd(csid + CSID_HW_VERSION),
+	    rd(csid + CSID_TOP_IRQ_STATUS), rd(csid + CSID_TOP_IRQ_MASK));
 	blk_put(csid, "CSID", CSID_CSI2_RX_IRQ_MASK, 0, false);
-	for (unsigned r = 0; r < 4; r++) {
-		blk_put(csid, "CSID", CSID_RDI0_IRQ_MASK + 0x10 * r, 0, false);
-	}
+	blk_put(csid, "CSID", 0x34, 0, false);                  /* IPP */
+	blk_put(csid, "CSID", 0x44, 0, false);                  /* RDI 0 */
+	blk_put(csid, "CSID", 0x54, 0, false);                  /* RDI 1 */
+	blk_put(csid, "CSID", 0x64, 0, false);                  /* RDI 2 */
+	blk_put(csid, "CSID", 0xa4, 0, false);                  /* PPP */
 	blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
 	blk_put(csid, "CSID", CSID_CSI2_RX_IRQ_CLEAR, 0xfffffff, false);
-	for (unsigned r = 0; r < 4; r++) {
-		blk_put(csid, "CSID", CSID_RDI0_IRQ_CLEAR + 0x10 * r, 0x7fff, false);
-	}
+	blk_put(csid, "CSID", 0x38, 0x7fff, false);
+	blk_put(csid, "CSID", 0x48, 0x7fff, false);
+	blk_put(csid, "CSID", 0x58, 0x7fff, false);
+	blk_put(csid, "CSID", 0x68, 0x7fff, false);
+	blk_put(csid, "CSID", 0xa8, 0xffff, false);
 	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
 	blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 0x80, false);
-	for (unsigned r = 0; r < 4; r++) {
-		blk_put(csid, "CSID", CSID_RDI0_CFG0 + 0x100 * r, 2, false);
+	blk_put(csid, "CSID", CSID_RDI0_CFG0, 1, false);        /* IPP cfg0: format measure */
+	blk_put(csid, "CSID", 0x700, 1, false);                 /* PPP cfg0 */
+	for (unsigned r = 0; r < 3; r++) {                      /* RDI 0..2 cfg0 */
+		blk_put(csid, "CSID", 0x300 + 0x100 * r, 2, false);
 	}
-	for (unsigned hw = 0; hw < 2; hw++) {
-		blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
-		blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
-		if (hw) {
-			blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
-			blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
-		}
-		blk_put(csid, "CSID", CSID_RST_STROBES, hw ? 0x1e : 0x1, false);
-		if (!hw) {
-			blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
-			blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
-		}
-		if (!wait_reg(csid, CSID_TOP_IRQ_STATUS, 1, 1, 100000)) {
-			say("camera: the CSID's %s reset does not finish (top irq %#x)\n", hw ? "hardware" : "registers'",
-			    rd(csid + CSID_TOP_IRQ_STATUS));
-			give_up("a CSID that does not reset");
-			return false;
-		}
-		blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
-		blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
+	/* cam_ife_csid_ver1_hw_reset() */
+	blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
+	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
+	blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
+	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
+	blk_put(csid, "CSID", CSID_RST_STROBES, 0x1e, false);
+	if (!wait_reg(csid, CSID_TOP_IRQ_STATUS, 1, 1, 100000)) {
+		say("camera: the CSID's hardware reset does not finish (top irq %#x, strobes %#x, mask %#x, cmd %#x)\n",
+		    rd(csid + CSID_TOP_IRQ_STATUS), rd(csid + CSID_RST_STROBES), rd(csid + CSID_TOP_IRQ_MASK), rd(csid + CSID_IRQ_CMD));
+		give_up("a CSID that does not reset");
+		return false;
 	}
+	blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
+	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
+	/* cam_ife_csid_ver1_sw_reset(): the mask register is reset by this one, so the mask goes on after the strobe */
+	blk_put(csid, "CSID", CSID_RST_STROBES, 1, false);
+	blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
+	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
+	if (!wait_reg(csid, CSID_TOP_IRQ_STATUS, 1, 1, 100000)) {
+		say("camera: the CSID's registers' reset does not finish (top irq %#x, mask %#x, cmd %#x)\n",
+		    rd(csid + CSID_TOP_IRQ_STATUS), rd(csid + CSID_TOP_IRQ_MASK), rd(csid + CSID_IRQ_CMD));
+		give_up("a CSID that does not reset");
+		return false;
+	}
+	blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
+	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
 	say("camera: CSID-lite 0 reset (version %#x)\n", rd(csid + CSID_HW_VERSION));
 	return true;
 }
@@ -3101,7 +3463,7 @@ csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t wi
 	uint32_t cfg0 = vc << 22 | RAW10_DT << 16 | 0u << 27 | 0xfu << 12 | 0u << 10 | 1u << 2 | 3u;
 
 	if (!blk_put(csid, "CSID", CSID_CSI2_RX_CFG0, (lanes - 1) | lane_cfg << 4 | (uint32_t)cphy << 24 |
-	    (uint32_t)(phy < 0 ? 0 : phy & 3) << 20,
+	    (uint32_t)(phy < 0 ? 0 : phy & 7) << 20,
 	    true) || !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | 1u, true)) {
 		return false;
 	}
@@ -3145,46 +3507,55 @@ tpg_start(void)
 	return true;
 }
 
-/* cam_vfe_top_reset(), cam_vfe_bus_init_hw(), cam_vfe_bus_start_wm() and update_wm() for RDI 0 in frame mode. */
+/* cam_vfe_top_ver3_reset() and cam_vfe_reset() for the lite one: mask all but the reset ack, reset
+ * hardware and registers (value 2), wait for the ack in the top status 0 (bit 17). Then the bus's
+ * write master 0 as cam_vfe_bus_ver3_start_wm() and update_wm() leave it: image_cfg_0 is
+ * (height << 16) | width, image_cfg_2 the stride, cfg 1 | (1 << 16) (enabled, MIPI raw). */
 static bool
-ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
+ife_config(uint64_t address, uint32_t width, uint32_t height, uint32_t stride, uint32_t frame_inc)
 {
-	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 31, false);
-	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 0x3f9f, false);
-	if (!wait_reg(ife, IFE_IRQ_STATUS0, 1u << 31, 1u << 31, 100000)) {
-		say("camera: the IFE does not reset (irq %#x)\n", rd(ife + IFE_IRQ_STATUS0));
+	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 17, false);
+	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 2, false);
+	if (!wait_reg(ife, IFE_IRQ_STATUS0, 1u << 17, 1u << 17, 500000)) {
+		say("camera: the IFE does not reset (irq %#x %#x %#x)\n", rd(ife + IFE_IRQ_STATUS0), rd(ife + IFE_IRQ_STATUS1),
+		    rd(ife + IFE_IRQ_STATUS2));
 		give_up("an IFE that does not reset");
 		return false;
 	}
 	blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
 	blk_put(ife, "IFE", IFE_IRQ_CLEAR1, 0xffffffff, false);
-	blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	blk_put(ife, "IFE", IFE_IRQ_CLEAR2, 0xffffffff, false);
+	blk_put(ife, "IFE", IFE_IRQ_CMD, 1, false);
 	say("camera: IFE-lite 0 reset (version %#x, bus %#x)\n", rd(ife + IFE_HW_VERSION), rd(ife + BUS_HW_VERSION));
-	if (!blk_put(ife, "IFE", BUS_ADDR_SYNC_FRAME_HDR, 0, true) || !blk_put(ife, "IFE", BUS_CGC_OVD, 0xfffff, false) ||
-	    !blk_put(ife, "IFE", BUS_TEST_CTRL, 0, false) || !blk_put(ife, "IFE", BUS_ADDR_SYNC_NO_SYNC, 0xffffff, false) ||
-	    !blk_put(ife, "IFE", WM0_BURST_LIMIT, 0xf, true) || !blk_put(ife, "IFE", WM0_WIDTH, 0xff01, true) ||
-	    !blk_put(ife, "IFE", WM0_HEIGHT, 0, true) || !blk_put(ife, "IFE", WM0_PACKER, 0, true) ||
-	    !blk_put(ife, "IFE", WM0_STRIDE, 0xff01, true) || !blk_put(ife, "IFE", WM0_FRAMEDROP_PERIOD, 0, true) ||
-	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PATTERN, 1, true) || !blk_put(ife, "IFE", WM0_IRQ_SUB_PERIOD, 0, true) ||
-	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PATTERN, 1, true) || !blk_put(ife, "IFE", BUS_IRQ_MASK1, 1, false) ||
-	    !blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)address, false) || !blk_put(ife, "IFE", WM0_FRAME_INC, frame_inc, true) ||
-	    !blk_put(ife, "IFE", WM0_CFG, 3, true)) {
+	if (!blk_put(ife, "IFE", BUS_CGC_OVD, 0x3ffffff, false) || !blk_put(ife, "IFE", BUS_TEST_CTRL, 0, false) ||
+	    !blk_put(ife, "IFE", WM0_BURST_LIMIT, 0xf, false) || !blk_put(ife, "IFE", WM0_IMAGE_CFG_0, height << 16 | width, false) ||
+	    !blk_put(ife, "IFE", WM0_IMAGE_CFG_2, stride, false) || !blk_put(ife, "IFE", WM0_PACKER, 0, false) ||
+	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PERIOD, 0, false) || !blk_put(ife, "IFE", WM0_FRAMEDROP_PATTERN, 1, false) ||
+	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PERIOD, 0, false) || !blk_put(ife, "IFE", WM0_IRQ_SUB_PATTERN, 1, false) ||
+	    !blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)address, false) || !blk_put(ife, "IFE", WM0_FRAME_INC, frame_inc, false) ||
+	    !blk_put(ife, "IFE", WM0_CFG, 1 | 1 << 16, false)) {
 		return false;
 	}
+	say("camera: IFE WM0: burst_limit %#x, image_cfg_0 %#x, image_cfg_2 %#x, frame_inc %#x, cfg %#x\n",
+	    rd(ife + WM0_BURST_LIMIT), rd(ife + WM0_IMAGE_CFG_0), rd(ife + WM0_IMAGE_CFG_2),
+	    rd(ife + WM0_FRAME_INC), rd(ife + WM0_CFG));
+	blk_put(ife, "IFE", BUS_IRQ_MASK0, 0x11, false);
+	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 17 | 1u << 4, false);
+	blk_put(ife, "IFE", IFE_IRQ_MASK1, 1u, false);
+	blk_put(ife, "IFE", IFE_TOP_DEBUG_CFG, 1, false);
 	ife_running = true;
 	/* the RDI 0 resource's start: its register update */
-	return blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+	return blk_put(ife, "IFE", IFE_REG_UPDATE, 1, false);
 }
 
 static void
 show_paths(const char *when)
 {
-	say("camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; IFE irq %#x %#x, "
-	    "violation %#x; bus irq %#x %#x %#x, comp error %#x; WM0 status %#x %#x\n", when, rd(csid + CSID_CSI2_RX_IRQ_STATUS),
+	say("camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; IFE irq %#x %#x %#x; "
+	    "bus irq %#x %#x\n", when, rd(csid + CSID_CSI2_RX_IRQ_STATUS),
 	    rd(csid + CSID_CSI2_RX_PKTS), rd(csid + CSID_CSI2_RX_ECC), rd(csid + CSID_CSI2_RX_CRC), rd(csid + CSID_RDI0_IRQ_STATUS),
 	    rd(csid + CSID_RDI0_STATUS), rd(csid + CSID_RDI0_BYTES_PING), rd(csid + CSID_RDI0_BYTES_PONG), rd(ife + IFE_IRQ_STATUS0),
-	    rd(ife + IFE_IRQ_STATUS1), rd(ife + IFE_VIOLATION_STATUS), rd(ife + BUS_IRQ_STATUS0), rd(ife + BUS_IRQ_STATUS1),
-	    rd(ife + BUS_IRQ_STATUS2), rd(ife + BUS_COMP_ERROR), rd(ife + WM0_STATUS0), rd(ife + WM0_STATUS1));
+	    rd(ife + IFE_IRQ_STATUS1), rd(ife + IFE_IRQ_STATUS2), rd(ife + BUS_IRQ_STATUS0), rd(ife + BUS_IRQ_STATUS1));
 }
 
 static void
@@ -3204,7 +3575,7 @@ paths_down(void)
 	}
 	if (ife_running) {
 		wr(ife + WM0_CFG, 0);
-		wr(ife + IFE_REG_UPDATE, 0x2);
+		wr(ife + IFE_REG_UPDATE, 1);
 		spin_us(1000);
 		ife_running = false;
 	}
@@ -3255,7 +3626,7 @@ capture_tpg(void)
 	struct cam_header *h;
 
 	if (!frames_alloc(width, height, stride, 0) || !titan_up() || !smmu_up() || !csid_reset() ||
-	    !csid_config(-1, 4, 0x3210, TPG_VC, width, height, false) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height)) {
+	    !csid_config(-1, 4, 0x3210, TPG_VC, width, height, false) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, width, height, stride, stride * height)) {
 		titan_down();
 		return;
 	}
@@ -3267,7 +3638,7 @@ capture_tpg(void)
 	h = (struct cam_header *)frames;
 	for (unsigned ms = 0; ms < 2000; ms += 100) {
 		wait_ms(100);
-		if (rd(ife + BUS_IRQ_STATUS1) & 1) {
+		if (rd(ife + BUS_IRQ_STATUS0) & 0x10) {
 			h->frames = 1;
 			say("camera: write master 0 says its frame is done after %u ms\n", ms + 100);
 			break;
@@ -3326,7 +3697,7 @@ sensor_table(const char *name)
 		uint8_t out[4];
 		unsigned n = 0;
 
-		if (e[i].operation != 0 || e[i].address_bytes < 1 || e[i].address_bytes > 2 || e[i].data_bytes < 1 || e[i].data_bytes > 2) {
+		if ((e[i].operation != 0 && e[i].operation != 1) || e[i].address_bytes < 1 || e[i].address_bytes > 2 || e[i].data_bytes < 1 || e[i].data_bytes > 2) {
 			say("camera: \"%s\" %u: an operation not known here (%u, %u/%u bytes)\n", name, i, e[i].operation, e[i].address_bytes,
 			    e[i].data_bytes);
 			give_up("a sensor table not understood");
@@ -3355,108 +3726,96 @@ sensor_table(const char *name)
 
 static bool csiphy_running;
 
-/* The common part of cam_csiphy_config_dev(): the lanes to enable, then the registers of the PHY's kind. */
+/* The common part of cam_csiphy_config_dev() and the per-lane tables, from the vendor's
+ * cam_csiphy_1_2_3_hwreg.h (the device tree's qcom,csiphy-v1.2.3): the 2PH/3PH register sets
+ * differ from the 1.2.1 ones the first draft used, which is why D-PHY did not deliver data.
+ */
 static bool
 csiphy_common(uint32_t lane_enable, bool cphy)
 {
-	if (!blk_put(csiphy, "CSIPHY", 0x814, lane_enable, true) || !blk_put(csiphy, "CSIPHY", 0x818, 0x01, true) ||
-	    !blk_put(csiphy, "CSIPHY", 0x81c, cphy ? 0x52 : 0x02, true)) {
+	if (!cphy && !blk_put(csiphy, "CSIPHY", 0x814, 0xd5, false)) {
 		return false;
 	}
-	wr(csiphy + 0x800, 0x03);
-	spin_us(1);
-	wr(csiphy + 0x800, cphy ? 0x0e : 0x02);
+	if (!blk_put(csiphy, "CSIPHY", 0x814, lane_enable, false) || !blk_put(csiphy, "CSIPHY", 0x818, 0x01, false) ||
+	    !blk_put(csiphy, "CSIPHY", 0x81c, 0x5a, false) || (!cphy && !blk_put(csiphy, "CSIPHY", 0x824, 0x72, false))) {
+		return false;
+	}
 	return true;
 }
 
-/* D-PHY: csiphy_2ph_v1_2_1_reg, every lane position (data lanes 0..3 and the clock lane) */
+/* D-PHY: csiphy_2ph_v1_2_3_reg, every lane position (data lanes 0..3 and the clock lane). */
 static bool
 csiphy_dphy(unsigned settle)
 {
-	static const uint32_t lanes[5][2] = {           /* each lane position's two blocks: data lane 0, the clock lane, data lanes 1, 2, 3 */
-		{ 0x000, 0x900 }, { 0x700, 0xc80 }, { 0x200, 0xa00 }, { 0x400, 0xb00 }, { 0x600, 0xc00 },
-	};
+	static const uint32_t lanes[5] = { 0x000, 0x700, 0x200, 0x400, 0x600 };
 
 	for (unsigned l = 0; l < 5; l++) {
-		uint32_t b = lanes[l][0], m = lanes[l][1];
+		uint32_t b = lanes[l];
 		bool clock = l == 1;
 
-		if (!blk_put(csiphy, "CSIPHY", b + 0x30, 0x00, true) || !blk_put(csiphy, "CSIPHY", m + 0x0, 0x05, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x8, 0x10, true) || !blk_put(csiphy, "CSIPHY", m + 0x4, 0x00, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x4, 0x07, true) || !blk_put(csiphy, "CSIPHY", b + 0x04, 0x0c, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x01, true) || !blk_put(csiphy, "CSIPHY", b + 0x34, 0x07, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x10, 0x02, true) || !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x08, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x3c, 0xb8, true) || !blk_put(csiphy, "CSIPHY", b + 0x08, settle & 0xff, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x00, clock ? 0x80 : 0x8d, true) ||
-		    (clock && !blk_put(csiphy, "CSIPHY", b + 0x0c, 0xa5, true)) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x38, clock ? 0x1f : 0xfe, true) || !blk_put(csiphy, "CSIPHY", b + 0x14, 0x60, true) ||
-		    (clock && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x04, true)) || !blk_put(csiphy, "CSIPHY", 0x800, 0x02, true) ||
-		    !blk_put(csiphy, "CSIPHY", 0x884, 0x01, true)) {
+		if (!blk_put(csiphy, "CSIPHY", b + 0x30, 0x00, false) || !blk_put(csiphy, "CSIPHY", b + 0x24, 0x00, false) ||
+		    (clock && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x04, false)) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x00, clock ? 0x80 : 0x91, false) ||
+		    (clock && !blk_put(csiphy, "CSIPHY", b + 0x0c, 0xff, false)) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x38, clock ? 0x1f : 0xfe, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x01, false) || !blk_put(csiphy, "CSIPHY", b + 0x34, 0x0f, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x10, 0x52, false) || !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x0a, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x14, 0x60, false) || !blk_put(csiphy, "CSIPHY", b + 0x3c, 0xb8, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x04, 0x0c, false) || !blk_put(csiphy, "CSIPHY", b + 0x20, 0x00, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x08, settle & 0xff, false) ||
+		    !blk_put(csiphy, "CSIPHY", 0x800, 0x02, false)) {
 			return false;
 		}
 	}
 	return true;
 }
 
-/*
- * C-PHY: csiphy_3ph_v1_2_1_reg, every trio position (three), then cam_csiphy_cphy_data_rate_config()'s
- * deltas of data_rate_delta_table_1_2_1 for the first rate that covers this one (its rows go up to
- * 2.5, 3.5 and 4.5 Gsym/s a trio, 2.28 bits a symbol).
- */
+/* C-PHY: csiphy_3ph_v1_2_3_reg, every trio position (three), then the 1.2.3 data-rate deltas. */
 static bool
 csiphy_cphy(unsigned settle, uint64_t bits_per_trio)
 {
 	static const uint32_t trios[3][2] = { { 0x100, 0x980 }, { 0x300, 0xa80 }, { 0x500, 0xb80 } };
-	static const struct {
-		uint64_t        bandwidth;
-		uint8_t         r144, r164, r16c, rb4;  /* (rb4: 0 for none) */
-	} rates[3] = {
-		{ 5700000000ull, 0x32, 0x0b, 0x25, 0 }, { 7980000000ull, 0xb2, 0x33, 0x1d, 0x03 }, { 10260000000ull, 0xb2, 0x33, 0x25, 0x02 },
-	};
+	static const uint64_t bandwidth[3] = { 5700000000ull, 7980000000ull, 10260000000ull };
+	static const uint8_t  rate_value[3] = { 0x08, 0x04, 0x04 };
 	unsigned r = 0;
 
 	for (unsigned t = 0; t < 3; t++) {
 		uint32_t b = trios[t][0], m = trios[t][1];
 
-		if (!blk_put(csiphy, "CSIPHY", m + 0x10, 0x00, true) || !blk_put(csiphy, "CSIPHY", m + 0x14, 0x00, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x18, 0x00, true) || !blk_put(csiphy, "CSIPHY", m + 0x10, 0x08, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x14, 0x08, true) || !blk_put(csiphy, "CSIPHY", m + 0x18, 0x1a, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x0c, 0xaf, true)) {
+		if (!blk_put(csiphy, "CSIPHY", m + 0x10, 0x08, false) || !blk_put(csiphy, "CSIPHY", m + 0x14, 0x08, false) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x18, 0x1a, false) || !blk_put(csiphy, "CSIPHY", m + 0x0c, 0xaf, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x68, 0x80, false) || !blk_put(csiphy, "CSIPHY", b + 0x6c, 0x25, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x5c, 0x46, false) || !blk_put(csiphy, "CSIPHY", b + 0x04, 0x06, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x0c, settle & 0xff, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x08, (settle >> 8) & 0xff, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x14, 0x20, false) || !blk_put(csiphy, "CSIPHY", b + 0x50, 0x00, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x88, 0x00, false) || !blk_put(csiphy, "CSIPHY", b + 0x8c, 0x7f, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x90, 0x7f, false) || !blk_put(csiphy, "CSIPHY", b + 0x18, 0x3e, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x41, false) || !blk_put(csiphy, "CSIPHY", b + 0x20, 0x41, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x24, 0x7f, false) || !blk_put(csiphy, "CSIPHY", b + 0x28, 0x00, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x00, false) || !blk_put(csiphy, "CSIPHY", b + 0x44, 0xa2, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x60, 0x02, false) || !blk_put(csiphy, "CSIPHY", b + 0xcc, 0x41, false) ||
+		    !blk_put(csiphy, "CSIPHY", b + 0x64, 0x33, false) || !blk_put(csiphy, "CSIPHY", b + 0xdc, 0x50, false) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x04, 0x20, false) || !blk_put(csiphy, "CSIPHY", m + 0x08, 0x05, false) ||
+		    !blk_put(csiphy, "CSIPHY", m + 0x00, 0x61, false) || !blk_put(csiphy, "CSIPHY", m + 0x30, 0x01, false) ||
+		    !blk_put(csiphy, "CSIPHY", 0x800, 0x0e, false)) {
 			return false;
 		}
-		spin_us(1);
-		if (!blk_put(csiphy, "CSIPHY", b + 0x5c, 0x46, true) || !blk_put(csiphy, "CSIPHY", b + 0x68, 0xa0, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x04, 0x06, true) || !blk_put(csiphy, "CSIPHY", b + 0x0c, settle & 0xff, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x08, (settle >> 8) & 0xff, true) || !blk_put(csiphy, "CSIPHY", b + 0x14, 0x20, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x50, 0x00, true) || !blk_put(csiphy, "CSIPHY", b + 0x88, 0x00, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x8c, 0x7f, true) || !blk_put(csiphy, "CSIPHY", b + 0x90, 0x7f, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x18, 0x3e, true) || !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x41, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x20, 0x41, true) || !blk_put(csiphy, "CSIPHY", b + 0x24, 0x7f, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x28, 0x00, true) || !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x00, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x60, 0x02, true) || !blk_put(csiphy, "CSIPHY", b + 0xcc, 0x41, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0xdc, 0x50, true) || !blk_put(csiphy, "CSIPHY", m + 0x04, 0x20, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x08, 0x05, true) || !blk_put(csiphy, "CSIPHY", m + 0x00, 0x60, true) ||
-		    !blk_put(csiphy, "CSIPHY", m + 0x2c, 0x35, true) || !blk_put(csiphy, "CSIPHY", m + 0x30, 0x01, true) ||
-		    !blk_put(csiphy, "CSIPHY", 0x800, 0x0e, true) || !blk_put(csiphy, "CSIPHY", 0x884, 0x01, true)) {
-			return false;
-		}
+		spin_us(100);   /* the 0x98c write's delay, 100 us */
 	}
-	while (r < 2 && bits_per_trio > rates[r].bandwidth) {
+	while (r < 2 && bits_per_trio > bandwidth[r]) {
 		r++;
 	}
 	for (unsigned t = 0; t < 3; t++) {
-		uint32_t b = trios[t][0], m = trios[t][1];
+		uint32_t m = trios[t][1];
 
-		if (!blk_put(csiphy, "CSIPHY", b + 0x44, rates[r].r144, true) || !blk_put(csiphy, "CSIPHY", b + 0x64, rates[r].r164, true) ||
-		    !blk_put(csiphy, "CSIPHY", b + 0x6c, rates[r].r16c, true) ||
-		    (rates[r].rb4 != 0 && !blk_put(csiphy, "CSIPHY", m + 0x34, rates[r].rb4, true))) {
+		if (!blk_put(csiphy, "CSIPHY", m + 0x34, rate_value[r], false)) {
 			return false;
 		}
-		if (rates[r].rb4 != 0) {
-			spin_us(1);
-		}
+		spin_us(10);    /* the delta table's delay, 10 us */
 	}
-	say("camera: CSIPHY %u: C-PHY rate row %u (up to %llu bit/s a trio) for %llu\n", hw->csiphy, r, rates[r].bandwidth, bits_per_trio);
+	say("camera: CSIPHY %u: C-PHY 1.2.3 rate row %u (up to %llu bit/s a trio) for %llu\n", hw->csiphy, r, bandwidth[r],
+	    bits_per_trio);
 	return true;
 }
 
@@ -3477,12 +3836,10 @@ csiphy_up(unsigned lanes, bool cphy, uint32_t lane_assign, unsigned settle, uint
 		}
 		lane_enable |= cphy ? 1u << (2 * n + 1) : 1u << (2 * n) | 0x80u;
 	}
-	wr(csiphy + 0x814, 0x00);
-	spin_us(5);
 	wr(csiphy + 0x818, 0x00);
 	wr(csiphy + 0x81c, 0x00);
 	wr(csiphy + 0x800, 0x01);
-	spin_us(1);
+	spin_us(2);
 	wr(csiphy + 0x800, 0x00);
 	csiphy_running = true;
 	if (!csiphy_common(lane_enable, cphy) || !(cphy ? csiphy_cphy(settle, bits_per_lane) : csiphy_dphy(settle))) {
@@ -3724,7 +4081,7 @@ exposure(const struct ctab_mode *mode)
 	if (shutter == 0 && gain == 0 && vblank == 0) {
 		return true;
 	}
-	if (hw->regs != REGS_OV_PAGED && hw != &sensors[1]) {
+	if (hw != &sensors[0]) {
 		say("camera: cam_shutter, cam_gain and cam_vblank are for the macro and the wide camera: the %s one's exposure is "
 		    "its tables'\n", hw->name);
 		return true;
@@ -3801,7 +4158,7 @@ capture_sensor(void)
 	if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(res) || !healthy() ||
 	    !titan_up() || !smmu_up() || !csid_reset() ||
 	    !csid_config((int)hw->csiphy, mode->lanes, ctab->lane_assign & ((1u << (4 * mode->lanes)) - 1), 0, width, height,
-	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height) ||
+	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, width, height, stride, stride * height) ||
 	    !csiphy_up(mode->lanes, mode->cphy != 0, ctab->lane_assign, settle, rate)) {
 		csiphy_down();
 		titan_down();
@@ -3834,19 +4191,19 @@ capture_sensor(void)
 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
 			sensor_delay(2000);
-			if (!(rd(ife + BUS_IRQ_STATUS1) & 1)) {
+			if (!(rd(ife + BUS_IRQ_STATUS0) & 0x10)) {
 				continue;
 			}
 			done++;
 			if (done <= 3 || done == wanted) {
 				say("camera: frame %u written, %u ms after the sensor was started\n", done, ms + 2);
 			}
-			blk_put(ife, "IFE", BUS_IRQ_CLEAR1, 1, false);
+			blk_put(ife, "IFE", BUS_IRQ_CLEAR0, 0x10, false);
 			blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
 			if (done < wanted) {
 				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES + (uint64_t)(done & 1) *
 				    stride * height), false);
-				blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+				blk_put(ife, "IFE", IFE_REG_UPDATE, 1, false);
 			}
 			h->frames = done < CAM_FRAMES ? done : CAM_FRAMES;
 			h->last = (done - 1) & 1;
@@ -3902,8 +4259,8 @@ capture_sensor(void)
 #define GAIN_UNITY              (hw->gain_unity)
 #define GAIN_MAX                (hw->gain_max)
 #define FRAME_LINES_MAX         0xfff0
-#define RDI0_SOF                (1u << 27)      /* IFE_IRQ_STATUS0 (cam_vfe_lite16x.h: sof_irq_mask of RDI 0) */
-#define WM0_DONE                1u              /* BUS_IRQ_STATUS1 */
+#define RDI0_SOF                1u              /* IFE_IRQ_STATUS1: the camif lite's SOF of RDI 0 (bit 0) */
+#define WM0_DONE                0x10u           /* BUS_IRQ_STATUS0: group 0's completion (bit 4) */
 
 enum { PLACE_FREE, PLACE_WRITING, PLACE_READY, PLACE_READING };
 
@@ -4100,7 +4457,7 @@ darwin_start(void)
 		/* the CSID's colour bars in the mode's size, as cam=3 makes them: no sensor, no CSIPHY */
 		if (!titan_up() || !smmu_up() || !csid_reset() ||
 		    !csid_config(-1, 4, 0x3210, TPG_VC, darwin_mode->width, darwin_mode->height, false) ||
-		    !ife_config(FRAME_ADDRESSES, ring_frame_bytes, 0) || !tpg_start()) {
+		    !ife_config(FRAME_ADDRESSES, darwin_mode->width, darwin_mode->height, RAW10_STRIDE(darwin_mode->width), 0) || !tpg_start()) {
 			return false;
 		}
 		lck_mtx_lock(&darwin_lock);
@@ -4119,7 +4476,7 @@ darwin_start(void)
 	if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(darwin_res()) || !healthy() ||
 	    !titan_up() || !smmu_up() || !csid_reset() ||
 	    !csid_config((int)hw->csiphy, darwin_mode->lanes, ctab->lane_assign & ((1u << (4 * darwin_mode->lanes)) - 1), 0, darwin_mode->width,
-	    darwin_mode->height, darwin_mode->cphy != 0) || !ife_config(FRAME_ADDRESSES, ring_frame_bytes, 0) ||
+	    darwin_mode->height, darwin_mode->cphy != 0) || !ife_config(FRAME_ADDRESSES, darwin_mode->width, darwin_mode->height, RAW10_STRIDE(darwin_mode->width), 0) ||
 	    !csiphy_up(darwin_mode->lanes, darwin_mode->cphy != 0, ctab->lane_assign, darwin_mode->settle,
 	    (uint64_t)darwin_mode->pixel_clock * 10 / darwin_mode->lanes)) {
 		return false;
@@ -4175,8 +4532,8 @@ darwin_session(void)
 
 		wait_ms(1);
 		now = darwin_ms();
-		top = rd(ife + IFE_IRQ_STATUS0);
-		bus = rd(ife + BUS_IRQ_STATUS1);
+		top = rd(ife + IFE_IRQ_STATUS1);
+		bus = rd(ife + BUS_IRQ_STATUS0);
 		if (!(top & RDI0_SOF) && !(bus & WM0_DONE)) {
 			if (now - last_frame > FRAME_TIMEOUT_MS) {
 				show_paths("no frame");
@@ -4188,9 +4545,9 @@ darwin_session(void)
 			}
 			continue;
 		}
-		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, top & RDI0_SOF, false);
+		blk_put(ife, "IFE", IFE_IRQ_CLEAR1, top & RDI0_SOF, false);
 		blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
-		blk_put(ife, "IFE", BUS_IRQ_CLEAR1, bus & WM0_DONE, false);
+		blk_put(ife, "IFE", BUS_IRQ_CLEAR0, bus & WM0_DONE, false);
 		blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
 		lck_mtx_lock(&darwin_lock);
 		if (bus & WM0_DONE) {
@@ -4213,26 +4570,27 @@ darwin_session(void)
 			place[writing].exposure_lines = darwin_now.lines;
 			place[writing].gain = darwin_now.gain;
 			place[writing].frame_lines = darwin_now.frame_lines;
-		}
-		if (top & RDI0_SOF) {
-			if (next >= 0) {
-				writing = next;         /* (the address given at the last SOF, taken at this one) */
-				next = -1;
-			} else {
-				darwin_writes_late++;      /* no address waiting: this frame goes where the last one went */
-			}
-			place[writing].state = PLACE_WRITING;
-			/* the address for the frame after this one, taken at the next SOF: a whole frame's time to give it in */
+			/*
+			 * The next place's address given now, at the end of this frame, as cam=4's capture does
+			 * (the address written while a frame runs is taken at the next frame; the SOF interrupt of
+			 * this IFE was not seen, so the rotation does not wait for it).
+			 */
+			int p = -1;
+
 			for (int i = 0; i < RING; i++) {
 				int c = (writing + 1 + i) % RING;
 
-				if (c != writing && place[c].state != PLACE_READING && (next < 0 || place[c].sequence < place[next].sequence)) {
-					next = c;
+				if (c != writing && place[c].state != PLACE_READING && (p < 0 || place[c].sequence < place[p].sequence)) {
+					p = c;
 				}
 			}
-			if (next >= 0) {
-				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes), false);
-				blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+			if (p >= 0) {
+				writing = p;
+				place[writing].state = PLACE_WRITING;
+				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + (uint64_t)p * ring_place_bytes), false);
+				blk_put(ife, "IFE", IFE_REG_UPDATE, 1, false);
+			} else {
+				darwin_writes_late++;
 			}
 		}
 		bool ask = (bus & WM0_DONE) && darwin_ask.pending, focus = (bus & WM0_DONE) && darwin_ask.focus_pending;
@@ -4792,6 +5150,48 @@ serve_darwin(void)
 
 /* ---- the look, and the thread ----------------------------------------------------------------------- */
 
+/* Read back the state the driver has written: the PM8008i's regulators, the pins, the clock
+ * controller and the CCI as the hardware reports them, not as the driver believes. */
+static void
+wide_readback(const char *when)
+{
+	static const unsigned pins[] = { 12, 175, 16, 101, 109, 110 };
+	uint8_t raw[6] = { 0 };
+	unsigned i;
+	uint32_t addr;
+
+	say("camera: readback (%s):\n", when);
+	for (i = 5; i <= 7; i++) {
+		show_ldo(i);
+		if (pm8008_get(PM8008_REGULATORS, (uint16_t)(LDO_BASE(i) + 0x09), raw, 6)) {
+			say("camera:   LDO%u 0x09-0x0e: %02x %02x %02x %02x %02x %02x\n", i,
+			    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
+		}
+	}
+	for (i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+		say("camera:   TLMM gpio%u: cfg %#x io %#x\n", pins[i], rd(GPIO_CFG(pins[i])), rd(GPIO_IO(pins[i])));
+	}
+	say("camera:   camcc: PLL0 mode %#x op %#x user_ctl %#x; mclk1 cmd %#x cfg %#x m %#x n %#x d %#x branch %#x; "
+	    "cci_0 cmd %#x cfg %#x branch %#x; camnoc cfg %#x branch %#x; fast_ahb cfg %#x; gdsc %#x gdsc_clk %#x\n",
+	    rd(camcc + PLL_MODE), rd(camcc + PLL_OPMODE), rd(camcc + PLL_USER_CTL),
+	    rd(camcc + 0xe01c), rd(camcc + 0xe020), rd(camcc + 0xe024), rd(camcc + 0xe028), rd(camcc + 0xe02c), rd(camcc + 0xe034),
+	    rd(camcc + CCI_CLK_CMD), rd(camcc + CCI_CLK_CFG), rd(camcc + CCI_CLK_CBCR),
+	    rd(camcc + 0xc0d8), rd(camcc + 0xc0f0), rd(camcc + 0x7040), rd(camcc + TITAN_TOP_GDSCR), rd(camcc + 0xc148));
+	say("camera:   GCC: 0x26004 %#x 0x26010 %#x 0x26014 %#x 0x26018 %#x\n",
+	    rd(gcc + GCC_CAMERA_AHB_CBCR), rd(gcc + GCC_CAMERA_HF_AXI_CBCR), rd(gcc + GCC_CAMERA_SF_AXI_CBCR),
+	    rd(gcc + GCC_CAMERA_XO_CBCR));
+	if (cci != 0) {
+		say("camera:   CCI: hw %#x reset %#x status0 %#x status1 %#x misc0 %#x misc1 %#x\n", rd(cci), rd(cci + 0x04),
+		    rd(cci + 0x0c0c), rd(cci + 0x0c18), rd(cci + 0x0c00), rd(cci + 0x0c10));
+	}
+	if (rsc != 0) {
+		show_rail("smpb12", &addr);
+		show_rail("bobc1", &addr);
+		show_rail("smpc1", &addr);
+		show_rail("ldoc7", &addr);
+	}
+}
+
 static void
 show_ldos(void)
 {
@@ -4833,6 +5233,39 @@ look(void)
 	}
 	(void)pm8008_get(PM8008_CHIP, MISC_CHIP_ENABLE, &enable, 1);
 	say("camera: the PM8008i: revision %02x %02x %02x %02x, chip enable %#04x\n", revid[0], revid[1], revid[2], revid[3], enable);
+	show_ldos();
+}
+
+/*
+ * cam_handoff=1: the warm-handoff experiment.  The state the boot chain left is printed, then only
+ * the reset line and MCLK are driven (as Android's own probe would) and the chip ID read.  None of
+ * the supplies, the LDOs or the GPIO switches are touched.
+ */
+static void
+handoff_look(void)
+{
+	say("camera: handoff: the state the boot chain left, before anything here is switched\n");
+	show_pin(hw->reset, "the sensor's reset");
+	show_pin(hw->mclk_pin, "the sensor's MCLK");
+	show_pin(hw->sda, "the sensor's CCI data");
+	show_pin(hw->scl, "the sensor's CCI clock");
+	say("camera: handoff: mclk1 branch %#010x, root %#010x, gdsc %#010x\n", rd(camcc + MCLK_CBCR), rd(camcc + MCLK_CMD_RCGR),
+	    rd(camcc + TITAN_TOP_GDSCR));
+	show_ldos();
+	say("camera: handoff: the chip ID as left (no reset, no clock from here)\n");
+	(void)read_chip_id();
+	say("camera: handoff: now only the reset and the clock\n");
+	if ((rd(GPIO_IO(hw->reset)) & 2) == 0) {
+		reset_pin(true);
+	}
+	if ((rd(camcc + MCLK_CBCR) & 1) == 0) {
+		if (!gdsc_on() || !mclk_on(19200)) {
+			say("camera: handoff: the clock did not come up\n");
+			return;
+		}
+	}
+	sensor_delay(10000);
+	(void)read_chip_id();
 	show_ldos();
 }
 
@@ -4912,11 +5345,21 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		capture_sensor();
 		power_down();
 	} else if (level >= 2) {
-		if (ctab_load() && power_up() && healthy()) {
+		uint32_t handoff = 0;
+
+		(void)PE_parse_boot_argn("cam_handoff", &handoff, sizeof(handoff));
+		mmcx_vote(true);
+		if (handoff) {
+			if (ctab_load()) {
+				handoff_look();
+			}
+		} else if (ctab_load() && power_up() && healthy()) {
 			sample_mclk();
+			if (hw_index == 0) wide_readback("after power-up");
 			cci_look();
 			(void)read_chip_id();
 			(void)healthy();
+			if (hw_index == 0) wide_readback("after the read attempts");
 			show_ldos();
 		}
 		power_down();

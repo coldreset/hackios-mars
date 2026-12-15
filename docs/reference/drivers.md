@@ -45,7 +45,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 |---|---|---|---|---|---|---|
 | **`HAKIOS_CAMERA`**<br>the cameras (cam=N): the sensors on the CCI bus and the ISP's interface. The sensors, their tables (fw-camera/) and the pins are the POCO X5 Pro's | `hakios.camera.c` |  | `cam_after=`, `cam_fake=`, `cam_fake_fps=`, `cam_frames=`, `cam_gain=`, `cam_keep_mb=`, `cam_mode=`, `cam_pattern=` and 4 more |  |  | built | |
 | **`HAKIOS_TORCH`**<br>the flashlight: the flash LED module of the PM8350C (torch=1); it stays off while the battery is too warm | `hakios.torch.c` |  | `torch_max_s=`, `torch_secs=` |  |  | built | |
-| **`HAKIOS_CAMERA_MARS`**<br>The cameras of mars (the Xiaomi 11 Pro): boot-arg cam=N, cam_sensor=wide\|front\|ultra\|tele. | `hakios.camera_mars.c` |  | `cam_after=`, `cam_fake=`, `cam_fake_fps=`, `cam_frames=`, `cam_gain=`, `cam_keep_mb=`, `cam_mode=`, `cam_pattern=` and 4 more | built |  |  | |
+| **`HAKIOS_CAMERA_MARS`**<br>The cameras of mars (the Xiaomi 11 Pro): boot-arg cam=N, cam_sensor=wide\|front\|ultra\|tele. | `hakios.camera_mars.c` |  | `cam_after=`, `cam_fake=`, `cam_fake_fps=`, `cam_frames=`, `cam_gain=`, `cam_handoff=`, `cam_i2c_us=`, `cam_keep_mb=` and 8 more | built |  |  | |
 
 ## core
 

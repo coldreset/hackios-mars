@@ -124,3 +124,39 @@ the first suspect.
 `devices/mars/device.conf` says `camera partial`; it becomes `works` when a phone run has produced
 a frame. `docs/devices/mars.md` and the README's status table are generated from that file
 (`tools/docs-gen.py`), so change the one line and regenerate.
+
+## cam=5 -- the frames for Darwin
+
+`cam=5` adds `/dev/hakios-camera` for the Darwin side. `hakios_media_init`
+(`libhakios.media.dylib`, injected into `mediaserverd` from the
+`/etc/inject.conf` line `libhakios.media.dylib mediaserverd`) serves the camera
+from `camera_device.c` over that device. The loader adds `/arm-io/isp` with
+`camera-rear=1` so MobileGestalt reports the two cameras and SpringBoard shows
+Camera.app.
+
+Frames: the Darwin session rotates the capture ring at `WM0_DONE` (not
+`RDI0_SOF`: on this IFE `IFESTATUS1` stays 0), writing a fresh `WM0_IMAGE_ADDR`
+for each frame. The frame header carries the sensor index (0 wide S5KGN2,
+1 front S5K3T2, 2 ultra OV13B10, 3 tele OV08A10); a sensor switch is a
+`HAKIOS_CAMERA_SENSOR` write.
+
+The root image needs the full launchd job set (`REST=1 ... ./build.sh`); without
+`nanoregistryd`/`nanoregistrylaunchd`, `mediaserverd` stops after its HAL plugin
+asks for `com.apple.nano.nanoregistry.paireddeviceregistry` and never answers
+the first XPC.
+
+Expected lines: `camera: the frames for Darwin: mode 0, 5184x3880, ...`;
+`hakios: camera: frames of 5184x3880 from the kernel (the Back Camera)`;
+`hakios: camera: frame 1: exposure ...`;
+`hakios: camera: stream: a photograph asked for StillImageCaptureNow`;
+`hakios: camera: the photograph is given (1 so far)`;
+`hakios: mediaserverd: a photograph of 4032x3024 encoded in ... ms`.
+`camera_avtest` lists the devices (`2 video device(s)`) and formats;
+`rc.jobs.photo` drives the stock Camera.app through `rwtouch` and lists
+`/private/var/mobile/Media/DCIM/100APPLE` with `vol_ls`.
+
+Known gaps: `load_tuning` in `camera_device.c` still names the old redwood
+sensors, so no colour matrix or lens shading is loaded and `tools/camtuning.py`
+picks an identity CCM module; only wide and front are exposed to AVFoundation,
+so Camera.app shows 1x only; night-mode/HDR bracketing, depth (portrait), audio
+capture and 120 fps sensor modes are not there yet.

@@ -81,7 +81,7 @@ HakiOS 把 Apple 开源的 **XNU 内核**（xnu-8796.121.2）适配到高通 SoC
 | 按键 | 部分可用 | 电源/音量键可读，音量上键可达 backboardd；无音量条（无音频设备） |
 | 存储 | 部分可用 | 系统镜像常驻内存；UFS 写入未启用 |
 | App Store / Sileo | 已内置 / 未完整验证 | 两者在镜像中；App Store 下载的 App 受 FairPlay 保护，无法运行，侧载未加密 IPA 可行 |
-| 相机 | 驱动在树，本机未适配 | `hakios.camera.c`（4309 行）、`hakios.torch.c`、`hakios.camera.h` 与 `xl camera` 取帧链都在，但寄存器、sensor 与引脚是 POCO X5 Pro 的四个 sensor；mars 的 GN2 / OV13B10 / OV08A10 与它零重叠，`fw-camera/` 也未随仓库提供 |
+| 相机 | 已实机验证（部分功能） | 四摄（S5KGN2 宽、S5K3T2 前、OV13B10 超广、OV08A10 长焦）按本机 dtbo 打通：`cam=4` 真帧、`cam=5` 的 `/dev/hakios-camera` 经 `libhakios.media` 注入 mediaserverd；Camera.app 实时预览、HEIC 拍照（后 4032×3024 / 前 3088×2320）、写入相册、点按对焦已验证；校色调优、0.5x/2x 多摄与夜景/人像/录像未完成 |
 | 振动 | 驱动在树，本机未启用 | Awinic AW86927 线性马达（`hakios.haptic.c`，1005 行），波形来自 `fw-haptic/`，该目录未随仓库提供 |
 | 传感器 / GPS / NFC | 未开始 | 无对应驱动 |
 | USB 主机 | 待验证 | 全功能镜像测试项包含 `idevice_id` / `ideviceinfo` |
@@ -181,7 +181,7 @@ adb shell getprop sys.boot_completed   # 应为 1
 
 - **蜂窝 / IMS**：数据已通，VoLTE 卡在 IMS。MCFG 已排除——PDC 选中的 `hVoLTE_OPNMKT_CT` 与 Android 对同一张 CT 卡报的 `NV#71546=7` 一致；IPv4 回 `208 PDN_IPV4_CALL_DISALLOWED`，IPv6 回 `9/1 prefix unavailable`，说明请求本身没问题。剩下唯一假设是时序：Android 在 NR SA 完全注册、operator 非空后才发 IMS Start，这里发得早。下一步给隔离 IMS PDN 加注册闸门（`modem_ims_gate_ms`），判据是 `pcscf` 变非空。完整记录见 [docs/cellular-mars.md](docs/cellular-mars.md)。
 - **音频**：CS35L41 与 sound_mars 已编进内核，但从未在设备上跑过；下一步实机看 `cs35l41: Enable(1)` 是否超时，`-110` 按 IRQ1 轮询的已知问题处理。
-- **相机**：驱动与 `/dev/hakios-camera` 接口齐备，但整篇是 POCO X5 Pro 的硬件描述。要在 mars 上用，需按 GN2 / OV13B10 / OV08A10 重写 `sensors[]`、CCI 引脚、PMIC LDO、camcc PLL 与 CSIPHY/CSID/IFE，再按 `cam=1`→`cam=4` 逐级验证。
+- **相机**：四摄驱动已在实机跑通（`cam=4` 真帧、`cam=5` 的 Darwin 帧流）；Camera.app 预览、HEIC 拍照（后 4032×3024 / 前 3088×2320）、写相册已验证。剩余：色彩/镜头校调（`load_tuning` 的旧传感器名表与 `camtuning.py` 选到的恒等 CCM 模块）、0.5x/2x 多摄虚拟设备、夜景/人像/录像。完整记录见 [docs/camera-bringup.md](docs/camera-bringup.md)。
 - **蓝牙**：对端发起配对可用；iOS 发起配对需要 pairing agent / IO capability，待补。
 - **Wi-Fi**：长稳未测；`readme-zh` 与 `wifi-pcie` 两条旧分支的内容已并入 main。
 - **App Store**：受 FairPlay 限制，不是移植进度问题——模拟的 SEP 拿不到解密密钥；侧载未加密 IPA 可行。

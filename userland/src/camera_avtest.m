@@ -11,14 +11,38 @@
 #import <AVFoundation/AVFoundation.h>
 #include <stdio.h>
 
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+
+static void
+watchdog(int sig)
+{
+	void *frames[64];
+	int n;
+	(void)sig;
+	write(1, "\ncamera_avtest: watchdog: the call has not returned\n", 53);
+	n = backtrace(frames, 64);
+	backtrace_symbols_fd(frames, n, 1);
+	_exit(3);
+}
+
 int
 main(void)
 {
+	write(1, "camera_avtest: entered main\n", 29);
+	signal(SIGALRM, watchdog);
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IOLBF, 0);
+		printf("camera_avtest: about to list devices\n");
+		fflush(stdout);
+		alarm(10);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 		NSArray *devices = [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo];
+		alarm(0);
+		printf("camera_avtest: devicesWithMediaType returned %p\n", devices);
+		fflush(stdout);
 #pragma clang diagnostic pop
 		printf("camera_avtest: %lu video device(s)\n", (unsigned long)devices.count);
 		for (AVCaptureDevice *d in devices) {
