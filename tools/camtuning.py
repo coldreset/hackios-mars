@@ -55,7 +55,21 @@ def symbols(data):
 
 def module(syms, name, floats):
     """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first tree, without the flash"""
-    led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
+    led = None
+    ids = sorted(syms)
+    # an SM8350 tuning file holds many instances of a module (one per use case / stream);
+    # the first instance's tree is the one the sensor's default pipeline uses
+    for n, v in syms.values():
+        if n == '%s_ipe' % name and len(v) >= 24:
+            start = struct.unpack_from('<I', v, 20)[0]
+            for i in ids:
+                if i >= start and syms[i][0] == 'mod_%s_led_idx_data' % name:
+                    led = syms[i][1]
+                    break
+            if led is not None:
+                break
+    if led is None:
+        led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
     _, regions, sid = next(e for e in struct.iter_unpack('<3I', led) if e[0] == 0)
     out = []
     for i in range(regions):
@@ -94,7 +108,10 @@ def main():
         sys.exit('camtuning.py: not a tuning file of the kind known here')
     syms = symbols(data)
     ccm = module(syms, 'cc13', 9)
-    lsc = module(syms, 'lsc34', 4 * GRID)
+    try:
+        lsc = module(syms, 'lsc40', 4 * GRID)
+    except StopIteration:
+        lsc = module(syms, 'lsc34', 4 * GRID)
     refs = references(syms)
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
