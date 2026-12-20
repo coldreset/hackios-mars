@@ -16,6 +16,13 @@ changes to it; the scripts named fetch the release and put the changes on.
 - the build tools: Apple's [libdispatch](https://github.com/apple-oss-distributions/libdispatch), [libpthread](https://github.com/apple-oss-distributions/libpthread) and [AvailabilityVersions](https://github.com/apple-oss-distributions/AvailabilityVersions), [bootstrap_cmds](https://github.com/markmentovai/bootstrap_cmds), [unifdef](https://github.com/fanf2/unifdef), the [macOS 13.3 SDK](https://github.com/joseluisq/macosx-sdks) and the [iPhoneOS 16.5 SDK](https://github.com/theos/sdks) -- `xnu-deps/setup.sh`
 - not fetched by anything here: the Darwin 16.5 user space, which you lay out from your own IPSW (`sysimage/`), and the phone's own firmware, pulled from its Android (`fw-*`)
 
+## 2026-12-21
+
+- voice memos (Xiaomi 11 Pro / mars): the preinstalled app starts from SpringBoard, records, stops, saves and still has the new memo after a normal reboot once the stock `voicememod` daemon is registered and the Mars microphone path is fixed; on the installed system the 35-second acceptance memo was observed and played back by the user ([details](docs/voicememos-mars.md))
+- audio (mars microphone and sound): the pull path uses explicit bounded ring accounting and shared DSP-visible memory, and can temporarily adopt an audio stream already mapped by the boot chain, restoring its original SMMU routing when finished
+- kernel (arm64 I/O mappings): increase the permanent I/O mapping reserve from 8 MiB to 64 MiB so the Mars microphone bring-up does not run out of kernel virtual address space
+- tools: host-only sanitizer checks for the dependency-free microphone-ring, wire-format and shared-buffer policies (`tools/audio-test/run.sh`); these do not replace device tests
+
 ## 2026-11-13
 
 - touch (the Xiaomi 11 Pro / mars, ST FTM5 on `qupv3_se11_spi`): the input pipeline now posts samples to the backboard; taps, drags and the home / app-switcher swipe work (`CONFIG_HAKIOS_FOCALTECH`, `touchscreen=1`)
