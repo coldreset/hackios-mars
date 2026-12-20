@@ -1,3 +1,3 @@
 # 中文 README 已迁移
 
-中文版首页已合并到 [README.md](README.md)。英文版见 [README.en.md](README.en.md)，乌克兰语版见 [README.uk.md](README.uk.md)。
+中文版首页已合并到 [README.md](README.md)。当前预览只维护中文入口；较早的英文版和乌克兰语版不再随当前主线提供，需要时请查阅版本历史。
