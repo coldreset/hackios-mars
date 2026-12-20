@@ -43,6 +43,10 @@ audio    bsd/dev/hakios.mic.c
 audio    bsd/dev/hakios.virtio_sound.c
 audio    bsd/dev/hakios.guard.c
 audio    bsd/dev/hakios.q6voice.h
+audio    bsd/dev/hakios.mic_ring.h
+audio    bsd/dev/hakios.mic_wire.h
+audio    bsd/dev/hakios.sound_ring.h
+audio    bsd/dev/hakios.sound_shared.h
 
 power    bsd/dev/hakios.battery.c
 power    iokit/Kernel/hakios.battery.cpp

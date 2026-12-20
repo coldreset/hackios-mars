@@ -12,7 +12,7 @@
  * LPASS clock register ends this kernel -- so mars's playback is the same three-service path that
  * redwood's speakers (hakios.sound.c) and mars's microphones (hakios.mic.c) already speak:
  *
- *   AFE  port 0x1004, no group: two 16-bit I2S slots at 48 kHz, SD0, stereo, word select internal,
+ *   AFE  port 0x1004, no group: two 16-bit I2S slots at 48 kHz, SD1, stereo, word select internal,
  *        bit clock 48000 x 16 x 2 = 1.536 MHz (16-bit fallback; see SAMPLE_BITS below -- was 32-bit
  *        slots / 3.072 MHz in run 032053).  AFE_MODULE_AUDIO_DEV_INTERFACE 0x1020c with
  *        AFE_PARAM_ID_I2S_CONFIG 0x1020d, and AFE_MODULE_CLOCK_SET 0x1028f with the TERT MI2S
@@ -55,6 +55,8 @@
 #include <sys/systm.h>
 #include <sys/hakios.audio.h>
 #include <vm/vm_kern.h>
+#include "hakios.sound_shared.h"
+#include "hakios.sound_ring.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -238,6 +240,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define AFE_PARAM_ID_CLOCK_SET                  0x00010290u
 #define AFE_API_VERSION_I2S_CONFIG              0x1
 #define AFE_PORT_I2S_SD0                        0x1
+#define AFE_PORT_I2S_SD1                        0x2
 #define AFE_PORT_I2S_STEREO                     0x1
 #define AFE_PORT_CONFIG_I2S_WS_SRC_INTERNAL     0x1
 
@@ -249,7 +252,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * 0x1004) -- not TERT_TDM_RX_0's 0x9020.  MI2S is one port, so there is no group: groups exist for
  * the TDM ports (AFE_GROUP_DEVICE_ID_*_TDM_RX = port + 0x100) and for Secondary MI2S RX's second SD
  * line (AFE_GROUP_DEVICE_ID_SECONDARY_MI2S_RX 0x1102); TERT_MI2S has none.  The port is two 16-bit
- * I2S slots at 48 kHz (AFE_PARAM_ID_I2S_CONFIG 0x1020d: bit width 16, SD0, stereo, WS internal), so
+ * I2S slots at 48 kHz (AFE_PARAM_ID_I2S_CONFIG 0x1020d: bit width 16, SD1, stereo, WS internal), so
  * the interface's bit clock is 48000 x 16 x 2 = 1.536 MHz (Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT 0x104).
  * The AP writes no LPASS register: the DSP owns the interface and its clock, and only these AFE
  * messages are sent.  The pads are muxed as Android's tert_mi2s_*_active does it: gpio120 sck,
@@ -299,17 +302,19 @@ struct afe_i2s {
 static struct block tlmm = { "pin controller", 0x0f100000, 0x100000 };
 #define GPIO_CFG(n)             (0x1000u * (n))         /* [1:0] pull, [5:2] function, [8:6] drive (mA / 2 - 1), [9] output */
 #define GPIO_IO(n)              (GPIO_CFG(n) + 4)       /* bit 0 in, bit 1 out */
-#define CFG_MI2S2               (1u << 2)
+#define CFG_FUNC_SHIFT          2
 #define CFG_8MA                 (3u << 6)
 #define CFG_OUTPUT              (1u << 9)
 static const struct {
 	unsigned pin;
 	const char *name;
+	unsigned function;      /* mux value in CFG[5:2]; 1 = mi2s2_* on 120/121/122, 3 = mi2s2_data1 on 124 */
 } mi2s_pins[] = {
-	{ 120, "gpio120 (bit clock)" },
-	{ 122, "gpio122 (word select)" },
-	{ 121, "gpio121 (data 0)" },
-	{ 124, "gpio124 (data 1)" },
+	{ 120, "gpio120 (bit clock)", 1 },
+	{ 122, "gpio122 (word select)", 1 },
+	{ 121, "gpio121 (data 0)", 1 },
+	/* gpio124's functions are 1=sec_mi2s, 2=audio_ref, 3=mi2s2_data1 (pinctrl-lahaina.c) */
+	{ 124, "gpio124 (data 1)", 3 },
 };
 #define MI2S_PINS               (sizeof(mi2s_pins) / sizeof(mi2s_pins[0]))
 
@@ -317,12 +322,11 @@ static void
 pins_on(void)
 {
 	for (unsigned i = 0; i < MI2S_PINS; i++) {
-		uint32_t cfg = CFG_MI2S2 | CFG_8MA;
+		uint32_t cfg = (mi2s_pins[i].function << CFG_FUNC_SHIFT) | CFG_8MA | CFG_OUTPUT;
 
-		/* tert_aux_pcm_clk_active / tert_aux_pcm_ws_active carry output-high; the data
-		 * pins (din/dout) are output only, without it. */
+		/* All four pads carry data in or out of the DSP; enable the pad output
+		 * without forcing the data lines high (clock and WS get output-high). */
 		if (mi2s_pins[i].pin == 120 || mi2s_pins[i].pin == 122) {
-			cfg |= CFG_OUTPUT;
 			put(&tlmm, mi2s_pins[i].name, GPIO_IO(mi2s_pins[i].pin), 2);
 		}
 		put(&tlmm, mi2s_pins[i].name, GPIO_CFG(mi2s_pins[i].pin), cfg);
@@ -330,7 +334,7 @@ pins_on(void)
 }
 
 /* What the pin controller reads back for the four pins we muxed: if these are not what
- * pins_on() wrote, the clock never leaves the SoC and the amplifiers are right to say so. */
+ * pins_on() wrote, the clock and data never leave the SoC. */
 static uint32_t
 pin_cfg(unsigned pin)
 {
@@ -352,11 +356,10 @@ pin_io(unsigned pin)
 static void
 pins_report(const char *why)
 {
-	say("mars-sound: %s: the pin controller at %#lx reads gpio120 cfg %#x io %#x, gpio121 cfg %#x, "
-	    "gpio122 cfg %#x io %#x, gpio124 cfg %#x (we wrote %#x to clk/ws with output enable)\n",
+	say("mars-sound: %s: the pin controller at %#lx reads gpio120 cfg %#x io %#x, gpio121 cfg %#x io %#x, "
+	    "gpio122 cfg %#x io %#x, gpio124 cfg %#x io %#x (we wrote functions 1, 1, 1, 3 with 8 mA and output enable)\n",
 	    why, (unsigned long)tlmm.phys,
-	    pin_cfg(120), pin_io(120), pin_cfg(121), pin_cfg(122), pin_io(122), pin_cfg(124),
-	    CFG_MI2S2 | CFG_8MA | CFG_OUTPUT);
+	    pin_cfg(120), pin_io(120), pin_cfg(121), pin_io(121), pin_cfg(122), pin_io(122), pin_cfg(124), pin_io(124));
 }
 
 /* A parameter for the AFE as a whole (its groups): in the packet, not in shared memory. */
@@ -406,7 +409,7 @@ afe_clock(bool on)
 }
 
 /*
- * The port: two 16-bit I2S slots at 48 kHz, SD0, stereo, word select internal (the DSP is the I2S
+ * The port: two 16-bit I2S slots at 48 kHz, SD1, stereo, word select internal (the DSP is the I2S
  * master, as cs35l41.c's CBS_CFS expects), no group.  The DSP starts the interface's clock as part
  * of this.
  */
@@ -414,7 +417,7 @@ static bool
 afe_port_on(void)
 {
 	struct afe_i2s i2s = {
-		.version = AFE_API_VERSION_I2S_CONFIG, .bit_width = SAMPLE_BITS, .channel_mode = AFE_PORT_I2S_SD0,
+		.version = AFE_API_VERSION_I2S_CONFIG, .bit_width = SAMPLE_BITS, .channel_mode = AFE_PORT_I2S_SD1,
 		.mono_stereo = AFE_PORT_I2S_STEREO, .ws_src = AFE_PORT_CONFIG_I2S_WS_SRC_INTERNAL, .rate = RATE,
 		.data_format = 0, .reserved = 0,
 	};
@@ -426,7 +429,7 @@ afe_port_on(void)
 	if (!clock_on) {
 		return false;
 	}
-	if (!afe_port_param("the port 0x1004: 2 x 16-bit I2S at 48 kHz, SD0, stereo, WS internal", AFE_MODULE_AUDIO_DEV_INTERFACE,
+	if (!afe_port_param("the port 0x1004: 2 x 16-bit I2S at 48 kHz, SD1, stereo, WS internal", AFE_MODULE_AUDIO_DEV_INTERFACE,
 	    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
 		return false;
 	}
@@ -493,14 +496,15 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define PERIODS                 8
 #define PERIOD_FRAMES           960             /* 20 ms */
 #define PERIOD_BYTES            (PERIOD_FRAMES * 4)
-#define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
+#define BUFFER_BYTES            HAKIOS_SOUND_SHARED_PLAYBACK_BYTES
+#define SHARED_BYTES            HAKIOS_SOUND_SHARED_BYTES
 
 static struct {
 	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
 	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
 } space;
-static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods */
+static vm_offset_t buffer;              /* BUFFER_BYTES of periods, then the microphone's region */
 static uint64_t buffer_address;         /* as the DSP is to know it */
 
 static bool
@@ -535,7 +539,14 @@ space_find(void)
 					space.passed = true;
 					return true;
 				}
-				say("mars-sound: ... and does not let it through untranslated: it is somebody's, and is left alone\n");
+				if ((s2cr >> 16 & 3) == 0 && (s2cr & 0xff) < contexts) {
+					say("mars-sound: ... it is translated through context %u; adopting the stream temporarily and keeping the original route for restore\n", s2cr & 0xff);
+					space.match = n;
+					space.old_smr = smr;
+					space.old_s2cr = s2cr;
+					break;
+				}
+				say("mars-sound: ... it uses an SMMU mode this driver does not adopt, and is left alone\n");
 				return false;
 			}
 		} else if (space.match == ~0u) {
@@ -604,7 +615,7 @@ space_on(void)
 	third = (uint64_t *)(space.tables + 8192);
 	root[AUDIO_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
 	second[AUDIO_ADDRESSES >> 21 & 0x1ff] = kvtophys((vm_offset_t)third) | 3;
-	for (unsigned page = 0; page < BUFFER_BYTES / 4096; page++) {
+	for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
 		third[(AUDIO_ADDRESSES >> 12 & 0x1ff) + page] = kvtophys(buffer + 4096 * page) | AUDIO_PTE;
 	}
 	for (vm_offset_t line = space.tables; line < space.tables + 3 * 4096; line += 64) {
@@ -612,9 +623,10 @@ space_on(void)
 	}
 	__asm__ volatile ("dsb sy");
 	table_root = kvtophys(space.tables) | (uint64_t)space.context << 48;
-	say("mars-sound: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets page tables of ours (root %#llx) for the %u KB of the periods "
-	    "at %#llx, and match register %u sends stream %#x through it\n", space.context, table_root & PTE_ADDRESS,
-	    BUFFER_BYTES / 1024, AUDIO_ADDRESSES, space.match, AUDIO_STREAM);
+	say("mars-sound: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets page tables of ours (root %#llx) for the %u KB of the playback "
+	    "periods and %u KB of microphone buffers at %#llx, and match register %u sends stream %#x through it\n", space.context,
+	    table_root & PTE_ADDRESS, BUFFER_BYTES / 1024, HAKIOS_SOUND_SHARED_MIC_BYTES / 1024, AUDIO_ADDRESSES, space.match,
+	    AUDIO_STREAM);
 	if (pause_ms) {
 		sleep_ms(pause_ms);
 	}
@@ -669,16 +681,19 @@ space_off(void)
 	space.on = false;
 }
 
-/* Our buffer, and the stream and context that show it to the DSP: taken once, given back at the end. */
-static bool space_users;
+/* Our buffer, and the stream and context that show it to the DSP. Speaker and microphone may use it in either order. */
+static uint32_t space_users;
 
 static bool
-shared_get(void)
+shared_get(uint32_t user)
 {
-	if (space_users) {
-		return true;
+	if (!hakios_sound_shared_owner_valid(user)) {
+		return false;
 	}
-	if (buffer == 0 && kmem_alloc(kernel_map, &buffer, BUFFER_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (space_users != 0) {
+		return hakios_sound_shared_take(&space_users, user);
+	}
+	if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		buffer = 0;
 		say("mars-sound: no memory for the DSP's buffers\n");
@@ -692,25 +707,56 @@ shared_get(void)
 	}
 	buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
 	if (space.passed) {
-		for (unsigned page = 1; page < BUFFER_BYTES / 4096; page++) {
+		for (unsigned page = 1; page < SHARED_BYTES / 4096; page++) {
 			if (kvtophys(buffer + 4096 * page) != kvtophys(buffer) + 4096 * page) {
 				say("mars-sound: the DSP's buffers are not one piece of memory, and the stream is not translated\n");
 				return false;
 			}
 		}
 	}
-	space_users = true;
+	if (!hakios_sound_shared_take(&space_users, user)) {
+		return false;
+	}
 	return true;
 }
 
 static void
-shared_put(void)
+shared_put(uint32_t user)
 {
-	if (!space_users) {
+	if (!hakios_sound_shared_give(&space_users, user)) {
 		return;
 	}
-	space_users = false;
-	space_off();
+	if (space_users == 0) {
+		space_off();
+	}
+}
+
+/* The microphone driver maps this region for its ASM stream while the speaker owns the same SMMU view. */
+bool
+hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes)
+{
+	bool ok;
+
+	if (memory == NULL || dsp_address == NULL || bytes == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	ok = shared_get(HAKIOS_SOUND_SHARED_MICROPHONE);
+	lck_mtx_unlock(&hakios_smmu_lock);
+	if (ok) {
+		*memory = buffer + BUFFER_BYTES;
+		*dsp_address = buffer_address + BUFFER_BYTES;
+		*bytes = HAKIOS_SOUND_SHARED_MIC_BYTES;
+	}
+	return ok;
+}
+
+void
+hakios_audio_dsp_memory_put(void)
+{
+	lck_mtx_lock(&hakios_smmu_lock);
+	shared_put(HAKIOS_SOUND_SHARED_MICROPHONE);
+	lck_mtx_unlock(&hakios_smmu_lock);
 }
 
 /* ---- ADM and ASM: the path and the stream (hakios.sound.c's) ------------------------------------------ */
@@ -965,10 +1011,9 @@ play_silence(uint32_t ms)
  * ring and does not wait; the feeder, a thread of ours, takes them from there into each period the DSP
  * gives back (and silence when there is nothing), so the stream never stops while the run lasts.
  */
-#define RING_FRAMES             32768           /* 0.68 s; a power of two, the indices run on and wrap */
 #define SILENCE                 8               /* samples no larger than this are silence (as hakios.audio.c's) */
 
-static int16_t ring[RING_FRAMES * 2];
+static int16_t ring[HAKIOS_SOUND_RING_FRAMES * 2];
 static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
 static volatile bool feeder_runs;
 static uint64_t fed_frames, silent_frames, darwin_frames;
@@ -977,12 +1022,9 @@ static uint64_t fed_frames, silent_frames, darwin_frames;
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
 {
-	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
+	uint32_t head = ring_head;
+	uint32_t taken = hakios_sound_ring_write(ring, head, ring_tail, count, frames);
 
-	for (uint32_t i = 0; i < taken; i++) {
-		ring[2 * ((head + i) % RING_FRAMES)] = frames[2 * i];
-		ring[2 * ((head + i) % RING_FRAMES) + 1] = frames[2 * i + 1];
-	}
 	OSMemoryBarrier();
 	ring_head = head + taken;
 	darwin_frames += taken;
@@ -994,14 +1036,11 @@ static void
 period_fill_darwin(unsigned period)
 {
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
-	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
+	uint32_t tail = ring_tail, head = ring_head;
+	uint32_t n;
 
 	OSMemoryBarrier();
-	for (uint32_t i = 0; i < n; i++) {
-		samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
-		samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
-	}
-	bzero(samples + 2 * n, (PERIOD_FRAMES - n) * 4);
+	n = hakios_sound_ring_read(ring, head, tail, PERIOD_FRAMES, samples);
 	OSMemoryBarrier();
 	ring_tail = tail + n;
 	fed_frames += n;
@@ -1065,7 +1104,7 @@ take_down(void)
 		stream_off();
 		afe_port_off();
 		lck_mtx_lock(&hakios_smmu_lock);
-		shared_put();
+		shared_put(HAKIOS_SOUND_SHARED_SPEAKER);
 		lck_mtx_unlock(&hakios_smmu_lock);
 		hakios_adsp_apr_events(NULL);
 		say("mars-sound: everything of the sound's is stopped and put back\n");
@@ -1091,6 +1130,26 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	if (level == 4) {
 		say("mars-sound: the two CS35L41 (I2C 0x40/0x42, reset GPIO15, IRQ 44/116) are reset and configured by "
 		    "hakios.cs35l41.c; they are enabled once the port's MI2S clock runs\n");
+		/*
+		 * Darwin can submit playback while the amplifiers and DSP are still
+		 * coming up.  Arm the bounded ring now, before the long prepare and
+		 * firmware start, so those frames wait for the feeder instead of
+		 * being dropped by a null sink.  take_down() removes it on failure.
+		 *
+		 * take_down() raises stopping before taking mars_sound_lock.  Check it
+		 * after publishing the sink too: a shutdown that raced with startup
+		 * must not leave this thread's sink installed after take_down()'s
+		 * first removal.  (This thread still holds mars_sound_lock here.)
+		 */
+		if (stopping) {
+			goto out;
+		}
+		hakios_audio_set_sink("the mars speakers' playback ring (CS35L41 on TERT_MI2S_RX, AFE port 0x1004, hakios.sound_mars.c)",
+		    darwin_sink);
+		if (stopping) {
+			hakios_audio_set_sink("nothing", NULL);
+			goto out;
+		}
 		if (!hakios_cs35l41_prepare()) {
 			say("mars-sound: THE CS35L41 DID NOT ANSWER OR WOULD NOT CONFIGURE: the DSP port is still tried, but nothing "
 			    "on the AP side will play it\n");
@@ -1107,7 +1166,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	lck_mtx_lock(&hakios_smmu_lock);
-	ok = shared_get();
+	ok = shared_get(HAKIOS_SOUND_SHARED_SPEAKER);
 	lck_mtx_unlock(&hakios_smmu_lock);
 	if (!ok) {
 		goto out;
@@ -1131,8 +1190,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			goto out;
 		}
 		thread_deallocate(feeder);
-		hakios_audio_set_sink("the mars speakers (CS35L41 on TERT_MI2S_RX, AFE port 0x1004, hakios.sound_mars.c)", darwin_sink);
-		say("mars-sound: WHAT DARWIN PLAYS GOES TO TERT_MI2S_RX (PORT 0x1004) from here on, until the run ends\n");
+		say("mars-sound: the speaker path is ready; the DSP feeder is draining Darwin's playback ring\n");
 		hakios_cs35l41_status("just before Darwin writes");
 		pins_report("just before Darwin writes");
 		lck_mtx_unlock(&mars_sound_lock);

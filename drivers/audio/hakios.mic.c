@@ -1,10 +1,11 @@
 /*
- * The phone's microphones, through the audio DSP. Every address and number below belongs to the
- * POCO X5 Pro (redwood), from Android's own live device tree, its mixer paths (fw-audio/android/)
- * and Xiaomi's kernel (hakios-s-oss, techpack/audio: asoc/codecs/bolero/, asoc/codecs/wcd938x/,
- * soc/swr-mstr-ctrl.c, soc/pinctrl-lpi.c, dsp/q6afe.c, asoc/codecs/audio-ext-clk-up.c). Nothing
- * here happens unless boot-arg mic=N asks for it, with adsp=1 (hakios.adsp.c), which calls
- * hakios_mic_dsp_up() once the DSP's audio services are up.
+ * Experimental microphone diagnostic, originally derived from the POCO X5 Pro (redwood). Most
+ * register data remains Redwood-derived. For the Xiaomi 11 Pro (mars) only the WCD938x reset was
+ * corrected from GPIO83 to GPIO88, using the public LineageOS Mars kernel DTS. The other Mars
+ * wiring, supply and recording-routing assumptions have NOT been validated; mic=2 and mic=3 are
+ * bring-up probes, not a claim of a working recorder. Nothing here happens unless boot-arg mic=N
+ * asks for it, with adsp=1 (hakios.adsp.c), which calls hakios_mic_dsp_up() once the DSP's audio
+ * services are up.
  *
  * The main microphone under Android (mixer paths "handset-mic" = "amic1", "audio-record"): the
  * analog microphone at ADC1 of the WCD938x codec, whose samples go over SoundWire (the TX master
@@ -23,9 +24,10 @@
  *            the master uses and of the codec's reset pin read (nothing written to any of them);
  *            then the clocks and the votes given back
  *   mic=2    ... and the codec brought up far enough to answer on SoundWire, nothing of it set:
- *            its supplies as the boot chain leaves them (L18B and BoB are on: the codec answers; nothing
- *            of the PMICs is touched), its reset released (GPIO83 low 20 us, then high, 16 mA:
- *            msm-cdc-pinctrl's two states), the master's pins to their active state (LPASS GPIOs
+ *            no PMIC supplies are changed here; the codec must already be powered by the boot chain,
+ *            which is not established for Mars. Its reset is released on Mars GPIO88 (drove low,
+ *            then high, 16 mA, following the public LineageOS wcd938x_reset pinctrl states), the
+ *            master's pins to their active state (LPASS GPIOs
  *            0, 1, 2, 14: function 1, 2 mA, slew rate 1; the clock without a pull, the data with a
  *            keeper), the TX macro's clocks as tx_macro_tx_va_mclk_enable() starts them (bolero's
  *            "fs-gen-sequence" in the VA macro, FREQ_MCLK, MCLK_CONTROL, FS_CNT_CONTROL, the
@@ -45,7 +47,10 @@
  *            mixer paths); the SoundWire port with the bus as Android has it for its handset
  *            microphones (see datapath_on()); then the decimator unmuted after 200 ms and its
  *            filter settled after 300 ms, as tx-macro's delayed work does. Each second's level goes
- *            to the log; with rec_sound=N rec_sound_mic=1 the samples go into the recording that
+ *            to the log. For evidence, mic_dump=N (N <= 19200) copies the first N decimator-1
+ *            samples from the DSP-visible periods to the kernel log as hex words, after the
+ *            decimator has settled; this is diagnostic data, not a recording interface;
+ *            with rec_sound=N rec_sound_mic=1 the samples go into the recording that
  *            ./xl sound fetches. Every register write is read back (a few registers that read 0
  *            whatever is written, as on Android, are said so); any mismatch or a DSP command
  *            refused stops it all. Tests: mic_input=0 (decimator 1 fed from ZERO: exact silence),
@@ -70,6 +75,9 @@
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+
+#include "hakios.mic_wire.h"
+#include "hakios.mic_ring.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -431,8 +439,8 @@ look(void)
 	}
 	(void)get(&lpi_high, "gpio14 config (SoundWire TX data 2)", 0);
 	(void)get(&lpi_high, "gpio14 in/out", 4);
-	(void)get(&tlmm, "gpio83 config (the codec's reset)", 0x1000 * 83);
-	(void)get(&tlmm, "gpio83 in/out", 0x1000 * 83 + 4);
+	(void)get(&tlmm, "gpio88 config (the codec's reset on Mars)", 0x1000 * 88);
+	(void)get(&tlmm, "gpio88 in/out", 0x1000 * 88 + 4);
 	/* (last: the master is a block of its own, and not yet known; with its version above 1.5.1 the votes are all it needs) */
 	for (size_t i = 0; i < sizeof(swr) / sizeof(swr[0]); i++) {
 		(void)get(&tx_swr, swr[i].name, swr[i].offset);
@@ -442,8 +450,9 @@ look(void)
 
 /* ---- the codec's reset, the master's pins ------------------------------------------------------------ */
 
-#define TLMM_CFG_83             (0x1000 * 83)
-#define TLMM_IO_83              (0x1000 * 83 + 4)
+/* Mars WCD938x reset: public LineageOS lahaina-pinctrl.dtsi, wcd938x_reset_active/sleep. */
+#define TLMM_CFG_88             (0x1000 * 88)
+#define TLMM_IO_88              (0x1000 * 88 + 4)
 static uint32_t found_reset_cfg, found_reset_io;
 static bool reset_taken;
 
@@ -453,16 +462,16 @@ reset_release(void)
 	if (tlmm.base == 0) {
 		tlmm.base = ml_io_map(tlmm.phys, tlmm.size);
 	}
-	found_reset_cfg = rd(tlmm.base + TLMM_CFG_83);
-	found_reset_io = rd(tlmm.base + TLMM_IO_83);
+	found_reset_cfg = rd(tlmm.base + TLMM_CFG_88);
+	found_reset_io = rd(tlmm.base + TLMM_IO_88);
 	reset_taken = true;
 	/* the sleep state: gpio, 16 mA, no pull, output low; 20 us; the active state: output high */
-	if (!put(&tlmm, "gpio83 out (the codec's reset)", TLMM_IO_83, 0, 2) ||
-	    !put(&tlmm, "gpio83 config: gpio, 16 mA, no pull, output", TLMM_CFG_83, 0x3c0, 0x3ff)) {
+	if (!put(&tlmm, "gpio88 out (the codec's reset on Mars)", TLMM_IO_88, 0, 2) ||
+	    !put(&tlmm, "gpio88 config: gpio, 16 mA, no pull, output", TLMM_CFG_88, 0x3c0, 0x3ff)) {
 		return false;
 	}
 	spin_us(30);
-	if (!put(&tlmm, "gpio83 out: high (the codec out of reset)", TLMM_IO_83, 2, 2)) {
+	if (!put(&tlmm, "gpio88 out: high (the codec out of reset on Mars)", TLMM_IO_88, 2, 2)) {
 		return false;
 	}
 	spin_us(30);
@@ -476,9 +485,9 @@ reset_restore(void)
 		return;
 	}
 	broken = false;         /* (putting back is done whatever went before) */
-	(void)put(&tlmm, "gpio83 out: low (the codec in reset)", TLMM_IO_83, 0, 2);
-	(void)put(&tlmm, "gpio83 config, as it was found", TLMM_CFG_83, found_reset_cfg, 0x3ff);
-	(void)put(&tlmm, "gpio83 out, as it was found", TLMM_IO_83, found_reset_io & 2, 2);
+	(void)put(&tlmm, "gpio88 out: low (the codec in reset on Mars)", TLMM_IO_88, 0, 2);
+	(void)put(&tlmm, "gpio88 config, as it was found", TLMM_CFG_88, found_reset_cfg, 0x3ff);
+	(void)put(&tlmm, "gpio88 out, as it was found", TLMM_IO_88, found_reset_io & 2, 2);
 	reset_taken = false;
 }
 
@@ -1453,19 +1462,17 @@ dsp_off(void)
  * What the microphone hears goes into a ring, and /dev/hakios-mic gives it to Darwin's audio server
  * (HakiosAudio.driver's device "Codec", userland/src/audio_plugin.c): 16-bit samples, one channel,
  * 48 kHz. The path is up only while the device is open (the audio server opens it when its input
- * starts and closes it when it stops), and a read never waits: it gives what has come, keeping the
- * reader about 40 ms behind the DSP (it comes in 20 ms periods), and nothing until that much is
- * there; the audio server makes up the rest with silence.
+ * starts and closes it when it stops), and a read never waits: it gives a complete requested block
+ * once enough has come, or nothing and leaves the samples queued. Small requests keep the original
+ * 40 ms retention and 100 ms backlog limit. Larger requests keep their own size plus 40 ms of
+ * headroom instead of being trimmed back to 40 ms and returned short. The policy lives in the
+ * host-tested hakios.mic_ring.h; native concurrency still needs a RAM acceptance run.
  */
-#define RING_FRAMES             16384           /* 341 ms; a power of two */
-#define RING_KEEP               1920            /* 40 ms: how far behind the DSP a reader is kept */
-#define RING_MOST               4800            /* 100 ms: more than this waiting, and the oldest is skipped */
+#define RING_FRAMES		HAKIOS_MIC_RING_FRAMES	/* 683 ms; half is the largest single read */
 
 static int16_t *ring;
 static volatile uint64_t ring_written;          /* frames put into the ring since the device was made */
-static uint64_t ring_read;                      /* frames taken from it (one reader: the audio server) */
-static bool ring_primed;                        /* the reader is RING_KEEP behind; false after it ran dry */
-static uint64_t ring_skipped, ring_dry;         /* frames skipped, reads that found too little: said when Darwin stops */
+static struct hakios_mic_ring_reader ring_reader; /* the one reader: Darwin's audio server */
 static volatile uint32_t darwin_wants;             /* the device is open */
 static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
 
@@ -1483,37 +1490,24 @@ ring_put(const int16_t *samples, uint32_t count)
 static int
 mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uint64_t written = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE), avail, want;
+	uint64_t written, want;
+	uint32_t at, count;
 	int error = 0;
 
 	if (ring == NULL || uio_resid(uio) < 2) {
 		return 0;
 	}
+	written = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
 	want = (uint64_t)uio_resid(uio) / 2;
-	avail = written - ring_read;
-	if (avail > RING_MOST) {
-		ring_skipped += avail - RING_KEEP;
-		ring_read = written - RING_KEEP;
-		avail = RING_KEEP;
+	if (want > HAKIOS_MIC_RING_MAX_READ) {
+		want = HAKIOS_MIC_RING_MAX_READ;
 	}
-	if (!ring_primed) {
-		if (avail < RING_KEEP) {
-			return 0;
+	while (want > 0 && error == 0) {
+		if (!hakios_mic_ring_begin(&ring_reader, written, want, RING_FRAMES, &at, &count)) {
+			break;
 		}
-		ring_primed = true;
-	}
-	if (avail < want) {
-		ring_dry++;
-		ring_primed = false;
-	}
-	while (want > 0 && avail > 0 && error == 0) {
-		uint64_t at = ring_read % RING_FRAMES, n = want < avail ? want : avail;
-
-		n = n < RING_FRAMES - at ? n : RING_FRAMES - at;
-		error = uiomove((caddr_t)&ring[at], (int)(n * 2), uio);
-		ring_read += n;
-		want -= n;
-		avail -= n;
+		error = uiomove((caddr_t)&ring[at], (int)(count * 2), uio);
+		want -= count;
 	}
 	return error;
 }
@@ -1542,6 +1536,30 @@ static const struct cdevsw mic_cdevsw = {
 /* ---- listening ---------------------------------------------------------------------------------------------- */
 
 static uint32_t mic_secs = 10;
+static uint32_t mic_dump;               /* boot-arg mic_dump=N: copy up to MIC_DUMP_MAX samples as hex */
+static uint32_t mic_dumped;             /* samples emitted so far in this diagnostic run */
+#define MIC_DUMP_MAX (MIC_RATE / 5 * 2) /* 400 ms of the mono stream; bounded log traffic */
+
+static void
+mic_dump_samples(const int16_t *samples, uint32_t count)
+{
+	while (count > 0) {
+		char line[HAKIOS_MIC_WIRE_LINE_CAPACITY];
+		uint32_t chunk = count > HAKIOS_MIC_WIRE_SAMPLES_PER_LINE ? HAKIOS_MIC_WIRE_SAMPLES_PER_LINE : count;
+		int length = hakios_mic_wire_line(line, sizeof(line), mic_dumped, samples, chunk);
+
+		if (length <= 0) {
+			say("mic: the PCM formatter refused %u samples at index %u\n", chunk, mic_dumped);
+			return;
+		}
+		/* Replaying through say() puts each short record in the finite kept ring.
+		 * A direct console-only burst can roll out of the capture before snapshots. */
+		say("%s", line);
+		mic_dumped += chunk;
+		samples += chunk;
+		count -= chunk;
+	}
+}
 
 /*
  * The stream run, read for mic_secs (for_darwin: while Darwin has the device open): how loud it is, every
@@ -1579,6 +1597,10 @@ listen(bool for_darwin)
 		say("mic: LISTENING for Darwin: %u reads of 20 ms given to the DSP\n", MIC_PERIODS);
 	} else {
 		say("mic: LISTENING: %u reads of 20 ms given to the DSP; for %u s\n", MIC_PERIODS, mic_secs);
+	}
+	if (!for_darwin && mic_dump != 0) {
+		say("mic: PCM dump requested: %u contiguous signed 16-bit mono samples at %u frames/s; hex words in sample order after the decimator settles\n",
+		    mic_dump, MIC_RATE);
 	}
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
@@ -1619,6 +1641,12 @@ listen(bool for_darwin)
 			__asm__ volatile ("dsb sy");
 			got = got > MIC_PERIOD_FRAMES ? MIC_PERIOD_FRAMES : got;
 			empty += got == 0;
+			if (!for_darwin && mic_dump != 0 && settled && got != 0 && mic_dumped < mic_dump) {
+				uint32_t remaining = mic_dump - mic_dumped;
+				uint32_t take = remaining < got ? remaining : got;
+
+				mic_dump_samples(samples, take);
+			}
 			for (uint32_t i = 0; i < got; i++) {
 				int32_t v = samples[i];
 				uint32_t a = (uint32_t)(v < 0 ? -v : v);
@@ -1675,6 +1703,10 @@ listen(bool for_darwin)
 			sum = 0;
 			squares = 0;
 		}
+	}
+	if (!for_darwin && mic_dump != 0) {
+		say("mic: PCM dump ended: %u of %u requested samples emitted; complete=%s\n", mic_dumped, mic_dump,
+		    mic_dumped == mic_dump ? "yes" : "no");
 	}
 	return true;
 }
@@ -1752,9 +1784,7 @@ for_darwin(void)
 		}
 		recordings++;
 		quiet = recordings > 1;
-		ring_primed = false;
-		ring_skipped = ring_dry = 0;
-		ring_read = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
+		hakios_mic_ring_reset(&ring_reader, __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE));
 		began = mach_absolute_time();
 		say("mic: Darwin records (%u): the path up%s\n", recordings, quiet ? " (the lines that say all went well are not said again)" :
 		    "");
@@ -1767,7 +1797,7 @@ for_darwin(void)
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 		say("mic: Darwin's recording %u %s after %llu.%llu s; last: %s; %llu frames skipped as too late, %llu reads found too little\n",
 		    recordings, failed ? "BROKE OFF" : "ended", ns / NSEC_PER_SEC, ns % NSEC_PER_SEC / (NSEC_PER_SEC / 10), last_write,
-		    ring_skipped, ring_dry);
+		    ring_reader.skipped, ring_reader.dry);
 		undo();
 		lck_mtx_unlock(&mic_lock);
 		if (failed) {
@@ -1831,6 +1861,10 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
 	PE_parse_boot_argn("mic_test", &test_bits, sizeof(test_bits));
 	PE_parse_boot_argn("mic_tap", &tap, sizeof(tap));
+	PE_parse_boot_argn("mic_dump", &mic_dump, sizeof(mic_dump));
+	if (mic_dump > MIC_DUMP_MAX) {
+		mic_dump = MIC_DUMP_MAX;
+	}
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
 	if (kernel_thread_start(mic_thread, NULL, &thread) != KERN_SUCCESS) {

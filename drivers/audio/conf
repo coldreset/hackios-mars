@@ -45,7 +45,8 @@ driver WSA
 
 driver MIC
 	file    bsd/dev/hakios.mic.c
-	requires ADSP SOUND
+	requires ADSP
+	# isolated Mars microphone bring-up: DSP memory bridge is in standard audio.c
 	help    the microphones, through the audio DSP (mic=N)
 
 driver VIRTIO_SOUND
