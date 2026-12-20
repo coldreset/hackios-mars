@@ -163,3 +163,20 @@ For the device behaviour, the evidence has two distinct levels:
   artifacts; it is not automatic and was not exercised after final acceptance.
 - The public source baseline is changed only by the commits on the preview
   branch. The original working checkout used for bring-up was not rewritten.
+
+## v0.5 binary preview
+
+The GitHub Release attaches the standalone Mars kernel as `hakios-kernel`,
+SHA-256 `7d5f1b6fb0c59af82ca374c1c391e141be1a05181f7461bc8dc03cf14d4b44c1`.
+That exact file was embedded in the candidate used for the RAM observations and
+the installed-system acceptance above. The asset is a kernel for an existing
+payload/image build workflow, not a boot image to flash directly and not a
+complete installer.
+
+The larger daily image is kept as a local deployment artifact. It embeds the
+device-specific runtime root, the stock daemon registration and Apple's
+resident user-space image. Those layers are not published in the repository or
+release; supply them from your own compatible dump and follow the source
+instructions. The attached kernel alone cannot restore a missing daemon
+registration or create Darwin user space. The source tag, asset checksums and
+the asset's own README are the authoritative description of what was published.

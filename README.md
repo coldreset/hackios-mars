@@ -8,7 +8,7 @@
 
 <p align="center">
   在小米 11 Pro 上运行 XNU 与 Darwin / iOS 16.5 用户态的研究向移植<br>
-  当前源码预览标签：<b>v0.5-mars-preview</b><br>
+  当前预览标签：<b>v0.5-mars-preview</b><br>
   由 <a href="https://github.com/coldreset">coldreset</a> 维护 · 基于 <a href="https://github.com/oosexgang/hakios-xnu-kernel">HakiOS 上游</a>
 </p>
 
@@ -87,17 +87,17 @@ flowchart TB
 | 相机数据通路 | 传感器/ISP 驱动产生帧，经 `/dev/hakios-camera` 与 `libhakios.media` 交给 `mediaserverd` 和 Camera.app | `drivers/` 的相机部分、`userland/` 的媒体胶水与 `tools/camtuning.py` | 预览版重点修正四摄调色表的选择；切换镜头、录像和其他高级拍摄未完成 |
 | 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带及上层 Apple 通信服务 | `drivers/wifi/`、`drivers/modem/` 等 | Wi‑Fi 有部分实机记录；蓝牙不完整；原厂电话栈、SIM 注册、原生数据、短信、VoLTE 与通话音频尚未打通，不属于本预览可用功能 |
 | 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
-| 发行资料 | 内核、启动镜像、校验和、中文刷写说明 | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
+| 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
 这个分层也说明了常见误区：**状态栏里出现运营商名称，甚至能看到蜂窝设置页面，只能证明界面显示了相应文字，不能证明基带已注册、SIM 已鉴权或电话数据面已接通。** 同理，内核中链接了某个驱动、主机上通过模拟测试、真机只看到静态界面，都不应被写成对应功能已经可用。
 
 ## 发行附件
 
-发布二进制附件的预览版本只包含启动镜像、独立内核文件和相应发行说明，不包含 Darwin 用户态或厂商固件。`xnu4.img` 是给 ABL `fastboot` 刷入 `boot` 的镜像，内含启动链与内核；刷前备份原厂 `boot`，具体命令、校验和与回退方法以对应发行的 `README-FLASH.md` 为准。
+过往版本的二进制附件曾包含独立内核、启动镜像和发行说明，不包含 Darwin 用户态或厂商固件。旧版的 `xnu4.img` 是给 ABL `fastboot` 刷入 `boot` 的镜像，内含旧启动链与旧内核；它不是 v0.5 的附件，不能用它取得本文所述修正。任何刷写前都应备份原厂 `boot`，并按对应发行的 `README-FLASH.md` 核对用途、校验和与回退方法。
 
 **相机调色修正在用户态源码，不在内核附件里。** 要让该修正进入正在运行的 Darwin，需要按仓库的 `userland/` 流程用你自己准备的系统文件重新构建 `root.apfs` / `system.apfs`，不能只替换内核就期待用户态调色逻辑变化。固件、IPSW 与生成的用户态镜像不随 Release 上传。
 
-**v0.5 源码预览的范围。** 本预览把 Mars 上原厂语音备忘录的录音链路、音频驱动策略和 arm64 I/O 映射空间修正整理为可审查的提交，并补齐变更记录与限制说明。`v0.5-mars-preview` 标签本次只发布源码和文档，**没有上传新的启动镜像、内核附件或 GitHub Release 二进制**；旧 `v0.4-mars-preview` 及更早版本的附件不代表这组修正，不能把下载旧附件后的表现归因于 v0.5。
+**v0.5 预览的范围。** 本预览把 Mars 上原厂语音备忘录的录音链路、音频驱动策略和 arm64 I/O 映射空间修正整理为可审查的提交，并补齐变更记录与限制说明。`v0.5-mars-preview` 的 GitHub Release 附独立文件 `hakios-kernel`（SHA‑256 `7d5f1b6fb0c59af82ca374c1c391e141be1a05181f7461bc8dc03cf14d4b44c1`）、使用说明与 `SHA256SUMS`；它是用于已有内核载荷/镜像构建流程的 Mach‑O，**不是可用 `fastboot flash boot` 直接刷入的完整启动镜像，也不是通用安装器**。本次不上传完整启动镜像、根目录 APFS、原厂服务清单或 Darwin 用户态。旧 `v0.4-mars-preview` 及更早版本的附件不代表这组修正，不能把下载旧附件后的表现归因于 v0.5。
 
 **语音备忘录修复分布在哪些层。** 驱动与内核改动在公开源码中；恢复原厂 `com.apple.voicememod.plist` 的 LaunchDaemon 注册，则需要使用者从自己持有的系统文件准备运行根目录。仓库不包含该 Apple 清单、IPSW、打包后的系统镜像或生成的用户态，也不把任何内核附件称为能够自行补回缺失服务的完整刷机包。公开源码虽已整理，但尚未据此交付可复用的完整安装器；实机结论、测试残留和回退边界见[语音备忘录修复记录](docs/voicememos-mars.md)。
 

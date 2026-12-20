@@ -22,6 +22,7 @@ changes to it; the scripts named fetch the release and put the changes on.
 - audio (mars microphone and sound): the pull path uses explicit bounded ring accounting and shared DSP-visible memory, and can temporarily adopt an audio stream already mapped by the boot chain, restoring its original SMMU routing when finished
 - kernel (arm64 I/O mappings): increase the permanent I/O mapping reserve from 8 MiB to 64 MiB so the Mars microphone bring-up does not run out of kernel virtual address space
 - tools: host-only sanitizer checks for the dependency-free microphone-ring, wire-format and shared-buffer policies (`tools/audio-test/run.sh`); these do not replace device tests
+- release: the v0.5 source preview also offers the verified standalone Mars kernel as a binary attachment for existing payload builders; the local daily image and Apple-derived user space stay outside the release
 
 ## 2026-11-13
 
