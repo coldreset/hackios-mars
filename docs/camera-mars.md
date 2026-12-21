@@ -12,7 +12,7 @@
 
 原厂 `Camera.app` 可以在 RAM 启动的 Darwin 环境中自动进入照片模式并显示主摄取景；无需替换成自写相机应用或由电脑注入一张图片，应用会自行完成快门、像素处理和 HEIC 编码。成片由原厂 Photos 流程保存为 `/var/mobile/Media/DCIM/100APPLE/` 下的新文件，重启回 Android 后这些测试不会成为常驻系统组件。
 
-在已公开的四摄接入、Mars 调色修正及原厂媒体胶水基础上，本轮把基本路径推进到可反复验证的状态：
+在已公开的四摄接入、Mars 调色修正，以及注入原厂 `mediaserverd` 的 HakiOS 媒体适配库 `libhakios.media.dylib` 基础上，本轮把基本路径推进到可反复验证的状态：
 
 - 原厂应用自动打开、显示取景预览，并连续完成多次真实拍照。
 - 日志中的 `StillImage ... made every pixel` 记录像素渲染阶段；随后出现完整的 `a photograph ... encoded in N ms` 记录。

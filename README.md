@@ -83,8 +83,8 @@ flowchart TB
 | 引导与镜像 | ABL fastboot、U-Boot、HakiOS loader、启动镜像打包 | `xnuloader/`、`devices/mars/`、发行附件 | `xnu4.img` 用于 ABL 刷写；开发者也可经 loader 运行本地内核载荷。两种方式不要混淆 |
 | 内核核心 | Apple XNU 8796.121.2、HakiOS 补丁与新增内核文件 | `xnu/`、内核源码与 `hakios-kernel` | 内核可启动不等于用户态、电话栈或全部驱动均可用 |
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
-| Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及胶水库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
-| 相机数据通路 | 传感器/ISP 驱动产生帧，经 `/dev/hakios-camera` 与 `libhakios.media` 交给 `mediaserverd` 和 Camera.app | `drivers/` 的相机部分、`userland/` 的媒体胶水与 `tools/camtuning.py` | 原厂应用的主摄拍照与 HEIC 落盘已有实测；公开源码包含四摄调色表选择修正。HEVC 编码慢、切换镜头、录像和其他高级拍摄未完成，见[相机进展与性能诊断](docs/camera-mars.md) |
+| Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
+| 相机数据通路 | 传感器/ISP 驱动产生帧，经 `/dev/hakios-camera` 与 HakiOS 媒体适配库 `libhakios.media.dylib` 交给原厂 `mediaserverd` 和 Camera.app | `drivers/` 的相机部分、`userland/` 的适配库与 `tools/camtuning.py` | 原厂应用的主摄拍照与 HEIC 落盘已有实测；公开源码包含四摄调色表选择修正。HEVC 编码慢、切换镜头、录像和其他高级拍摄未完成，见[相机进展与性能诊断](docs/camera-mars.md) |
 | 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带及上层 Apple 通信服务 | `drivers/wifi/`、`drivers/modem/` 等 | Wi‑Fi 有部分实机记录；蓝牙不完整；原厂电话栈、SIM 注册、原生数据、短信、VoLTE 与通话音频尚未打通，不属于本预览可用功能 |
 | 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
@@ -137,7 +137,7 @@ SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
 | `drivers/` | mars 与通用驱动 |
 | `xnu/` | 针对 Apple 开源 XNU 的补丁和新增文件 |
 | `xnuloader/` | 启动加载器 |
-| `userland/` | 用户态组件、媒体与相机胶水、镜像构建 |
+| `userland/` | 用户态组件、媒体与相机适配库、镜像构建 |
 | `devices/mars/` | mars 设备配置与运行工具 |
 | `tools/` | 配置、调色、固件处理及测试工具 |
 | `docs/` | 移植历史和开发记录，包含上游英文资料 |
