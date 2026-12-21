@@ -16,6 +16,12 @@ changes to it; the scripts named fetch the release and put the changes on.
 - the build tools: Apple's [libdispatch](https://github.com/apple-oss-distributions/libdispatch), [libpthread](https://github.com/apple-oss-distributions/libpthread) and [AvailabilityVersions](https://github.com/apple-oss-distributions/AvailabilityVersions), [bootstrap_cmds](https://github.com/markmentovai/bootstrap_cmds), [unifdef](https://github.com/fanf2/unifdef), the [macOS 13.3 SDK](https://github.com/joseluisq/macosx-sdks) and the [iPhoneOS 16.5 SDK](https://github.com/theos/sdks) -- `xnu-deps/setup.sh`
 - not fetched by anything here: the Darwin 16.5 user space, which you lay out from your own IPSW (`sysimage/`), and the phone's own firmware, pulled from its Android (`fw-*`)
 
+## 2026-12-22
+
+- camera (Xiaomi 11 Pro / mars): publish the verification record for the stock Camera app taking wide photographs and saving real HEIC files through the Darwin path; this is a progress and evidence update, not a new kernel, image or camera-speed fix ([details](docs/camera-mars.md))
+- camera diagnostics (mars): software HEVC encoding remains the dominant measured stage (typically 10–15 seconds); tested threading and quality candidates did not give a reproducible speedup and were not adopted, and read-only RAM call-stack sampling identifies active `VCPHEVC` worker threads rather than the earlier suspected `rootQueue.58` pool as the codec execution path. The device was returned to Android and the diagnostic libraries were not persisted
+- docs: README now distinguishes the working basic capture path from unfinished camera features and links the measurements, limitations and follow-up questions
+
 ## 2026-12-21
 
 - voice memos (Xiaomi 11 Pro / mars): the preinstalled app starts from SpringBoard, records, stops, saves and still has the new memo after a normal reboot once the stock `voicememod` daemon is registered and the Mars microphone path is fixed; on the installed system the 35-second acceptance memo was observed and played back by the user ([details](docs/voicememos-mars.md))
