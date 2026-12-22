@@ -1,5 +1,7 @@
 # The modem on mars (Xiaomi 11 Pro, SM8350): what this port knows
 
+> **Status note (2026-12-23):** This document is the historical record of the early bring-up, last revised on 17 November 2026; its “does not work” findings below describe that earlier stage. Later, isolated RAM-only experiments attached the native QBB bridge and observed stock `CommCenter` reaching DMS `ONLINE` and NAS `REGISTERED` / `PS_ATTACHED` / LTE inside a bounded run window. See the [release notes](../README.md) and the [Trial 50 patch archive](../patches/cellular-trial50/README.md) for the current evidence and its limits. Those experiments did not ship Darwin user space, firmware, a flashable image or a generally usable phone feature, so this historical investigation is kept rather than rewritten.
+
 This is the state of the modem bring-up on mars as of 17 November 2026, written down because the
 findings are in the logs and in the experiments, not in the driver's comments.
 

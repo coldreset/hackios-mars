@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/hakios.mpss.c b/bsd/dev/hakios.mpss.c
+--- a/bsd/dev/hakios.mpss.c
++++ b/bsd/dev/hakios.mpss.c
+@@ -1704,7 +1704,10 @@
+ 	}
+ 	snprintf(path, sizeof(path), "/fw/%s", name);
+ 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+-		return NULL;
++		snprintf(path, sizeof(path), "/redwood/fw/%s", name);
++		if (vnode_lookup(path, 0, &vnode, context) != 0) {
++			return NULL;
++		}
+ 	}
+ 	VATTR_INIT(&attributes);
+ 	VATTR_WANTED(&attributes, va_data_size);
+@@ -4461,7 +4464,7 @@
+ 
+ static LCK_MTX_DECLARE(qrtr_lock, &mpss_lock_group);    /* the tables below */
+ static LCK_MTX_DECLARE(qrtr_calling, &mpss_lock_group); /* held by the link's thread around a callback */
+-static struct hakios_qrtr_port qrtr_ports[32];
++static struct hakios_qrtr_port qrtr_ports[160];
+ static struct {
+ 	uint32_t service, instance, node, port;
+ 	bool there;

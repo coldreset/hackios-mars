@@ -1,0 +1,22 @@
+diff --git a/bsd/dev/hakios.mars_qbb_transport.c b/bsd/dev/hakios.mars_qbb_transport.c
+--- a/bsd/dev/hakios.mars_qbb_transport.c
++++ b/bsd/dev/hakios.mars_qbb_transport.c
+@@ -274,10 +274,18 @@
+  */
+ const uint32_t mars_qbb_coachz_services[MARS_QBB_COACHZ_SERVICE_COUNT] = {
+ 	0x01u, /* WDS: data bearer control and status. */
++	0x02u, /* DMS: device management, firmware version, IMEI/MEID, operating mode. */
+ 	0x03u, /* NAS: registration and serving-system reports. */
+ 	0x04u, /* QOS: data-port binding used by the reference data path. */
++	0x05u, /* WMS: SMS / messaging. */
++	0x09u, /* VOICE: CS/VoLTE voice. */
++	0x0au, /* CAT: card application toolkit. */
+ 	0x0bu, /* UIM: SIM identity and card status. */
++	0x0cu, /* PBM: phonebook manager. */
++	0x10u, /* LOC: location. */
+ 	0x1au, /* WDA: data aggregation and format negotiation. */
++	0x22u, /* COEX: coexistence. */
++	0x2au, /* DSD: data system determination. */
+ 	0x2fu, /* DPM: data-port open. */
+ 	0xe2u  /* BSP: baseband service protocol/activation. */
+ };

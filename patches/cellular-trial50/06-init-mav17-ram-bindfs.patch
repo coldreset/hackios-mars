@@ -1,0 +1,95 @@
+diff --git a/userland/src/init.c b/userland/src/init.c
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -42,6 +42,75 @@
+ 
+ static void check(int ok, const char *what);
+ static void print_failures(void);
++static char *
++mv_put_str(char *p, char *end, const char *s)
++{
++	while (*s && p < end) *p++ = *s++;
++	return p;
++}
++
++static char *
++mv_put_int(char *p, char *end, int v)
++{
++	char tmp[16];
++	int i = 0;
++	unsigned int u;
++	if (v < 0) {
++		if (p < end) *p++ = '-';
++		u = (unsigned int)(-(v + 1)) + 1u;
++	} else {
++		u = (unsigned int)v;
++	}
++	do {
++		tmp[i++] = (char)('0' + (u % 10u));
++		u /= 10u;
++	} while (u && i < (int)sizeof(tmp));
++	while (i > 0 && p < end) *p++ = tmp[--i];
++	return p;
++}
++
++static void
++mount_mav17_preboot(const char *where)
++{
++	static const char msrc[] = "/redwood/mav17-preboot";
++	static const char mplist[] = "/private/preboot/726564776F6F640000000000000000000000000000000000000000000000000000000000000000000000000000000000/usr/local/standalone/firmware/Baseband/Mav17/Info.plist";
++	struct stat mst;
++	int mrc = -99, merr = 0, src_ok = (stat(msrc, &mst) == 0);
++	int pok = (stat("/private/preboot", &mst) == 0);
++	int lok = 0;
++	if (src_ok && pok) {
++		mrc = mount("bindfs", "/private/preboot", MNT_RDONLY | MNT_UNION, (void *)msrc);
++		merr = (mrc == 0) ? 0 : errno;
++	}
++	lok = (stat(mplist, &mst) == 0);
++	printf("[mav17-init] (%s) src=%d preboot=%d rc=%d errno=%d (%s) plist_ok=%d\n",
++	       where, src_ok, pok, mrc, merr, mrc == 0 ? "ok" : strerror(merr), lok);
++	{
++		char msg[160];
++		char *q = msg;
++		char *end = msg + sizeof(msg) - 1;
++		int fd;
++		q = mv_put_str(q, end, "where=");
++		q = mv_put_str(q, end, where);
++		q = mv_put_str(q, end, " src=");
++		q = mv_put_int(q, end, src_ok);
++		q = mv_put_str(q, end, " preboot=");
++		q = mv_put_int(q, end, pok);
++		q = mv_put_str(q, end, " rc=");
++		q = mv_put_int(q, end, mrc);
++		q = mv_put_str(q, end, " errno=");
++		q = mv_put_int(q, end, merr);
++		q = mv_put_str(q, end, " plist_ok=");
++		q = mv_put_int(q, end, lok);
++		q = mv_put_str(q, end, "\n");
++		fd = open("/private/var/run/hakios-mav17-mount.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
++		if (fd >= 0) {
++			write(fd, msg, (size_t)(q - msg));
++			close(fd);
++		}
++	}
++}
++
+ 
+ /* dst = a + b + c (each call's result only until the next) */
+ static const char *
+@@ -1767,6 +1836,7 @@
+ 				 * The volume is the root now, so this image's /etc/rc is not at /etc/rc any more
+ 				 * (that is the volume's, and Apple has none): hand process 1 over here instead.
+ 				 */
++				mount_mav17_preboot("flash");
+ 				printf("\n--- handing process 1 to /sbin/launchd.darwin ---\n");
+ 				{
+ 					char *ld_argv[2];
+@@ -1816,6 +1886,7 @@
+ 	chmod("/dev/console", 0666);
+ 	configure_inject();
+ 	configure_vnodes();
++	mount_mav17_preboot("ram");
+ 	run_rc(in_image("/etc/rc"));
+ 	printf("\n=== init: done; process 1 idles ===\n");
+ 	/* Process 1 must not exit and must not halt the machine: on a storage boot there is

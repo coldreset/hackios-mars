@@ -16,6 +16,12 @@ changes to it; the scripts named fetch the release and put the changes on.
 - the build tools: Apple's [libdispatch](https://github.com/apple-oss-distributions/libdispatch), [libpthread](https://github.com/apple-oss-distributions/libpthread) and [AvailabilityVersions](https://github.com/apple-oss-distributions/AvailabilityVersions), [bootstrap_cmds](https://github.com/markmentovai/bootstrap_cmds), [unifdef](https://github.com/fanf2/unifdef), the [macOS 13.3 SDK](https://github.com/joseluisq/macosx-sdks) and the [iPhoneOS 16.5 SDK](https://github.com/theos/sdks) -- `xnu-deps/setup.sh`
 - not fetched by anything here: the Darwin 16.5 user space, which you lay out from your own IPSW (`sysimage/`), and the phone's own firmware, pulled from its Android (`fw-*`)
 
+## 2026-12-23
+
+- cellular research (Xiaomi 11 Pro / mars): publish a reviewable Trial 50 patch archive for the native Qualcomm QBB bridge: expand the QRTR port table and the transport's port/service capacity, register additional QMI services, and let the modem-firmware reader fall back to `/redwood/fw/` when `/fw/` cannot be reached. A companion init patch mounts the experimental Mav17 preboot data read-only before the RAM-root experiment. These are archived research changes, not a new default kernel or a flashable cellular image ([patch notes](patches/cellular-trial50/README.md))
+- cellular results (RAM experiment only): in the recorded Trial 50/51 runs, the stock `CommCenter` connected to the native bridge, DMS reported `ONLINE`, and NAS reported `REGISTERED`, `PS_ATTACHED` and LTE within the bounded experiment window; the phone then returned to Android. This is progress toward cellular service, not acceptance of everyday calling, SMS, mobile internet, VoLTE or eSIM ([details and limitations](README.md#已知限制))
+- docs: separate the observed RAM-only results from unsupported product claims; the release does not include Darwin user space, factory services, modem firmware, SIM configuration or an installer
+
 ## 2026-12-22
 
 - camera (Xiaomi 11 Pro / mars): publish the verification record for the stock Camera app taking wide photographs and saving real HEIC files through the Darwin path; this is a progress and evidence update, not a new kernel, image or camera-speed fix ([details](docs/camera-mars.md))

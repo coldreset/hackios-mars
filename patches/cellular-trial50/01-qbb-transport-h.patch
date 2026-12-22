@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/hakios.mars_qbb_transport.h b/bsd/dev/hakios.mars_qbb_transport.h
+--- a/bsd/dev/hakios.mars_qbb_transport.h
++++ b/bsd/dev/hakios.mars_qbb_transport.h
+@@ -22,7 +22,7 @@
+ #endif
+ 
+ #define MARS_QBB_PORT_FIRST       0x4100u
+-#define MARS_QBB_PORT_CAPACITY    64u
++#define MARS_QBB_PORT_CAPACITY    128u
+ #define MARS_QBB_LOOKUPS_PER_PORT 4u
+ #define MARS_QBB_MAX_SERVICES     64u
+ #define MARS_QBB_MAX_DATAGRAM     8192u
+@@ -136,7 +136,7 @@
+ 
+ /* Initial list covering the service handlers visible in the imported bridge. */
+ extern const uint32_t mars_qbb_coachz_services[];
+-#define MARS_QBB_COACHZ_SERVICE_COUNT 7u
++#define MARS_QBB_COACHZ_SERVICE_COUNT 15u
+ 
+ #ifdef __cplusplus
+ }
