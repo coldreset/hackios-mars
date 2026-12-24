@@ -71,7 +71,7 @@ extern void loader_log_putc(char c);
 #define CS35L41_AMP_OUT_MUTE            0x00002024
 #define CS35L41_AMP_DIG_VOL_CTRL        0x00006000
 #define CS35L41_AMP_EN_MASK             0x00000001      /* PWR_CTRL2 bit 0, DAPM "Main AMP" */
-#define CS35L41_PWR_CTRL2_AMP_BOOST     0x00000031u     /* bit 0 AMP_EN, bits 5:4 BST_EN = 2 */
+#define CS35L41_PWR_CTRL2_AMP_BOOST     0x00000021u     /* bit 0 AMP_EN, bits 5:4 BST_EN = 2 */
 #define CS35L41_PWR_CTRL2_MONITORS      0x00003700u     /* bits 8,9,10,12,13: VPMON, VBSTMON, TEMPMON, VMON, IMON */
 #define CS35L41_PWR_CTRL3_CLASSH        0x00000010u     /* bit 4, DAPM "CLASS H" (cs35l41_dapm_widgets) */
 /* AUDIT 2026-12-03: DRE, the one speaker-path bit both vendor and upstream set and this file
@@ -1635,6 +1635,11 @@ hakios_cs35l41_status(const char *why)
 	static const struct { uint32_t reg; const char *name; } regs[] = {
 		{ 0x00000000, "DEVID" },
 		{ 0x00000004, "REVID" },
+		{ 0x00002014, "PWR_CTRL1" },
+		{ 0x00002018, "PWR_CTRL2" },
+		{ 0x0000201c, "PWR_CTRL3" },
+		{ 0x00002024, "AMP_OUT_MUTE" },
+		{ 0x00006000, "AMP_DIG_VOL_CTRL" },
 		{ 0x00014000, "CLOCK_DETECT_1" },
 		{ 0x00014004, "CLOCK_DETECT_2" },
 		{ 0x00014008, "CLOCK_DETECT_3" },
