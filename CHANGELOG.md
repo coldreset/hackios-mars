@@ -16,6 +16,16 @@ changes to it; the scripts named fetch the release and put the changes on.
 - the build tools: Apple's [libdispatch](https://github.com/apple-oss-distributions/libdispatch), [libpthread](https://github.com/apple-oss-distributions/libpthread) and [AvailabilityVersions](https://github.com/apple-oss-distributions/AvailabilityVersions), [bootstrap_cmds](https://github.com/markmentovai/bootstrap_cmds), [unifdef](https://github.com/fanf2/unifdef), the [macOS 13.3 SDK](https://github.com/joseluisq/macosx-sdks) and the [iPhoneOS 16.5 SDK](https://github.com/theos/sdks) -- `xnu-deps/setup.sh`
 - not fetched by anything here: the Darwin 16.5 user space, which you lay out from your own IPSW (`sysimage/`), and the phone's own firmware, pulled from its Android (`fw-*`)
 
+## 2026-12-24
+
+- audio (mars, `e7073faf`): set CS35L41 boost control to `0x21` and log power/volume registers during bring-up
+- mars platform (`3a818d80`): consolidate button handling, PMIC shutdown, UFS write-boundary and `var_store` offset fixes, `xnuloader` and `select-system.py` updates, ringtone packaging, and daily userland service entries
+- wifi (mars, `80ea797a`): add static PCIe locking, ioctl 383, RSSI sysctl, and SpringBoard status-bar signal/debounce updates
+- camera (mars, `0bf8d8cd`): add AK7314 wide-camera autofocus support, parallel ISP still-image rendering, and explicit AE/AWB/AF status reporting (awaits fresh device re-test; software HEVC encoding remains slow)
+- build (`9c6930cc`): register `hakios.camera_ak7314_af.h` and `hakios.pcie_mhi_protocol.h` in `drivers/map`
+- docs (`a894dbde`, `628c7c07`): redact local workspace paths, device serial, legacy carrier IP, and upstream tool metadata
+- cellular (mars, `18dcd8cb`, RAM Trials 52–81): merge native QBB bridge, deduplicated `hakios.mars_qbb_upstream_*.h` headers, SM8350 IPA v4.9 fixes (`TX=2, RX=20`, `STATUS_ENDP=12`, QMAPv1 `0x01000000u`, multi-mux header stride), WDS `GetCurrentSettings` mask `0xbf1f`, `hakios_mpss_set_native_data()` sysctl bridge, and `pdp_ip0` probe unblock (`drivers-check.py`: 95 files / 12 subsystems, pass). Trial 81 verified **27.6 MB** live 4G LTE traffic on `pdp_ip0` (`tx=3111 rx=20527 drop=0 checksum=0`), carrier DNS resolution (`example.com`, 2 A records), userspace `HTTP/1.1 200 OK` (511 B, `IP_BOUND_IF`), and stock `geod`/`WeatherWidget`/`trustd` TCP connections (`ESTABLISHED`, 33–47 ms RTT) on `46011` with zero SMMU faults. The other 3 Chinese carrier bundles remain packaged without physical SIM tests; `CommCenter` auto-dial takeover, signal bars, VoLTE/IMS, voice calls, SMS, and eSIM remain pending
+
 ## 2026-12-23
 
 - cellular research (Xiaomi 11 Pro / mars): publish a reviewable Trial 50 patch archive for the native Qualcomm QBB bridge: expand the QRTR port table and the transport's port/service capacity, register additional QMI services, and let the modem-firmware reader fall back to `/redwood/fw/` when `/fw/` cannot be reached. A companion init patch mounts the experimental Mav17 preboot data read-only before the RAM-root experiment. These are archived research changes, not a new default kernel or a flashable cellular image ([patch notes](patches/cellular-trial50/README.md))
