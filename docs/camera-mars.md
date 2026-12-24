@@ -90,3 +90,7 @@
 - 编码中位数由 **10,622 ms** 降至 **111 ms**（约 **96×** 提速）；像素渲染中位数 **546 ms**，两阶段合计约 **0.66 秒**。
 - `AK7314` 广角马达初始化正常（`active, the lens at 300`），两轮自动对焦 sweep 分别停在 `372`（锐度 `0.032`）和 `348`（锐度 `0.034`），`AFStatus=2` 未阻塞快门；IFE（context 8）与 DSP（context 7）SMMU 均为 0 报错。
 - 纯 RAM 文件头复核（`ram-camera-jpeg-verify-t2`，`wrapper_exit=0`、`android_restore=1`）：原厂相机 2 连拍分别耗时渲染 `679/690 ms`、编码 `124/158 ms`（AK7314 对焦位置 `348`），只读检查 `DCIM/100APPLE/` 实得 `IMG_0001.JPG`（`1,073,120 B`，头 `ffd8ffe000104a464946...`）与 `IMG_0002.JPG`（`1,074,975 B`，头 `ffd8ffe000104a464946...`），均为完整 JFIF JPEG；HEVC 编码路径本身仍约为 10–15 秒。
+
+## 7. 2026-12-25 多摄四流注册复测（`ram-camera-multilens-t1`）
+
+在隔离纯 RAM 叠加包中放入 `hakios_multilens` 标记并加载新编译的 `libhakios.media.dylib`（`cameras[4]` 默认关闭门控），实测原厂 `Camera.app` 成功注册全部 4 路流：`the device made: 4 streams (wide+front+multilens)`（含 `OV13B10` 超广角与 `OV08A10` 长焦；日志确认长焦流切换为前摄时安全停止）。广角回归正常：AK7314 对焦 `348`（锐度 `0.025`），`4032×3024` 渲染 `723 ms`、编码 `147 ms`，产出 `IMG_0001.JPG`（`1,074,633 B`，JFIF JPEG），IFE/DSP SMMU 均为 0 报错，`wrapper_exit=0`、`android_restore=1`。超广角与长焦自身的独立取景/成像切换仍待后续实测。

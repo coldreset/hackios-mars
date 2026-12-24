@@ -2145,7 +2145,7 @@ dsp_shutdown(const char *why)
 		stop_trace("mpss: stop-trace: link_stop returned to dsp_shutdown\n");
 	}
 	stop_trace("mpss: stop-trace: dsp_ask_to_stop begin\n");
-	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
+	stopped_by_its_word = dsp_ask_to_stop(2000);
 	stop_trace("mpss: stop-trace: dsp_ask_to_stop returned, acknowledged=%d\n", stopped_by_its_word);
 	stop_trace("mpss: stop-trace: SCM PAS_SHUTDOWN begin\n");
 	result = scm("to shut the modem down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss, 0, 0, 0, &answer);
