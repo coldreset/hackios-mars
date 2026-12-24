@@ -10299,3 +10299,29 @@ hakios_mpss_set_native_data(int up, uint32_t ip, uint32_t gw, uint32_t dns1, uin
 	cellular_mtu = (int)mtu;
 	cellular_data = 1;
 }
+
+/* Update existing kern.hakios.cellular_{registered,operator,bars,dbm,radio}
+ * sysctls from real QMI NAS frames observed on the native QBB bridge. */
+void hakios_mpss_set_native_nas(int reg, uint16_t mcc, uint16_t mnc,
+    const char *name, int radio, int dbm, int bars);
+void
+hakios_mpss_set_native_nas(int reg, uint16_t mcc, uint16_t mnc,
+    const char *name, int radio, int dbm, int bars)
+{
+	struct hakios_nas_state st;
+
+	bzero(&st, sizeof(st));
+	st.registered = (reg == 1);
+	st.mcc = mcc;
+	st.mnc = mnc;
+	if (name != NULL && name[0] != 0)
+		snprintf(st.operator_name, sizeof(st.operator_name), "%s", name);
+	if (st.registered && dbm >= -150 && dbm <= -30) {
+		st.has_signal = true;
+		st.dbm = (int16_t)dbm;
+		st.radio_interface = (uint8_t)((radio >= 0 && radio <= 255) ? radio : 0);
+		st.bars = (uint8_t)((st.registered && bars >= 0 && bars <= 4) ? bars : 0);
+	}
+	cellular_up = 1;
+	cellular_publish(&st);
+}

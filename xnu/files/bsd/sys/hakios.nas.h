@@ -14,6 +14,8 @@ struct hakios_nas_state {
 	uint8_t bars;           /* 0 until registration and a valid signal reading */
 	uint16_t mcc, mnc;      /* the current PLMN (serving system TLV 0x10); 0: none told */
 	char operator_name[32]; /* its description, as the network gives it; "" when none */
+	int16_t ims_voice_support; /* Get System Info TLV 0x29: -1 not told, 0 no, 1 yes */
+	int32_t lte_voice_domain;  /* Get System Info TLV 0x2A: -1 not told, 0 none, 1 IMS, 2 1X, 3 3GPP */
 };
 
 /* Apply one complete QMI NAS frame. 1: state changed; 0: ignored; -1: malformed. */

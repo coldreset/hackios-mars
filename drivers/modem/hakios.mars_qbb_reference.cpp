@@ -17,6 +17,7 @@
 #include <libkern/c++/OSData.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 #include "hakios.mars_qbb_upstream_qmux.h"
 #include "hakios.mars_qbb_upstream_sahara.h"
@@ -272,7 +273,23 @@ static int bb_dp_step_sent;
 static int bb_dp_g1_m = -1, bb_dp_g1_e = -1, bb_dp_reason = -1, bb_dp_hw = -1;
 static int bb_dp_s0a_e = -1, bb_dp_g2_m = -1;
 static int bb_dp_s1_e = -1, bb_dp_s0b_e = -1, bb_dp_g3_m = -1, bb_dp_gf_m = -1;
+extern "C" void hakios_mpss_set_native_nas(int reg, uint16_t mcc, uint16_t mnc,
+    const char *name, int radio, int dbm, int bars);
 static int bb_ns_cnt, bb_ns_reg = -1, bb_ns_cs = -1, bb_ns_ps = -1, bb_ns_net = -1, bb_ns_r0 = -1;
+static uint16_t bb_ns_mcc, bb_ns_mnc;
+static char bb_ns_op[32];
+static int bb_ns_dbm, bb_ns_sig_radio, bb_ns_bars;
+static int bb_ns_pub_reg = -2, bb_ns_pub_dbm, bb_ns_pub_radio, bb_ns_pub_bars;
+static uint16_t bb_ns_pub_mcc, bb_ns_pub_mnc;
+static char bb_ns_pub_op[32];
+static int bb_ns_bars_for(int dbm)
+{
+  if (dbm < -150 || dbm > -30) return 0;
+  if (dbm < -120) return 1;
+  if (dbm < -110) return 2;
+  if (dbm < -100) return 3;
+  return 4;
+}
 static uint32_t bb_dms_probe_rx_n;
 static int bb_qmi_tlv(const uint8_t *sdu, uint32_t n, uint8_t want, const uint8_t **val, uint16_t *vlen)
 {
@@ -342,12 +359,44 @@ static void bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32
     }
     bb_wds_ev_n++;
   }
-  if (service == 3u && message == 0x24u) {
+  if (service == 3u && (type == 2u || type == 4u) && message == 0x24u) {
     const uint8_t *v = nullptr; uint16_t vl = 0;
     if (bb_qmi_tlv(sdu, n, 0x01u, &v, &vl) && vl >= 5u) {
       bb_ns_cnt++;
       bb_ns_reg = v[0]; bb_ns_cs = v[1]; bb_ns_ps = v[2]; bb_ns_net = v[3];
       bb_ns_r0 = (v[4] > 0 && vl >= 6u) ? (int)v[5] : -1;
+      bb_ns_bars = (bb_ns_reg == 1 && bb_ns_dbm != 0) ? bb_ns_bars_for(bb_ns_dbm) : 0;
+    }
+    if (bb_qmi_tlv(sdu, n, 0x12u, &v, &vl) && vl >= 5u && vl >= (uint16_t)(5u + v[4])) {
+      bb_ns_mcc = cbd_rd16(v);
+      bb_ns_mnc = cbd_rd16(v + 2);
+      unsigned olen = (v[4] < sizeof(bb_ns_op) - 1u) ? v[4] : (unsigned)(sizeof(bb_ns_op) - 1u);
+      memcpy(bb_ns_op, v + 5, olen);
+      bb_ns_op[olen] = 0;
+    }
+  } else if (service == 3u && (type == 2u || type == 4u) && (message == 0x4fu || message == 0x51u)) {
+    const uint8_t *v = nullptr; uint16_t vl = 0;
+    int best_dbm = 0, best_radio = 0;
+    if (bb_qmi_tlv(sdu, n, 0x17u, &v, &vl) && vl >= 4u) {
+      int c = (int)(int16_t)cbd_rd16(v);
+      if (c >= -150 && c <= -30) { best_dbm = c; best_radio = 12; }
+    }
+    if (best_radio == 0 && bb_qmi_tlv(sdu, n, 0x14u, &v, &vl) && vl >= 6u) {
+      int c = (int)(int16_t)cbd_rd16(v + 2);
+      if (c >= -150 && c <= -30) { best_dbm = c; best_radio = 8; }
+    }
+    if (best_radio == 0 && bb_qmi_tlv(sdu, n, 0x13u, &v, &vl) && vl >= 3u) {
+      int c = (int)(int8_t)v[0];
+      if (c >= -150 && c <= -30) { best_dbm = c; best_radio = 5; }
+    }
+    if (best_radio == 0 && bb_qmi_tlv(sdu, n, 0x12u, &v, &vl) && vl >= 1u) {
+      int c = (int)(int8_t)v[0];
+      if (c >= -150 && c <= -30) { best_dbm = c; best_radio = 4; }
+    }
+    if (best_radio != 0) {
+      bb_ns_dbm = best_dbm;
+      bb_ns_sig_radio = best_radio;
+      bb_ns_bars = (bb_ns_reg == 1) ? bb_ns_bars_for(best_dbm) : 0;
     }
   }
   printf("COACHZ qmi: %s ch %u svc 0x%x cid %u type %u msg 0x%x txn %u len %u err 0x%x n %u t %u\n",
@@ -1674,10 +1723,27 @@ extern "C" void coachz_baseband_report(unsigned second)
           second, bb_dms_probe_rx_n, bb_dp_g1_m, bb_dp_g1_e, bb_dp_reason, bb_dp_hw,
           bb_dp_s0a_e, bb_dp_g2_m, bb_dp_s1_e, bb_dp_s0b_e, bb_dp_g3_m, bb_dp_gf_m);
   if (second == 10u && bb_np_step_sent == 0) { bb_np_step_sent = 1; __atomic_store_n(&bb_nas_cmd, 1u, __ATOMIC_RELEASE); }
-  else if (second == 20u && bb_np_step_sent == 1) { bb_np_step_sent = 2; __atomic_store_n(&bb_nas_cmd, 2u, __ATOMIC_RELEASE); }
+  else if (second == 20u && bb_np_step_sent == 1) {
+    if (bb_ns_reg == 1 && bb_ns_r0 == 8) {
+      bb_np_step_sent = 2;
+      bb_ring("[nas-p] t=%u skip ncmd=2 0x1c (already LTE reg=1 r0=8)\n", second);
+    } else {
+      bb_np_step_sent = 2;
+      __atomic_store_n(&bb_nas_cmd, 2u, __ATOMIC_RELEASE);
+    }
+  }
   else if (second == 30u && bb_np_step_sent == 2) { bb_np_step_sent = 3; __atomic_store_n(&bb_nas_cmd, 3u, __ATOMIC_RELEASE); }
-  else if (second == 40u && bb_np_step_sent == 3 && bb_ns_r0 == 12) { bb_np_step_sent = 4; __atomic_store_n(&bb_nas_cmd, 4u, __ATOMIC_RELEASE); }
-  else if (second == 50u && bb_np_step_sent == 4) { bb_np_step_sent = 5; __atomic_store_n(&bb_nas_cmd, 5u, __ATOMIC_RELEASE); }
+  else if (second == 40u && bb_np_step_sent == 3 && bb_ns_r0 == 12) {
+    uint32_t lte_only = 0;
+    PE_parse_boot_argn("modem_nas_lte_only", &lte_only, sizeof(lte_only));
+    if (lte_only != 0) {
+      bb_np_step_sent = 4;
+      __atomic_store_n(&bb_nas_cmd, 4u, __ATOMIC_RELEASE);
+    } else {
+      bb_ring("[nas-p] t=%u skip ncmd=4 LTE-only (modem_nas_lte_only=0)\n", second);
+    }
+  }
+  else if (second == 50u && (bb_np_step_sent == 3 || bb_np_step_sent == 4)) { bb_np_step_sent = 5; __atomic_store_n(&bb_nas_cmd, 5u, __ATOMIC_RELEASE); }
   bb_ring("[nas-p] t=%u rx=%d g1=e%x mp1=0x%x s1=e%x g2=e%x mp2=0x%x s2=e%x g3=e%x mp3=0x%x\n",
           second, bb_np_rx_n, bb_np_g1_e, bb_np_mp1, bb_np_s1_e,
           bb_np_g2_e, bb_np_mp2, bb_np_s2_e, bb_np_g3_e, bb_np_mp3);
@@ -1711,7 +1777,25 @@ extern "C" void coachz_baseband_report(unsigned second)
   else if (second == 140u && bb_wp_step_sent == 4 && bb_wp_ip4_ok && bb_wp_icmp_sent == 0) { bb_wp_icmp_sent = 1; __atomic_store_n(&bb_icmp_cmd, 1u, __ATOMIC_RELEASE); }
   else if (second == 150u && bb_wp_step_sent == 4 && bb_wp_ip4_ok && bb_wp_icmp_sent == 1) { bb_wp_icmp_sent = 2; __atomic_store_n(&bb_icmp_cmd, 2u, __ATOMIC_RELEASE); }
   else if (second == 160u && bb_wp_step_sent == 4 && bb_wp_ip4_ok && bb_wp_icmp_sent == 2) { bb_wp_icmp_sent = 3; __atomic_store_n(&bb_icmp_cmd, 3u, __ATOMIC_RELEASE); }
-  else if (second == 170u && bb_wp_step_sent == 4 && bb_wp_hdl != 0u) { bb_wp_step_sent = 5; __atomic_store_n(&bb_wds_cmd, 5u, __ATOMIC_RELEASE); }
+  else if (second == 170u && bb_wp_step_sent == 4 && bb_wp_hdl != 0u) {
+    uint32_t keep = 0;
+    PE_parse_boot_argn("modem_pdp_keep", &keep, sizeof(keep));
+    if (keep == 0) {
+      bb_wp_step_sent = 5;
+      __atomic_store_n(&bb_wds_cmd, 5u, __ATOMIC_RELEASE);
+    } else {
+      bb_wp_step_sent = 6;
+      bb_ring("[wds-p] t=%u keep pdp_ip0 active (modem_pdp_keep=1)\n", second);
+    }
+  } else if (bb_wp_step_sent == 6 && bb_wp_hdl != 0u) {
+    uint32_t ret_s = 0;
+    PE_parse_boot_argn("loader_return_after", &ret_s, sizeof(ret_s));
+    if (ret_s > 40u && second >= (ret_s - 25u)) {
+      bb_wp_step_sent = 5;
+      __atomic_store_n(&bb_wds_cmd, 5u, __ATOMIC_RELEASE);
+      bb_ring("[wds-p] t=%u pre-shutdown WDS 0x21 stop (ret=%u)\n", second, ret_s);
+    }
+  }
   if (second >= 100u) {
     bb_ring("[wds-p] t=%u step=%d rx=%u ind=%u b=e%x f=e%x s=e%x h=%x rsn=%d vt=%d vc=%d gs=e%x st=e%x\n",
             second, bb_wp_step_sent, bb_wp_rx_n, bb_wp_ind_n,
@@ -1811,5 +1895,27 @@ extern "C" void coachz_baseband_report(unsigned second)
              cbh_published[c], ch->opens, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->frames_dropped, ch->count,
              ch->reads_waiting);
   }
-  IOLockUnlock(bb_lock);
+  int pub_nas = 0, p_reg = -1, p_dbm = 0, p_radio = 0, p_bars = 0;
+  uint16_t p_mcc = 0, p_mnc = 0;
+  char p_op[32];
+  p_op[0] = 0;
+  if (bb_ns_cnt > 0 && (bb_ns_reg != bb_ns_pub_reg || bb_ns_dbm != bb_ns_pub_dbm ||
+      bb_ns_sig_radio != bb_ns_pub_radio || bb_ns_bars != bb_ns_pub_bars ||
+      bb_ns_mcc != bb_ns_pub_mcc || bb_ns_mnc != bb_ns_pub_mnc ||
+      strncmp(bb_ns_op, bb_ns_pub_op, sizeof(bb_ns_pub_op)) != 0)) {
+    p_reg = bb_ns_pub_reg = bb_ns_reg;
+    p_mcc = bb_ns_pub_mcc = bb_ns_mcc;
+    p_mnc = bb_ns_pub_mnc = bb_ns_mnc;
+    p_dbm = bb_ns_pub_dbm = bb_ns_dbm;
+    p_radio = bb_ns_pub_radio = bb_ns_sig_radio ? bb_ns_sig_radio : (bb_ns_r0 > 0 ? bb_ns_r0 : 0);
+    p_bars = bb_ns_pub_bars = bb_ns_bars;
+    memcpy(p_op, bb_ns_op, sizeof(p_op));
+    p_op[sizeof(p_op) - 1] = 0;
+    memcpy(bb_ns_pub_op, p_op, sizeof(bb_ns_pub_op));
+    pub_nas = 1;
+    bb_ring("[nas-sys] t=%u reg=%d cs=%d ps=%d plmn=%u:%u radio=%d dbm=%d bars=%d\n",
+            second, p_reg, bb_ns_cs, bb_ns_ps, (unsigned)p_mcc, (unsigned)p_mnc, p_radio, p_dbm, p_bars);
+  }
+    IOLockUnlock(bb_lock);
+  if (pub_nas) hakios_mpss_set_native_nas(p_reg, p_mcc, p_mnc, p_op, p_radio, p_dbm, p_bars);
 }
