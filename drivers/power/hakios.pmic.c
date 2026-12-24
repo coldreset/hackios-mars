@@ -291,6 +291,252 @@ out:
 	return;
 }
 
+
+/* ---- powering the phone off, the way Android does it ----------------------------------------------
+ *
+ * SM8350 has a split PON block: the part the operating system sees is PON_HLOS (slave 0 0x1300), and
+ * the system-reset part is PON_PBS (slave 0 0x0800).  The PS_HOLD reset type and enable live in
+ * PON_PBS registers 0x52/0x53 for generation 3.  Linux qcom qpnp-power-on.c writes:
+ *   clear PS_HOLD_RST_CTL2 bit 7; wait 500 us; write 4 (SHUTDOWN) to low nibble of RST_CTL; set bit 7.
+ * Then Android's msm-poweroff disables the SPMI PMIC arbiter through SCM (SCM_SVC_PWR/1) and drops
+ * PS_HOLD through SCM (SCM_SVC_PWR/2).  APID table entries at core+0x900+4*apid map an APID to
+ * slave<<8|peripheral; owner bits are at cnfg+0x700+4*apid.  For arbiter v5 the per-APID RW channel
+ * starts at 0x0c600000+0x10000*apid (command 0x00, status 0x08, WDATA0 0x10), while the observer
+ * read channel is 0x0e600000+0x80*apid.
+ */
+
+#define ARB_WR_PHYS             0x0c600000UL
+#define ARB_WR_STRIDE           0x10000UL
+#define ARB_RW_CMD              0x00
+#define ARB_RW_STATUS           0x08
+#define ARB_RW_WDATA0           0x10
+#define ARB_CNFG_OWNER(n)       (0x700 + 4 * (n))
+#define ARB_WRITE_OPCODE        0u              /* PMIC_ARB_OP_EXT_WRITEL: Linux maps SPMI_CMD_EXT_WRITEL to 0 */
+#define SPMI_WRITE_TIMEOUT_US   2000
+#define PON_PBS_ID              0x008           /* slave 0, peripheral 0x08: PMK8350 PON_PBS */
+#define PON_PBS_RST_CTL         0x52
+#define PON_PBS_RST_CTL2        0x53
+#define PON_PBS_RST_EN          0x80            /* bit 7 of RST_CTL2 */
+#define PON_PBS_POFF_MASK       0x0f
+#define PON_PBS_POFF_SHUTDOWN   4
+#define SCM_SVC_PWR             0x09
+#define SCM_IO_DISABLE_ARBITER  1
+#define SCM_IO_DEASSERT_PS_HOLD 2
+#define SCM_SIP_BASE            0x02000000ULL
+#define SCM_ATOMIC_MASK         0x80000000ULL
+#define SCM64_MASK              0x40000000ULL
+
+static const char *
+pmic_obs_read_byte(vm_offset_t obsrvr, uint32_t apid, uint8_t reg, uint8_t *out)
+{
+	vm_offset_t ch = obsrvr + 0x10000UL * ARB_SYSTEM + 0x80UL * apid;
+	uint64_t start = mach_absolute_time(), now, interval;
+	uint32_t status, data;
+	uint64_t ns = (uint64_t)READ_TIMEOUT_US * NSEC_PER_USEC;
+
+	nanoseconds_to_absolutetime(ns, &interval);
+	hakios_spmi_lock();
+	wr(ch + OBSERVER_COMMAND, COMMAND_READ | (uint32_t)reg << 4 | 0);
+	do {
+		status = rd(ch + OBSERVER_STATUS);
+		now = mach_absolute_time();
+	} while (!(status & STATUS_DONE) && now - start < interval);
+	data = rd(ch + OBSERVER_DATA0);
+	hakios_spmi_unlock();
+
+	if (!(status & STATUS_DONE)) {
+		return "no answer";
+	} else if (status & STATUS_DENIED) {
+		return "denied";
+	} else if (status & STATUS_FAILURE) {
+		return "failed";
+	} else if (status & STATUS_DROPPED) {
+		return "dropped";
+	}
+	*out = (uint8_t)data;
+	return NULL;
+}
+
+static const char *
+pmic_write_byte(uint32_t apid, uint8_t reg, uint8_t value)
+{
+	vm_offset_t ch;
+	uint64_t start, now, interval;
+	uint32_t status;
+	uint64_t ns = (uint64_t)SPMI_WRITE_TIMEOUT_US * NSEC_PER_USEC;
+
+	ch = ml_io_map(ARB_WR_PHYS + ARB_WR_STRIDE * (uint64_t)apid, 0x1000);
+	if (ch == 0) {
+		return "could not map the write channel";
+	}
+	nanoseconds_to_absolutetime(ns, &interval);
+	start = mach_absolute_time();
+	hakios_spmi_lock();
+	say("pmic: write apid %u reg %#x value %#x: status before %#x\n", apid, reg, value, rd(ch + ARB_RW_STATUS));
+	wr(ch + ARB_RW_WDATA0, value);
+	wr(ch + ARB_RW_CMD, (ARB_WRITE_OPCODE << 27) | ((uint32_t)reg << 4));
+	do {
+		status = rd(ch + ARB_RW_STATUS);
+		now = mach_absolute_time();
+	} while (!(status & STATUS_DONE) && now - start < interval);
+	say("pmic: write apid %u reg %#x: final status %#x\n", apid, reg, status);
+	hakios_spmi_unlock();
+
+	if (!(status & STATUS_DONE)) {
+		return "no answer";
+	} else if (status & STATUS_DENIED) {
+		return "denied";
+	} else if (status & STATUS_FAILURE) {
+		return "failed";
+	} else if (status & STATUS_DROPPED) {
+		return "dropped";
+	}
+	return NULL;
+}
+
+/* SMC call with one 64-bit word argument (arginfo = 1, arg0 = 0); SMC64 first, SMC32 as fallback. */
+static uint64_t
+pmic_scm_call(uint32_t svc, uint32_t cmd, const char *what)
+{
+	uint64_t fnid = SCM_SIP_BASE | ((uint64_t)(svc & 0xff) << 8) | (cmd & 0xff);
+	uint64_t result = ~0ULL;
+
+	for (unsigned int i = 0; i < 2; i++) {
+		uint64_t x0 = fnid | SCM_ATOMIC_MASK | (i == 0 ? SCM64_MASK : 0);
+		register uint64_t r0 __asm__("x0") = x0;
+		register uint64_t r1 __asm__("x1") = 1;
+		register uint64_t r2 __asm__("x2") = 0;
+		register uint64_t r3 __asm__("x3") = 0;
+		register uint64_t r4 __asm__("x4") = 0;
+		register uint64_t r5 __asm__("x5") = 0;
+		register uint64_t r6 __asm__("x6") = 0;
+
+		__asm__ volatile("smc #0" : "+r" (r0), "+r" (r1), "+r" (r2), "+r" (r3), "+r" (r4), "+r" (r5), "+r" (r6)
+		    : : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		result = r0;
+		say("pmic: poweroff: SCM %s %s (x0=%#llx) returned %#llx\n", what,
+		    i == 0 ? "SMC64" : "SMC32", (unsigned long long)x0, (unsigned long long)result);
+		if (result == 0) {
+			break;
+		}
+	}
+	return result;
+}
+
+void
+hakios_pmic_poweroff(void)
+{
+	uint32_t poweroff_stage = 3;
+	vm_offset_t core, cnfg, obsrvr;
+	uint32_t version, channels, apid = 0xffffffff, fallback = 0xffffffff;
+	uint8_t r52 = 0, r53 = 0;
+	const char *problem;
+	uint64_t scm_result;
+
+	PE_parse_boot_argn("poweroff_stage", &poweroff_stage, sizeof(poweroff_stage));
+	say("pmic: poweroff: start (stage %u)\n", poweroff_stage);
+	core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
+	cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+	obsrvr = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	if (core == 0 || cnfg == 0 || obsrvr == 0) {
+		say("pmic: poweroff: could not map the arbiter\n");
+		return;
+	}
+	version = rd(core + ARB_VERSION);
+	channels = rd(core + ARB_FEATURES) & 0x7ff;
+	say("pmic: poweroff: arbiter version %#x, %u channels\n", version, channels);
+	if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
+		say("pmic: poweroff: this arbiter version is not handled\n");
+		return;
+	}
+	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
+		channels = ARB_MAX_CHANNELS;
+	}
+	for (uint32_t n = 0; n < channels; n++) {
+		uint32_t map = rd(core + ARB_CHANNEL(n));
+		uint32_t owner;
+
+		if (map == 0 || ((map >> 8) & 0xfff) != PON_PBS_ID) {
+			continue;
+		}
+		owner = rd(cnfg + ARB_CNFG_OWNER(n)) & 7;
+		say("pmic: poweroff: PON_PBS on channel %u (%#x), owner %u\n", n, map, owner);
+		if (owner == 0 && apid == 0xffffffff) {
+			apid = n;
+		} else if (fallback == 0xffffffff) {
+			fallback = n;
+		}
+	}
+	if (apid == 0xffffffff) {
+		apid = fallback;
+	}
+	if (apid == 0xffffffff) {
+		say("pmic: poweroff: no channel for PON_PBS\n");
+		return;
+	}
+	say("pmic: poweroff: using PON_PBS channel %u\n", apid);
+
+	problem = pmic_obs_read_byte(obsrvr, apid, PON_PBS_RST_CTL, &r52);
+	say("pmic: poweroff: RST_CTL read: %s, value %#x\n", problem ? problem : "ok", r52);
+	if (problem != NULL) {
+		return;
+	}
+	problem = pmic_obs_read_byte(obsrvr, apid, PON_PBS_RST_CTL2, &r53);
+	say("pmic: poweroff: RST_CTL2 read: %s, value %#x\n", problem ? problem : "ok", r53);
+	if (problem != NULL) {
+		return;
+	}
+
+	problem = pmic_write_byte(apid, PON_PBS_RST_CTL2, r53 & ~PON_PBS_RST_EN);
+	say("pmic: poweroff: clear reset enable: %s\n", problem ? problem : "ok");
+	if (problem != NULL) {
+		return;
+	}
+	delay_for_interval(500, NSEC_PER_USEC);
+	problem = pmic_write_byte(apid, PON_PBS_RST_CTL, (r52 & ~PON_PBS_POFF_MASK) | PON_PBS_POFF_SHUTDOWN);
+	say("pmic: poweroff: set type SHUTDOWN: %s\n", problem ? problem : "ok");
+	if (problem != NULL) {
+		return;
+	}
+	problem = pmic_write_byte(apid, PON_PBS_RST_CTL2, (r53 & ~PON_PBS_RST_EN) | PON_PBS_RST_EN);
+	say("pmic: poweroff: set reset enable: %s\n", problem ? problem : "ok");
+	if (problem != NULL) {
+		return;
+	}
+	delay_for_interval(1000, NSEC_PER_USEC);
+	{
+		uint8_t spare0 = 0, spare1 = 0;
+		const char *s0 = pmic_obs_read_byte(obsrvr, apid, 0x8F, &spare0);
+		say("pmic: poweroff: write test read spare: %s, value %#x\n", s0 ? s0 : "ok", spare0);
+		if (s0 == NULL) {
+			const char *sw = pmic_write_byte(apid, 0x8F, spare0 ^ 0x5A);
+			say("pmic: poweroff: write test write spare: %s\n", sw ? sw : "ok");
+			delay_for_interval(2000, NSEC_PER_USEC);
+			const char *s1 = pmic_obs_read_byte(obsrvr, apid, 0x8F, &spare1);
+			say("pmic: poweroff: write test read spare back: %s, value %#x\n", s1 ? s1 : "ok", spare1);
+			(void)pmic_write_byte(apid, 0x8F, spare0);
+		}
+	}
+	problem = pmic_obs_read_byte(obsrvr, apid, PON_PBS_RST_CTL, &r52);
+	say("pmic: poweroff: RST_CTL now: %s, value %#x\n", problem ? problem : "ok", r52);
+	problem = pmic_obs_read_byte(obsrvr, apid, PON_PBS_RST_CTL2, &r53);
+	say("pmic: poweroff: RST_CTL2 now: %s, value %#x\n", problem ? problem : "ok", r53);
+	if (poweroff_stage == 1) {
+		say("pmic: poweroff: stage 1 stops before SCM\n");
+		return;
+	}
+
+	scm_result = pmic_scm_call(SCM_SVC_PWR, SCM_IO_DISABLE_ARBITER, "disable PMIC arbiter");
+	say("pmic: poweroff: disable arbiter result %#llx\n", (unsigned long long)scm_result);
+	if (poweroff_stage == 2) {
+		say("pmic: poweroff: stage 2 stops before deassert\n");
+		return;
+	}
+	scm_result = pmic_scm_call(SCM_SVC_PWR, SCM_IO_DEASSERT_PS_HOLD, "deassert PS_HOLD");
+	say("pmic: poweroff: deassert result %#llx\n", (unsigned long long)scm_result);
+	say("pmic: poweroff: done (still alive)\n");
+}
+
 __startup_func
 static void
 pmic_init(void)

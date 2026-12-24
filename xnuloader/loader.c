@@ -13,6 +13,7 @@
 #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
 
 static void usb_restart_after_kernel(void);
+static void power_off(void);
 
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
@@ -179,6 +180,10 @@ static void splash_ring_restart(uint64_t total);
 static void splash_ring_show(uint64_t got, uint64_t total);
 static int splash_choice;   /* which menu item is lit */
 static void splash_redraw(void);
+static uint64_t splash_last_input;   /* CNTVCT of the last key or host command: a still screen is put out after a while */
+static int splash_blanked;          /* the panel is dark and waiting for a key or a host command */
+static void splash_wake(void);
+static void splash_idle(uint64_t now);
 static efi_text_output *real_con_out;   /* the console, parked while the boot screen owns the display */
 /*
  * And while the kernel runs, whatever started the loader: under HakiOS's U-Boot (the menu of an installed HakiOS) there
@@ -1826,9 +1831,10 @@ ufs_survey(void)
  * whatever userdata the phone has, with a GUID of its own (BLOCK_DARWIN_FIRST/LAST and _UNIQ were
  * the first phone's, and no write was ever served on another); they are printed instead.
  */
-#define BLOCK_WRITE_FIRST  2042368ULL                  /* darwin's blocks of 4096: past both cryptexes */
+#define BLOCK_WRITE_FIRST  2355200ULL                  /* darwin's blocks of 4096: past root (2105968) and the cryptexes (..2354933) */
 #define BLOCK_DARWIN_MIN   5242875ULL                  /* blocks of 4096: the first phone's darwin, the layout's */
 #define BLOCK_DARWIN_TYPE  { 0x7c3457ef, 0x0000, 0x11aa, { 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac } }
+#define BLOCK_DARWIN_LINUX_TYPE  { 0x0fc63daf, 0x8483, 0x4772, { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 } }
 
 /*
  * The partitions first, then the logical units they are on (BLOCK_PART_UNIT, named unit0, unit1,
@@ -2169,6 +2175,7 @@ static int
 block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const struct loader_block_part *bp)
 {
 	static const efi_guid type = BLOCK_DARWIN_TYPE;
+	static const efi_guid linux_type = BLOCK_DARWIN_LINUX_TYPE;
 	const uint8_t *u = (const uint8_t *)&info->unique_guid;
 	static const char name[] = "darwin";
 	const char *why = NULL;
@@ -2178,7 +2185,8 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 			return 0;               /* another partition: nothing to say about it */
 		}
 	}
-	if (memcmp(&info->type_guid, &type, sizeof(type)) != 0) {
+	if (memcmp(&info->type_guid, &type, sizeof(type)) != 0 &&
+	    memcmp(&info->type_guid, &linux_type, sizeof(linux_type)) != 0) {
 		why = "its type GUID is not the one it had";
 	} else if (bp->unit != 0) {
 		/* the first unit UEFI lists: this firmware's device paths say no logical unit number
@@ -3929,6 +3937,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 	write_logs(klog, klog_len);
+	if (reason == 3) {
+		print("kernel asked for power off\n");
+		set_result("power-off", klog_len, 0);
+		power_off();
+	}
 	usb_restart_after_kernel();
 	return 1;
 }
@@ -4073,6 +4086,11 @@ usb_start(void)
 #define SPMI_DENIED        0x4
 #define SPMI_DROPPED       0x8
 #define SPMI_READ          (1u << 27)           /* extended register read long: [11:4] reg, [2:0] bytes - 1 */
+#define SPMI_WRITE_OPCODE  0u               /* extended register write long: [11:4] reg, [2:0] bytes - 1 */
+#define ARB_WRITER_PHYS    0x0c600000ULL    /* the write channels of this system */
+#define ARB_WRITER_CMD     0x00
+#define ARB_WRITER_STATUS  0x08
+#define ARB_WRITER_WDATA0  0x10
 #define SPMI_TIMEOUT_US    2000                 /* a read takes some tens of microseconds */
 
 #define PON_ID             0x013            /* slave << 8 | peripheral: the PMK8350's power-on block */
@@ -4145,6 +4163,35 @@ spmi_read(unsigned channel, uint8_t reg, uint8_t *bytes, uint32_t count)
 	return NULL;
 }
 
+/* Write one register of the peripheral on `channel` through this system's write row. */
+static const char *
+spmi_write(unsigned channel, uint8_t reg, uint8_t value)
+{
+	uint64_t at = ARB_WRITER_PHYS + 0x10000ULL * channel;
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
+	uint32_t status;
+
+	arb_wr(at + ARB_WRITER_WDATA0, value);
+	arb_wr(at + ARB_WRITER_CMD, (SPMI_WRITE_OPCODE << 27) | ((uint32_t)reg << 4));
+	do {
+		status = arb_rd(at + ARB_WRITER_STATUS);
+	} while ((status & SPMI_DONE) == 0 &&
+	    (READ_SYSREG(CNTVCT_EL0) - began) * 1000000ULL < (uint64_t)SPMI_TIMEOUT_US * freq);
+	if ((status & SPMI_DONE) == 0) {
+		return "no answer from the arbiter";
+	}
+	if (status & SPMI_DENIED) {
+		return "the arbiter refuses";
+	}
+	if (status & SPMI_FAILURE) {
+		return "the transfer failed";
+	}
+	if (status & SPMI_DROPPED) {
+		return "the transfer was dropped";
+	}
+	return NULL;
+}
+
 /* Which channel is that peripheral's: the first, unless one of them is ours to write through. */
 static unsigned
 arb_channel(uint16_t id, unsigned channels)
@@ -4162,6 +4209,45 @@ arb_channel(uint16_t id, unsigned channels)
 		}
 	}
 	return found;
+}
+
+/*
+ * Switch the phone off. PON_PBS must first make PS_HOLD mean shutdown; then UEFI
+ * ResetSystem(EfiResetShutdown) releases PS_HOLD. On Mars PON_PBS is peripheral 8.
+ */
+static void
+power_off(void)
+{
+	if (PLAT == &platform_mars) {
+		uint32_t channels = arb_rd(ARB_CORE_PHYS + ARB_FEATURES) & 0x7ff;
+		unsigned ch = arb_channel(0x008, channels);
+		uint8_t ctl = 0, ctl2 = 0;
+		const char *problem;
+
+		if (ch == ARB_NO_CHANNEL) {
+			print("pon: no channel to PON_PBS: the reset type stays as it was\n");
+		} else if ((problem = spmi_read(ch, 0x52, &ctl, 1)) != NULL ||
+		    (problem = spmi_read(ch, 0x53, &ctl2, 1)) != NULL) {
+			print("pon: PON_PBS could not be read: %s\n", problem);
+		} else if ((problem = spmi_write(ch, 0x53, ctl2 & ~0x80)) != NULL) {
+			print("pon: PS_HOLD could not be disabled: %s\n", problem);
+		} else {
+			BS->stall(500);
+			ctl = (uint8_t)((ctl & ~0x0f) | 0x04);
+			if ((problem = spmi_write(ch, 0x52, ctl)) != NULL ||
+			    (problem = spmi_write(ch, 0x53, (uint8_t)((ctl2 & ~0x80) | 0x80))) != NULL) {
+				print("pon: setting the PS_HOLD reset type to shutdown failed: %s\n", problem);
+			} else {
+				print("pon: PS_HOLD now means switch off\n");
+			}
+		}
+	}
+	hc_take_back("before switching off");
+	flush_log();
+	print("reset: EfiResetShutdown\n");
+	ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
+	print("reset: EfiResetShutdown came back\n");
+	reboot();
 }
 
 static struct {
@@ -4700,13 +4786,22 @@ keys_service(void)
 	 * Not while a kernel runs: it is on another core, its own buttons driver uses the
 	 * arbiter (and the loader has no lock to share with it), and the screen is its own.
 	 */
-	if (!keys_usable || run_active || now - keys_last_look < freq / 20) {
+	if (run_active || now - keys_last_look < freq / 20) {
+		return;
+	}
+	if (!keys_usable) {
+		keys_last_look = now;
+		splash_idle(now);
 		return;
 	}
 	keys_last_look = now;
+	if (!run_active) {
+		splash_idle(now);
+	}
 	event = keys_poll();
 	if (event != KEY_NONE) {
 		print("keys: %s\n", event == KEY_UP ? "volume up" : event == KEY_DOWN ? "volume down" : "power");
+		splash_wake();
 	}
 	if (event == KEY_UP) {
 		splash_choice = (splash_choice + 2) % 3;
@@ -4835,6 +4930,9 @@ starts_with(const char *s, const char *prefix)
 static void
 fb_command(char *cmd)
 {
+	if (!run_active) {
+		splash_wake();
+	}
 	/* a kernel runs on another core, with a live block or without one (running_live alone is NULL without) */
 	int busy = run_active;
 
@@ -6146,11 +6244,51 @@ splash_draw(int progress)
 		ST->con_out = NULL;
 	}
 	splash_present();
+	splash_blanked = 0;
+	splash_last_input = READ_SYSREG(CNTVCT_EL0);
+}
+
+/* The panel is put out after half a minute with nothing happening: a white logo on one spot, lit
+ * for hours, burns itself into an OLED.  Any key, and any host command, puts the boot screen back. */
+static void
+splash_idle(uint64_t now)
+{
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+
+	if (splash_blanked || SCREEN.base == 0 || SCREEN.width < 200 || ST->con_out != NULL) {
+		return;
+	}
+	if (splash_last_input == 0) {
+		splash_last_input = now;
+		return;
+	}
+	if (now - splash_last_input < 30 * freq) {
+		return;
+	}
+	splash_fill(0xff000000u);
+	splash_present();
+	splash_blanked = 1;
+}
+
+static void
+splash_wake(void)
+{
+	if (run_active) {
+		return;
+	}
+	splash_last_input = READ_SYSREG(CNTVCT_EL0);
+	if (splash_blanked) {
+		splash_blanked = 0;
+		splash_redraw();
+	}
 }
 
 static void
 splash_redraw(void)
 {
+	if (splash_blanked) {
+		return;
+	}
 	if (ST->con_out == NULL && real_con_out != NULL) {
 		ST->con_out = real_con_out;   /* splash_draw parks it again */
 	}
@@ -6245,6 +6383,10 @@ efi_main(efi_handle image, efi_system_table *st)
 		const char *klog = (const char *)loader_ctx[CTX_LOG_PA];
 		uint64_t klog_len = loader_ctx[CTX_LOG_LEN];
 		uint64_t reason = loader_ctx[CTX_REASON];
+		if (reason == 3) {
+			print("\n== KERNEL ASKED TO POWER OFF ==\n");
+			power_off();
+		}
 		print("\n== KERNEL CAME BACK (reason %d): %d bytes of log ==\n", reason, klog_len);
 		if (klog != NULL && klog_len > 0 && klog_len <= (1u << 20)) {
 			for (uint64_t i = 0; i < klog_len; i++) {

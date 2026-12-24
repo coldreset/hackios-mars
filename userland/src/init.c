@@ -1760,6 +1760,9 @@ main(int argc, char **argv, char **envp)
 				 * every daemon that came up after launchd aborted (backboardd first of them).
 				 */
 				mount_writable();
+				/* On a storage boot this is the only path to launchd: load the saved
+				 * /private/var before the daemons start, exactly as the RAM-root path does. */
+				restore_var();
 				/*
 				 * The volume is the root now, so this image's /etc/rc is not at /etc/rc any more
 				 * (that is the volume's, and Apple has none): hand process 1 over here instead.

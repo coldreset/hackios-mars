@@ -1,24 +1,24 @@
 /*
  * The buttons of the POCO X5 Pro (redwood) -- power, volume up, volume down -- as a source of
- * button records for /dev/hakios-touch (sys/hakios.input.h). Only with boot-arg buttons=1:
- * every address below belongs to this phone.
+ * button records for /dev/hakios-touch (sys/hakios.input.h). On with the touch screen, or with
+ * boot-arg buttons=1; buttons=0 turns them off. Every address below belongs to this phone.
  *
  * None of the three is a pin of the SoC. They are inputs of two of the power management chips:
  *   power        KPDPWR_N of the power-on block ("PON") of the PMK8350
  *   volume down  RESIN_N of the same block
- *   volume up    GPIO6 of the PM7325, pulled up; the key pulls it low
+ *   volume up    GPIO6 of the PM8350 (Mars), pulled up; the key pulls it low
  * Both chips sit on the SPMI bus (slaves 0 and 1), and the way to that bus is the SoC's "PMIC
  * arbiter": it owns the bus and gives each of the systems on the chip (this one, the modem, the
  * always-on processor, TrustZone...) a set of registers per PMIC peripheral -- a "channel" -- to
  * ask for a transfer with. Reads go through the "observer" channels, which every system has for
  * every peripheral, whoever owns it.
  *
- * THIS DRIVER ONLY READS. Nothing is written to either chip, neither a register of a PMIC nor
- * the configuration of the pin: the PMICs make the phone's supplies, and a wrong write there
- * can switch one off. The firmware reads the same keys itself (volume down and volume up choose
- * between fastboot and recovery) and has left both inputs as they are needed; the driver checks
- * that before it believes them, and where it finds something else it says so and leaves that
- * key alone. The only thing written is the command word that asks the arbiter for a read.
+ * The driver reads the two PMICs. It writes one PMIC register only: when the volume-up pin
+ * (PM8350 GPIO6) is an enabled input without a pull-up, it sets the pin's pull control to the
+ * 30 uA pull-up and reads the configuration and level back before believing the key. It does
+ * not touch supplies or any other PMIC setting. The firmware reads the same keys itself
+ * (volume down and volume up choose between fastboot and recovery). The other writes are
+ * command words that ask the arbiter for a read or for this one pin configuration write.
  *
  * What a press is: the PON's "real time status" has a bit per key, set while the key is held
  * (after the block's own debouncing); the GPIO's has the level of the pin. A thread reads the
@@ -100,6 +100,8 @@ wr(vm_offset_t address, uint32_t value)
 #define ARB_CNFG_SIZE           0x1000UL
 #define ARB_OBSERVER_PHYS       0x0e600000UL    /* "obsrvr": 0x10000 per system, 0x80 per channel in it */
 #define ARB_OBSERVER_SIZE       0x10000UL       /* ours is the first */
+#define ARB_WRITER_PHYS         0x0c600000UL    /* the write channels of this system, 0x10000 per channel */
+#define ARB_WRITER_SIZE         0x10000UL
 #define ARB_SYSTEM              0               /* who we are to the arbiter: the device tree's "qcom,ee" */
 
 #define ARB_VERSION             0x000
@@ -121,8 +123,11 @@ wr(vm_offset_t address, uint32_t value)
 #define STATUS_DROPPED          0x8
 #define COMMAND_READ            (1u << 27)      /* "extended register read long"; [11:4] register, [2:0] bytes - 1 */
 #define READ_TIMEOUT_US         2000            /* a read takes some tens of microseconds */
+#define WRITER_COMMAND          0x00            /* the write row of a channel: command, status, data */
+#define WRITER_STATUS           0x08
+#define WRITER_DATA0            0x10
 
-static vm_offset_t arb_core, arb_cnfg, arb_observer;
+static vm_offset_t arb_core, arb_cnfg, arb_observer, arb_writer;
 
 /* one transfer at a time through the arbiter: hakios_spmi_lock() (drivers/core/hakios.platform.c) */
 
@@ -133,7 +138,7 @@ struct peripheral {
 	bool            found;
 };
 static struct peripheral pon = { .name = "the PMK8350's power-on block", .id = 0x013 };          /* registers 0x1300 of slave 0 */
-static struct peripheral pin = { .name = "GPIO6 of the PM7325", .id = 0x18d };                   /* registers 0x8d00 of slave 1 */
+static struct peripheral pin = { .name = "GPIO6 of the PM8350", .id = 0x18d };                   /* Mars: gpio_keys says pm8350_gpios 6; 1-based index 5 -> absolute 0x8d00, peripheral 0x8d of slave 1 */
 
 /* How the reads have gone: said once a minute. */
 static struct {
@@ -187,6 +192,46 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
 		bus.failed++;
 	}
 	return problem;
+}
+
+/*
+ * Write one register of a peripheral through this system's write row. One byte is enough here:
+ * the extended-write command has opcode 0 in bits 31:27, the register in bits 11:4 and the
+ * number of bytes minus one in bits 2:0.
+ */
+static const char *
+spmi_write(const struct peripheral *p, uint8_t reg, uint8_t value)
+{
+	uint64_t start, now, interval;
+	uint32_t status;
+
+	if (!p->found) {
+		return "the peripheral was not found";
+	}
+	if (arb_writer == 0) {
+		arb_writer = ml_io_map(ARB_WRITER_PHYS + 0x10000UL * p->channel, ARB_WRITER_SIZE);
+	}
+	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	start = mach_absolute_time();
+	hakios_spmi_lock();
+	wr(arb_writer + WRITER_DATA0, value);
+	wr(arb_writer + WRITER_COMMAND, (uint32_t)reg << 4);
+	do {
+		status = rd(arb_writer + WRITER_STATUS);
+		now = mach_absolute_time();
+	} while (!(status & STATUS_DONE) && now - start < interval);
+	hakios_spmi_unlock();
+
+	if (!(status & STATUS_DONE)) {
+		return "no answer from the arbiter";
+	} else if (status & STATUS_DENIED) {
+		return "the arbiter refuses";
+	} else if (status & STATUS_FAILURE) {
+		return "the transfer failed (nobody at that address?)";
+	} else if (status & STATUS_DROPPED) {
+		return "the transfer was dropped";
+	}
+	return NULL;
 }
 
 /*
@@ -411,9 +456,32 @@ pin_input(void)
 	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
 	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
 	    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+	if (mode == 0 && (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) && pull >= 4) {
+		printf("buttons: volume up's pin has no pull-up: setting %s register 0x%02x to pull-up 30 uA\n", pin.name,
+		    GPIO_REG_PULL);
+		problem = spmi_write(&pin, GPIO_REG_PULL, 0);
+		if (problem != NULL) {
+			printf("buttons: volume up's pin: the pull-up could not be set: %s; volume up is left alone\n", problem);
+			return;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+		problem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
+		if (problem == NULL) {
+			problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+		}
+		if (problem != NULL) {
+			printf("buttons: volume up's pin: %s\n", problem);
+			return;
+		}
+		mode = c[0] & 3;
+		pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+		printf("buttons: volume up's pin after setting the pull-up: mode %u, pull %u (%s), %s; level %s\n", mode, pull,
+		    pull < 4 ? "up" : pull == 4 ? "down" : "none",
+		    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED",
+		    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+	}
 	if (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
-		printf("buttons: volume up's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
-		    "which this driver does not do: volume up is left alone\n");
+		printf("buttons: volume up's pin is not an enabled input with a pull-up: volume up is left alone\n");
 		return;
 	}
 	volume_up.usable = true;

@@ -116,6 +116,18 @@ DARWIN_JOBS=${JOBS-"
 	com.apple.nanoregistryd com.apple.nanoregistrylaunchd
 	com.apple.SpringBoard
 "}
+# Camera.app needs these services when the long REST list is not loaded.
+DARWIN_JOBS="$DARWIN_JOBS com.apple.tccd com.apple.assetsd com.apple.assetsd.nebulad com.apple.applecamerad"
+# Network stack when the long REST list is not loaded (DHCP/DNS/NE/TLS).
+NET_JOBS="com.apple.configd com.apple.mDNSResponder com.apple.nehelper-embedded com.apple.neagent-ios com.apple.nesessionmanager com.apple.securityd com.apple.trustd"
+for _j in $NET_JOBS; do
+    case " $DARWIN_JOBS " in *" $_j "*) ;; *) DARWIN_JOBS="$DARWIN_JOBS $_j" ;; esac
+done
+# Clock daemon for Settings Date & Time and NTP.
+TIME_JOBS="com.apple.timed"
+for _j in $TIME_JOBS; do
+    case " $DARWIN_JOBS " in *" $_j "*) ;; *) DARWIN_JOBS="$DARWIN_JOBS $_j" ;; esac
+done
 # Darwin's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
 # drivers/wifi/hakios.apple80211.c. With the radio (wifi=1) Settings then shows Wi-Fi on, the network joined and the
 # networks the radio hears. NOT FINISHED: a network cannot be joined from Settings yet.
@@ -661,6 +673,9 @@ if [ -n "$ADSP" ] && [ -f ../fw-audio/adsp.mdt ]; then
 	mkdir -p root/fw
 	install -m 0644 ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] root/fw/
 fi
+for f in ../fw-audio/cs35l41-dsp1-spk-prot*.wmfw ../fw-audio/cs35l41-dsp1-spk-prot*.bin; do
+	[ -f "$f" ] && install -m 0644 "$f" root/fw/
+done
 # Firmware that is not there is otherwise silent at build time and speaks only much later, deep in a
 # device log -- "adreno: THE GPU IS NOT STARTED: the small image has no fw/a660_gmu.bin" cost a phone
 # slot on 19 October 2026. It is the vendor's and never in the repository, so a copy made with bare
@@ -741,6 +756,9 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_arm64 ]; then
 		mkdir -p flashboot/fw
 		cp ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] flashboot/fw/
 	fi
+	for f in ../fw-audio/cs35l41-dsp1-spk-prot*.wmfw ../fw-audio/cs35l41-dsp1-spk-prot*.bin; do
+		[ -f "$f" ] && cp "$f" flashboot/fw/
+	done
 	if [ -f ../fw-audio/aw882xx_acf.bin ]; then
 		mkdir -p flashboot/fw
 		cp ../fw-audio/aw882xx_acf.bin flashboot/fw/
