@@ -261,6 +261,7 @@ static uint32_t bb_wp_ind_n;
 
 
 #define BB_NAS_PROBE_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 2u)
+static int bb_early_lte_sent = 0;
 static volatile uint32_t bb_nas_cmd; /* 1=get1, 2=set(0x001c,dur=0), 3=get2, 4=set(0x0010,dur=0), 5=get3 */
 static int bb_np_step_sent;
 static int bb_np_rx_n;
@@ -1436,6 +1437,15 @@ extern "C" void coachz_baseband_new_server(uint32_t service, uint32_t version_in
   bb_init();
   IOLockLock(bb_lock);
   cbq_server_new(&bb_qmux, service, version_instance, node, port);
+  if (service == 3u && !bb_early_lte_sent) {
+    uint32_t lte_only = 0;
+    PE_parse_boot_argn("modem_nas_lte_only", &lte_only, sizeof(lte_only));
+    if (lte_only != 0) {
+      bb_early_lte_sent = 1;
+      __atomic_store_n(&bb_nas_cmd, 4u, __ATOMIC_RELEASE);
+      bb_ring("[nas-p] early LTE-only mode_pref=0x10 (temporary) queued on NAS server up\n");
+    }
+  }
   IOLockUnlock(bb_lock);
 }
 
@@ -1724,7 +1734,7 @@ extern "C" void coachz_baseband_report(unsigned second)
           bb_dp_s0a_e, bb_dp_g2_m, bb_dp_s1_e, bb_dp_s0b_e, bb_dp_g3_m, bb_dp_gf_m);
   if (second == 10u && bb_np_step_sent == 0) { bb_np_step_sent = 1; __atomic_store_n(&bb_nas_cmd, 1u, __ATOMIC_RELEASE); }
   else if (second == 20u && bb_np_step_sent == 1) {
-    if (bb_ns_reg == 1 && bb_ns_r0 == 8) {
+    if (bb_early_lte_sent || (bb_ns_reg == 1 && bb_ns_r0 == 8)) {
       bb_np_step_sent = 2;
       bb_ring("[nas-p] t=%u skip ncmd=2 0x1c (already LTE reg=1 r0=8)\n", second);
     } else {

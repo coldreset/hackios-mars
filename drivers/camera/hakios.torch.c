@@ -397,7 +397,7 @@ find_channel(struct peripheral *p, uint32_t channels)
 			continue;
 		}
 		owner = rd(arb_cnfg + ARB_OWNER(n)) & 7;
-		say("torch: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
+		note("channel %u is %s (%#x); written by system %u%s", n, p->name, map, owner,
 		    owner == ARB_SYSTEM ? ", which is us" : "");
 		if (!p->found || owner == ARB_SYSTEM) {
 			p->found = true;
@@ -406,7 +406,7 @@ find_channel(struct peripheral *p, uint32_t channels)
 		}
 	}
 	if (!p->found) {
-		say("torch: no channel of the arbiter is %s\n", p->name);
+		note("no channel of the arbiter is %s", p->name);
 	}
 }
 
@@ -428,7 +428,7 @@ show_registers(void)
 				n += snprintf(line + n, sizeof(line) - (size_t)n, " %02x", r[j]);
 			}
 		}
-		say("%s\n", line);
+		note("%s", line + 7);
 	}
 }
 
@@ -656,7 +656,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t version, channels;
 	uint8_t id[2] = { 0, 0 }, revision = 0, alarm_status = 0;
 
-	say("torch: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the light on once" :
+	note("level %u: %s", level, level == 1 ? "a look, reading only" : level == 2 ? "the light on once" :
 	    "the light for Darwin");
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
@@ -664,7 +664,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	version = rd(arb_core + ARB_VERSION);
 	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
 	if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
-		say("torch: PMIC arbiter version %#x, not 5: nothing done\n", version);
+		note("PMIC arbiter version %#x, not 5: nothing done", version);
 		goto out;
 	}
 	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
@@ -673,16 +673,16 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	find_channel(&flash, channels);
 	find_channel(&alarm, channels);
 	if (!flash.found || spmi_read(&flash, FLASH_TYPE, id, 2) != NULL || spmi_read(&flash, FLASH_REVISION1, &revision, 1) != NULL) {
-		say("torch: the flash module cannot be read\n");
+		note("the flash module cannot be read");
 		goto out;
 	}
-	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
+	note("the module says type %#x, subtype %#x, revision %#x%s", id[0], id[1], revision,
 	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
 	show_registers();
 	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
 		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
 
-		say("torch: the PMIC's temperature alarm (subtype %#x) says %#x: stage %u%s\n", alarm_subtype, alarm_status, stage,
+		note("the PMIC's temperature alarm (subtype %#x) says %#x: stage %u%s", alarm_subtype, alarm_status, stage,
 		    stage == 0 ? " (all is well)" : "");
 	} else {
 		alarm.found = false;
@@ -758,6 +758,14 @@ hakios_torch_quiesce(void)
 {
 	uint8_t module = 0xff, channels = 0xff, target = 0xff;
 
+	if (level == 1) {
+		leaving = true;
+		say("torch: what happened in this run (%u events, read-only):\n", noted);
+		for (unsigned i = noted > NOTES ? noted - NOTES : 0; i < noted; i++) {
+			say("torch:   %s\n", notes[i % NOTES]);
+		}
+		return;
+	}
 	if (level < 2 || flash.write == 0) {
 		return;
 	}
