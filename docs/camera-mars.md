@@ -4,7 +4,7 @@
 
 适用范围：Xiaomi 11 Pro（`mars`，SM8350）上的 Darwin / iOS 16.5 原厂相机用户态。
 
-状态：**基础拍照链路已跑通；`0bf8d8cd`（及 `9c6930cc` `drivers/map` 注册）已合入广角 AK7314 自动对焦、共享预滤 8 路并行 ISP 渲染与真实 AE/AWB/AF 状态上报，待新一轮实机复测。软件 HEVC 编码仍约 10–15 秒。**
+状态：**纯 RAM 试验（`ram-camera-jpeg-t1`）已验证：默认启用 JPEG（`CAMUserPreferenceCaptureEncodingBehavior = 1`）后，`4032×3024` 编码中位数从 10,622 ms 降至 111 ms（约 96× 提速），渲染中位数 546 ms；AK7314 广角对焦已激活并完成 2 轮 sweep（0 SMMU 报错）。纯 RAM 复测（`ram-camera-jpeg-verify-t2`）已确认 `DCIM/100APPLE/` 写入真实 JFIF `.JPG` 成片（`IMG_0001.JPG` `1,073,120 B`、`IMG_0002.JPG` `1,074,975 B`）。软件 HEVC 编码仍约 10–15 秒。**
 
 本文记录当前进展及其证据边界。它不表示整机已成为日常可用的手机系统，也不表示相机的高级功能、画质或编码速度已经验收。
 
@@ -75,3 +75,18 @@
 - 所有相机 RAM 试验只影响临时启动环境；手机已恢复原厂 Android，检查为在线、系统启动完成、活动槽为 `_a`。没有持久刷写，没有把诊断库、候选偏好或测试成片写进公开发行。
 
 本次仓库更新只增加验证记录并同步 README / CHANGELOG，不发布新内核、APFS、原厂服务清单、Apple 二进制派生件、固件或测试照片。原厂相机、Photos、系统镜像及用于反汇编的系统二进制仍由使用者从自己合法持有的环境准备；仓库不提供它们。
+
+## 6. 2026-12-25 纯 RAM 验证：JPEG 兼容模式提速与 AK7314 对焦复测
+
+在不改动驱动与编码器的前提下，仅在 `userland/var/mobile/Library/Preferences/com.apple.camera.plist` 写入 `CAMUserPreferenceCaptureEncodingBehavior = 1`（`etc/var.skel` 首次启动复制，`var_store=1` 下保留用户后续修改），于纯 RAM 环境下完成了 `4032×3024` 广角 4 连拍复测（`ram-camera-jpeg-t1`，无 `ufs_write` / `var_store`，`wrapper_exit=0`、`android_restore=1`）：
+
+| 成片 | 像素渲染 `made of every pixel` | 编码 `encoded in`（JPEG） | 对照原 HEIC 软件编码 |
+|---:|---:|---:|---:|
+| 1 | 644 ms | **117 ms** | 11,525 ms |
+| 2 | 445 ms | **72 ms** | 9,729 ms |
+| 3 | 447 ms | **105 ms** | 10,073 ms |
+| 4 | 730 ms | **134 ms** | 15,446 ms |
+
+- 编码中位数由 **10,622 ms** 降至 **111 ms**（约 **96×** 提速）；像素渲染中位数 **546 ms**，两阶段合计约 **0.66 秒**。
+- `AK7314` 广角马达初始化正常（`active, the lens at 300`），两轮自动对焦 sweep 分别停在 `372`（锐度 `0.032`）和 `348`（锐度 `0.034`），`AFStatus=2` 未阻塞快门；IFE（context 8）与 DSP（context 7）SMMU 均为 0 报错。
+- 纯 RAM 文件头复核（`ram-camera-jpeg-verify-t2`，`wrapper_exit=0`、`android_restore=1`）：原厂相机 2 连拍分别耗时渲染 `679/690 ms`、编码 `124/158 ms`（AK7314 对焦位置 `348`），只读检查 `DCIM/100APPLE/` 实得 `IMG_0001.JPG`（`1,073,120 B`，头 `ffd8ffe000104a464946...`）与 `IMG_0002.JPG`（`1,074,975 B`，头 `ffd8ffe000104a464946...`），均为完整 JFIF JPEG；HEVC 编码路径本身仍约为 10–15 秒。
