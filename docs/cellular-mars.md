@@ -1497,7 +1497,7 @@ The diagnostic kernel was rebuilt at 20:30:05 +0800 (16,162,600 bytes), SHA-256
 ## 2026-12-01 20:39: CT IPv4 data passes, then the modem's IPA asserts
 
 `logs/203404-run.log` used the fallback-only spec and the diagnostic kernel. The AP side now has real
-IPv4 end-to-end evidence: 17 TCP sockets reached `ESTABLISHED` from `100.176.220.75` over `en1`
+IPv4 end-to-end evidence: 17 TCP sockets reached `ESTABLISHED` from `<carrier-ip>` over `en1`
 (CT, MCC 460 / MNC 11), with nonzero RTTs; `net: en1 so far` reports 1590 frames sent (128,024 bytes)
 and 4509 received (6,029,671 bytes). This is the first CT IPv4 success, so the match-all fallback
 hypothesis is confirmed for forwarding.
