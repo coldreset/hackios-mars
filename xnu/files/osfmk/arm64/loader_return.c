@@ -51,6 +51,8 @@ extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
 extern void hakios_bt_stop(void);
 extern void hakios_adsp_stop(void);
+extern void hakios_psci_system_off(void);
+extern void hakios_pmic_poweroff(void);
 extern void hakios_adsp_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
@@ -67,6 +69,7 @@ void loader_checkpoint(uint64_t n);
 char     loader_log[LOADER_LOG_SIZE];
 uint32_t loader_log_len;
 static bool     loader_return_entered;
+static bool     loader_power_off;   /* reason 3: the loader switches the phone off */
 
 /* One L1 table and one L2 table are enough to map a single 2 MB block. */
 static uint64_t loader_l1[512] __attribute__((aligned(4096)));
@@ -119,11 +122,7 @@ loader_log_line(const char *line)
 {
 	uint64_t daif;
 	bool locked = false;
-	/*
-	 * The launchd chatter is most of the ring -- 116 KB of a 192 KB ring when it was measured on
-	 * 18 November, the same handful of "SpringBoard cannot find sleepd/commcenter" lines repeated
-	 * hundreds of times -- and it says nothing about the run being read.
-	 */
+	/* The launchd chatter is most of the ring and says nothing about the run (18 November). */
 	static const char chatter[] = "com.apple.xpc.launchd|";
 	uint32_t i;
 
@@ -414,7 +413,15 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
-	loader_jump(0, 0);
+	loader_jump(loader_power_off ? 3 : 0, 0);
+}
+
+/* Shut down: return to the loader with reason 3, it turns PS_HOLD into shutdown. */
+void
+loader_return_power_off(void)
+{
+	loader_power_off = true;
+	loader_return();
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
@@ -456,12 +463,19 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	if (!as_panic) {
+		loader_log_puts("\n[run-end] timer: var_save begin\n");
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		loader_log_puts("[run-end] timer: var_save returned; adreno_stop begin\n");
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		loader_log_puts("[run-end] timer: adreno_stop returned; wifi_stop begin\n");
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+		loader_log_puts("[run-end] timer: wifi_stop returned; bt_stop begin\n");
 		hakios_bt_stop();              /* and the Bluetooth H4 transport */
+		loader_log_puts("[run-end] timer: bt_stop returned; adsp_stop begin\n");
 		hakios_adsp_stop();            /* and the audio DSP */
+		loader_log_puts("[run-end] timer: adsp_stop returned; mpss_stop begin\n");
 		hakios_mpss_stop();            /* and the modem */
+		loader_log_puts("[run-end] timer: mpss_stop returned\n");
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
@@ -469,6 +483,16 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 			delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
 		}
 	}
+	{
+		uint32_t psci_test = 0;
+
+		if (PE_parse_boot_argn("psci_off_test", &psci_test, sizeof(psci_test)) && psci_test) {
+			printf("hakios: testing PMIC/SCM poweroff after the run\n");
+			hakios_pmic_poweroff();
+			printf("hakios: PMIC/SCM poweroff test came back\n");
+		}
+	}
+	loader_log_puts("[run-end] timer: calling loader_return_test\n");
 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
 }
 

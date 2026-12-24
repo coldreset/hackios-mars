@@ -12,6 +12,15 @@ driver MODEM
 	file    bsd/dev/hakios.nas.c
 	file    bsd/dev/hakios.voice.c
 	file    bsd/dev/hakios.ipa.c
+	file    bsd/dev/hakios.mars_qbb_attach.c
+	file    bsd/dev/hakios.mars_qbb_board.c
+	file    bsd/dev/hakios.mars_qbb_boot_policy.c
+	file    bsd/dev/hakios.mars_qbb_data.c
+	file    bsd/dev/hakios.mars_qbb_gate.c
+	file    bsd/dev/hakios.mars_qbb_hakios_data.c
+	file    bsd/dev/hakios.mars_qbb_reference_bridge.c
+	file    bsd/dev/hakios.mars_qbb_transport.c
+	file    iokit/Kernel/hakios.mars_qbb_reference.cpp iokitcpp
 	requires QMI UFS
 	help    the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1,
 	help    the SIM and the network registration. Research; needs fw-modem/ from the phone

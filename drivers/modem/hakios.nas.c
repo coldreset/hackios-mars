@@ -13,6 +13,12 @@ le16(const uint8_t *p)
 	return (uint16_t)(p[0] | p[1] << 8);
 }
 
+static uint32_t
+le32(const uint8_t *p)
+{
+	return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24);
+}
+
 static uint8_t
 bars_for(int16_t dbm)
 {
@@ -29,15 +35,15 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	struct hakios_nas_state next;
 	uint16_t message, payload_size;
 	size_t at;
-	bool serving = false, signal = false, success = false, result_seen = false;
+	bool serving = false, signal = false, success = false, result_seen = false, systeminfo = false;
 	int16_t level = 0;
 	uint8_t radio = 0;
 
 	if (state == NULL || data == NULL || length < 7) return -1;
 	if (data[0] != 2 && data[0] != 4) return 0;
 	message = le16(data + 3);
-	if (message != 0x24 && message != 0x4f && message != 0x51) return 0;
-	if ((message == 0x4f && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
+	if (message != 0x24 && message != 0x4f && message != 0x51 && message != 0x4d) return 0;
+	if ((message == 0x4f && data[0] != 2) || (message == 0x51 && data[0] != 4) || (message == 0x4d && data[0] != 2)) return 0;
 	payload_size = le16(data + 5);
 	if ((size_t)payload_size != length - 7) return -1;
 	next = *state;
@@ -75,7 +81,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			next.registered = value[0] == 1;
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
-		} else if (message == 0x24 && (type == 0x10 || type == 0x12) && size >= 5 &&
+		} else if (message == 0x24 && type == 0x12 && size >= 5 &&
 		    size >= (size_t)5 + value[4] && next.operator_name[0] == 0) {
 			/* hakios-nasplmn: this modem's serving-system frames carry the PLMN and its name in
 			 * TLV 0x12 (MCC, MNC, the length of the name, the name), not in 0x10. */
@@ -113,6 +119,12 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 				radio = candidate_radio;
 				signal = true;
 			}
+		} else if (message == 0x4d && type == 0x29 && size >= 1) {
+			next.ims_voice_support = value[0] ? 1 : 0;
+			systeminfo = true;
+		} else if (message == 0x4d && type == 0x2a && size >= 4) {
+			next.lte_voice_domain = (int32_t)le32(value);
+			systeminfo = true;
 		}
 	}
 	if (data[0] == 2 && (!result_seen || !success)) return 0;
@@ -122,10 +134,11 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 		next.radio_interface = radio;
 		next.bars = next.registered ? bars_for(level) : 0;
 	}
-	if (!serving && !signal) return 0;
+	if (!serving && !signal && !systeminfo) return 0;
 	if (next.registered == state->registered && next.has_signal == state->has_signal && next.mcc == state->mcc && next.mnc == state->mnc &&
 	    strcmp(next.operator_name, state->operator_name) == 0 &&
-	    next.radio_interface == state->radio_interface && next.dbm == state->dbm && next.bars == state->bars) return 0;
+	    next.radio_interface == state->radio_interface && next.dbm == state->dbm && next.bars == state->bars &&
+	    next.ims_voice_support == state->ims_voice_support && next.lte_voice_domain == state->lte_voice_domain) return 0;
 	*state = next;
 	return 1;
 }
@@ -194,6 +207,8 @@ nas_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
 		client->connected = false;
 		client->state = (struct hakios_nas_state){0};
+		client->state.ims_voice_support = -1;
+		client->state.lte_voice_domain = -1;
 		if (client->changed != NULL) client->changed(client->context, &client->state);
 	}
 }
@@ -206,6 +221,8 @@ hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrt
 	if (client == NULL || transport == NULL || transport->open == NULL || transport->lookup == NULL ||
 	    transport->send == NULL || transport->close == NULL) return -1;
 	*client = (struct hakios_nas_client){0};
+	client->state.ims_voice_support = -1;
+	client->state.lte_voice_domain = -1;
 	client->transport = transport;
 	client->changed = changed;
 	client->context = context;
@@ -223,10 +240,10 @@ int
 hakios_nas_client_poll(struct hakios_nas_client *client)
 {
 	uint8_t request[7] = {0};
-	const uint16_t messages[2] = {0x24, 0x4f};
+	const uint16_t messages[3] = {0x24, 0x4f, 0x4d};
 	int error;
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < 3; i++) {
 		client->transaction++;
 		if (client->transaction == 0) client->transaction++;
 		request[1] = (uint8_t)client->transaction;

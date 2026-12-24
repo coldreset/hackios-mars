@@ -23,6 +23,9 @@
 #define VOICE_ANSWER_CALL            0x0022
 #define IMSA_GET_REGISTRATION_STATUS 0x0020
 #define IMSA_GET_SERVICES_STATUS     0x0021
+#define IMSA_INDICATION_REGISTER      0x0022
+#define IMSA_BIND                     0x0033
+#define IMS_SET_SERVICES_ENABLED     0x008f
 #define IMS_GET_SERVICES_ENABLED     0x0090
 #define IMS_BIND_SUBSCRIPTION        0x0098
 
@@ -50,11 +53,17 @@ static LCK_MTX_DECLARE(voice_lock, &voice_lock_group);
 static const struct hakios_qrtr_ops *transport;
 static struct hakios_qrtr_port *voice_port;
 static bool opened, status_enabled, control_enabled, indications_registered;
+static bool bind_all; /* poll every service after binding both IMS and IMSA */
+static bool provision_enabled; /* bind IMS, enable VoLTE/IMS services, then query status */
+static bool ims_provision_attempted, ims_provisioned;
 static uint32_t status_service, status_message;
 static bool data_ready, ims_bind_attempted, ims_bound;
+static bool imsa_bind_attempted, imsa_bound, imsa_indications_registered;
 static hakios_voice_snapshot_fn snapshot_callback;
 static uint8_t last_call_id, last_call_state;
 static bool have_call;
+static uint32_t ims_registration_state = ~0u;
+static bool quiet_logging;
 static uint64_t last_poll, last_report;
 
 static uint64_t
@@ -65,6 +74,25 @@ now_ms(void)
 	clock_get_uptime(&now);
 	absolutetime_to_nanoseconds(now, &ns);
 	return ns / NSEC_PER_MSEC;
+}
+
+/*
+ * Keep periodic QMI chatter quiet, but preserve the complete call-state and
+ * call-control packets.  The abbreviated TLV trace above intentionally shows
+ * only the first few bytes; release causes live later in the call record.
+ * Limit each packet so a noisy modem cannot monopolise the serial console.
+ */
+static void
+voice_trace_call_message(const char *name, uint16_t message_id, const uint8_t *message, size_t length)
+{
+	size_t shown = length < 320 ? length : 320;
+
+	printf("mpss: voice: call trace %s type=%u id=%#x len=%zu hex=", name, message[0], message_id, length);
+	for (size_t n = 0; n < shown; n++)
+		printf("%02x", message[n]);
+	if (shown != length)
+		printf("...truncated");
+	printf("\n");
 }
 
 static struct voice_client *
@@ -100,6 +128,8 @@ voice_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 	uint16_t size, message_id, transaction;
 	const uint8_t *value;
 	uint32_t result = ~0u, error = ~0u;
+	uint32_t imsa_reg_status = ~0u, imsa_reg_tech = ~0u, imsa_voice_status = ~0u, imsa_sms_status = ~0u;
+	uint16_t imsa_reg_error = 0;
 	size_t at = 7, end;
 	unsigned shown = 0;
 
@@ -124,6 +154,12 @@ voice_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 	if (size > length - 7) {
 		size = (uint16_t)(length - 7);
 	}
+	if ((message[0] == 2 && client->service == QMI_VOICE_SERVICE &&
+	    (message_id == VOICE_DIAL_CALL || message_id == VOICE_END_CALL)) ||
+	    (message[0] == 4 && client->service == QMI_VOICE_SERVICE &&
+	    message_id == VOICE_ALL_CALL_STATUS)) {
+		voice_trace_call_message(name, message_id, message, length);
+	}
 	end = 7 + (size_t)size;
 	while (at + 3 <= end) {
 		uint8_t type = message[at];
@@ -137,6 +173,20 @@ voice_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 			result = (uint32_t)(value[0] | value[1] << 8);
 			error = (uint32_t)(value[2] | value[3] << 8);
 		}
+		if (message[0] == 2 && client->service == QMI_IMSA_SERVICE && message_id == IMSA_GET_REGISTRATION_STATUS) {
+			if (type == 0x11 && bytes >= 2)
+				imsa_reg_error = (uint16_t)(value[0] | value[1] << 8);
+			if (type == 0x12 && bytes >= 4)
+				imsa_reg_status = (uint32_t)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+			if (type == 0x14 && bytes >= 4)
+				imsa_reg_tech = (uint32_t)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+		}
+		if (message[0] == 2 && client->service == QMI_IMSA_SERVICE && message_id == IMSA_GET_SERVICES_STATUS) {
+			if (type == 0x10 && bytes >= 4)
+				imsa_sms_status = (uint32_t)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+			if (type == 0x11 && bytes >= 4)
+				imsa_voice_status = (uint32_t)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+		}
 		if (message[0] == 4 && message_id == VOICE_ALL_CALL_STATUS && type == 1 && bytes >= 8 && value[0] != 0) {
 			uint8_t id = value[1], call_state = value[2];
 
@@ -147,7 +197,7 @@ voice_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 			lck_mtx_unlock(&voice_lock);
 			printf("mpss: voice: call indication id=%u state=%u\n", id, call_state);
 		}
-		if (shown++ < 8) {
+		if (shown++ < 8 && !quiet_logging) {
 			unsigned hex = bytes < 8 ? bytes : 8;
 
 			printf("mpss: voice: %s %#x: TLV %#x[%u] =", name, message_id, type, bytes);
@@ -161,11 +211,50 @@ voice_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 	if (message[0] == 2 && message_id == IMS_BIND_SUBSCRIPTION && client->service == QMI_IMS_SERVICE) {
 		lck_mtx_lock(&voice_lock);
 		ims_bound = result == 0 && error == 0;
+		if (!ims_bound) {
+			ims_provision_attempted = ims_provisioned = false;
+		}
 		lck_mtx_unlock(&voice_lock);
 		printf("mpss: voice: IMS Bind result=%u error=%u bound=%u\n", result, error, ims_bound);
 	}
-	printf("mpss: voice: %s %#x: result %u error %u%s\n", name, message_id, result, error,
-	    result == ~0u ? " (no result TLV)" : "");
+	if (message[0] == 2 && message_id == IMS_SET_SERVICES_ENABLED && client->service == QMI_IMS_SERVICE) {
+		lck_mtx_lock(&voice_lock);
+		ims_provisioned = result == 0 && error == 0;
+		lck_mtx_unlock(&voice_lock);
+		printf("mpss: voice: IMS Set Services Enabled result=%u error=%u provisioned=%u\n", result, error, ims_provisioned);
+	}
+	if (message[0] == 2 && client->service == QMI_IMSA_SERVICE && message_id == IMSA_BIND) {
+		lck_mtx_lock(&voice_lock);
+		imsa_bound = result == 0 && error == 0;
+		if (!imsa_bound) {
+			imsa_bind_attempted = false;
+			imsa_indications_registered = false;
+		}
+		lck_mtx_unlock(&voice_lock);
+		printf("mpss: voice: IMSA Bind result=%u error=%u bound=%u\n", result, error, imsa_bound);
+	}
+	if (message[0] == 2 && client->service == QMI_IMSA_SERVICE && message_id == IMSA_INDICATION_REGISTER) {
+		if (result != 0 || error != 0) {
+			lck_mtx_lock(&voice_lock);
+			imsa_indications_registered = false;
+			lck_mtx_unlock(&voice_lock);
+		}
+		printf("mpss: voice: IMSA Register Indications result=%u error=%u\n", result, error);
+	}
+	if (message[0] == 2 && client->service == QMI_IMSA_SERVICE && message_id == IMSA_GET_REGISTRATION_STATUS && result == 0 && error == 0) {
+		lck_mtx_lock(&voice_lock);
+		ims_registration_state = imsa_reg_status;
+		lck_mtx_unlock(&voice_lock);
+		printf("mpss: voice: IMSA registration status=%u tech=%u error-code=%u (0 none, 1 registering, 2 registered, 3 limited)\n", imsa_reg_status, imsa_reg_tech, imsa_reg_error);
+	}
+	if (message[0] == 2 && client->service == QMI_IMSA_SERVICE && message_id == IMSA_GET_SERVICES_STATUS && result == 0 && error == 0) {
+		if (!quiet_logging)
+			printf("mpss: voice: IMSA services voice=%u sms=%u (0 unavailable, 1 limited, 2 available)\n", imsa_voice_status, imsa_sms_status);
+	}
+	if (!quiet_logging || message[0] != 2 || result != 0 || error != 0) {
+		printf("mpss: voice: %s %#x: result %u error %u%s\n", name, message_id, result, error,
+		    result == ~0u ? " (no result TLV)" : "");
+	}
 }
 
 static void
@@ -185,10 +274,12 @@ voice_server(__unused void *context, bool arrived, uint32_t service, __unused ui
 		}
 		if (client->service == QMI_IMSA_SERVICE) {
 			client->status_sent = false;
+			imsa_bind_attempted = imsa_bound = imsa_indications_registered = false;
 		}
 		if (client->service == QMI_IMS_SERVICE) {
 			client->status_sent = false;
 			ims_bind_attempted = ims_bound = false;
+			ims_provision_attempted = ims_provisioned = false;
 		}
 		if (arrived) {
 			client->node = node;
@@ -285,6 +376,17 @@ voice_control_send(uint16_t message_id, const uint8_t *tlv, size_t tlv_length)
 	return voice_send(client, message_id, tlv, tlv_length);
 }
 
+bool
+hakios_voice_ims_registered(void)
+{
+	uint32_t state;
+
+	lck_mtx_lock(&voice_lock);
+	state = opened ? ims_registration_state : ~0u;
+	lck_mtx_unlock(&voice_lock);
+	return state == 2;
+}
+
 int
 hakios_voice_dial(const char *number)
 {
@@ -363,7 +465,8 @@ voice_bind_ims(void)
 		lck_mtx_unlock(&voice_lock);
 		return 0;
 	}
-	snapshot = snapshot_callback;
+	/* The snapshot callback arms an IPA crash latch; only use it for explicit one-shot diagnostics. */
+	snapshot = (bind_all && status_message == 0) ? NULL : snapshot_callback;
 	lck_mtx_unlock(&voice_lock);
 	if (snapshot != NULL) {
 		snapshot("before IMS Bind");
@@ -372,6 +475,93 @@ voice_bind_ims(void)
 	if (error == 0) {
 		lck_mtx_lock(&voice_lock);
 		ims_bind_attempted = true;
+		lck_mtx_unlock(&voice_lock);
+	}
+	return error;
+}
+
+static int
+voice_provision_ims(void)
+{
+	static const uint8_t tlvs[] = {
+		/* 0x10: 1 value byte(s) */ 0x10, 0x01, 0x00, 0x01,
+		/* 0x11: 1 value byte(s) */ 0x11, 0x01, 0x00, 0x01,
+		/* 0x12: 1 value byte(s) */ 0x12, 0x01, 0x00, 0x01,
+		/* 0x13: 8 value byte(s) */ 0x13, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		/* 0x14: 1 value byte(s) */ 0x14, 0x01, 0x00, 0x00,
+		/* 0x18: 1 value byte(s) */ 0x18, 0x01, 0x00, 0x01,
+		/* 0x19: 1 value byte(s) */ 0x19, 0x01, 0x00, 0x01,
+		/* 0x1a: 1 value byte(s) */ 0x1a, 0x01, 0x00, 0x01,
+		/* 0x1c: 1 value byte(s) */ 0x1c, 0x01, 0x00, 0x01,
+		/* 0x1e: 1 value byte(s) */ 0x1e, 0x01, 0x00, 0x01,
+		/* 0x1f: 1 value byte(s) */ 0x1f, 0x01, 0x00, 0x00,
+		/* 0x20: 1 value byte(s) */ 0x20, 0x01, 0x00, 0x01,
+		/* 0x21: 1 value byte(s) */ 0x21, 0x01, 0x00, 0x01,
+	};
+	struct voice_client *client = voice_service(QMI_IMS_SERVICE);
+	int error;
+
+	lck_mtx_lock(&voice_lock);
+	if (!opened || !data_ready || !provision_enabled || !ims_bound || ims_provision_attempted ||
+	    client->remote_port == 0 || client->pending != 0) {
+		lck_mtx_unlock(&voice_lock);
+		return 0;
+	}
+	lck_mtx_unlock(&voice_lock);
+	error = voice_send(client, IMS_SET_SERVICES_ENABLED, tlvs, sizeof(tlvs));
+	if (error == 0) {
+		lck_mtx_lock(&voice_lock);
+		ims_provision_attempted = true;
+		lck_mtx_unlock(&voice_lock);
+		printf("mpss: voice: enabling VoLTE and IMS services after subscription bind\n");
+	}
+	return error;
+}
+
+static int
+voice_bind_imsa(void)
+{
+	static const uint8_t tlv[7] = { 0x10, 4, 0, 0, 0, 0, 0 };
+	struct voice_client *client = voice_service(QMI_IMSA_SERVICE);
+	int error;
+
+	lck_mtx_lock(&voice_lock);
+	if (!opened || !data_ready || imsa_bind_attempted ||
+	    (!bind_all && status_service != QMI_IMSA_SERVICE) ||
+	    client->remote_port == 0 || client->pending != 0) {
+		lck_mtx_unlock(&voice_lock);
+		return 0;
+	}
+	lck_mtx_unlock(&voice_lock);
+	error = voice_send(client, IMSA_BIND, tlv, sizeof(tlv));
+	if (error == 0) {
+		lck_mtx_lock(&voice_lock);
+		imsa_bind_attempted = true;
+		lck_mtx_unlock(&voice_lock);
+	}
+	return error;
+}
+
+static int
+voice_register_imsa_indications(void)
+{
+	static const uint8_t tlv[8] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1 };
+	static const uint8_t legacy_tlv[10] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1 };
+	struct voice_client *client = voice_service(QMI_IMSA_SERVICE);
+	int error;
+
+	lck_mtx_lock(&voice_lock);
+	if (!opened || !data_ready || !imsa_bound || imsa_indications_registered ||
+	    client->remote_port == 0 || client->pending != 0) {
+		lck_mtx_unlock(&voice_lock);
+		return 0;
+	}
+	lck_mtx_unlock(&voice_lock);
+	error = voice_send(client, IMSA_INDICATION_REGISTER,
+	    bind_all ? tlv : legacy_tlv, bind_all ? sizeof(tlv) : sizeof(legacy_tlv));
+	if (error == 0) {
+		lck_mtx_lock(&voice_lock);
+		imsa_indications_registered = true;
 		lck_mtx_unlock(&voice_lock);
 	}
 	return error;
@@ -410,8 +600,10 @@ hakios_voice_data_ready(bool ready)
 	lck_mtx_lock(&voice_lock);
 	data_ready = ready;
 	if (!ready) {
+		ims_registration_state = ~0u;
 		controller.clients[1].status_sent = false;
 		ims_bind_attempted = ims_bound = false;
+		imsa_bind_attempted = imsa_bound = imsa_indications_registered = false;
 	}
 	lck_mtx_unlock(&voice_lock);
 }
@@ -419,7 +611,7 @@ hakios_voice_data_ready(bool ready)
 void
 hakios_voice_open(const struct hakios_qrtr_ops *ops)
 {
-	bool status = false, control = false;
+	bool status = false, control = false, all = false, provision = false, quiet = false;
 	uint32_t service = 0, message = 0;
 	struct hakios_qrtr_port *port;
 
@@ -430,6 +622,9 @@ hakios_voice_open(const struct hakios_qrtr_ops *ops)
 	PE_parse_boot_argn("modem_voice_control", &control, sizeof(control));
 	PE_parse_boot_argn("modem_voice_service", &service, sizeof(service));
 	PE_parse_boot_argn("modem_voice_message", &message, sizeof(message));
+	PE_parse_boot_argn("modem_voice_bind_all", &all, sizeof(all));
+	PE_parse_boot_argn("modem_voice_provision", &provision, sizeof(provision));
+	PE_parse_boot_argn("modem_voice_quiet", &quiet, sizeof(quiet));
 	if (message != 0 && service == 0) {
 		printf("mpss: voice: modem_voice_message requires modem_voice_service; status requests disabled\n");
 		status = false;
@@ -439,9 +634,12 @@ hakios_voice_open(const struct hakios_qrtr_ops *ops)
 		lck_mtx_unlock(&voice_lock);
 		return;
 	}
+	bind_all = all;
+	provision_enabled = all && provision;
 	transport = ops;
 	status_enabled = status;
 	control_enabled = control;
+	quiet_logging = quiet;
 	status_service = service;
 	status_message = message;
 	lck_mtx_unlock(&voice_lock);
@@ -464,6 +662,9 @@ hakios_voice_open(const struct hakios_qrtr_ops *ops)
 	indications_registered = false;
 	data_ready = false;
 	ims_bind_attempted = ims_bound = false;
+	ims_provision_attempted = ims_provisioned = false;
+	imsa_bind_attempted = imsa_bound = imsa_indications_registered = false;
+	ims_registration_state = ~0u;
 	have_call = false;
 	last_poll = last_report = 0;
 	lck_mtx_unlock(&voice_lock);
@@ -523,30 +724,44 @@ hakios_voice_poll(void)
 	if (!enabled) {
 		return;
 	}
-	if (status_service == QMI_IMS_SERVICE) {
+	/* Provisioning binds IMS first and enables its services; the legacy mode is unchanged. */
+	if (provision_enabled) {
 		(void)voice_bind_ims();
-		if (status_message == IMS_BIND_SUBSCRIPTION) {
+		(void)voice_provision_ims();
+	} else if (!bind_all && status_service == QMI_IMS_SERVICE) {
+		(void)voice_bind_ims();
+		if (status_service == QMI_IMS_SERVICE && status_message == IMS_BIND_SUBSCRIPTION) {
 			return;
 		}
+	}
+	if (bind_all || status_service == QMI_IMSA_SERVICE) {
+		(void)voice_bind_imsa();
+		(void)voice_register_imsa_indications();
 	}
 	for (unsigned n = 0; n < sizeof(controller.clients) / sizeof(controller.clients[0]); n++) {
 		struct voice_client *client = &controller.clients[n];
 		const uint16_t *messages;
 		unsigned count;
 		uint16_t message_id;
-		bool send = false, ready, bound;
+		bool send = false, ready, bound, imsa_ready;
 		hakios_voice_snapshot_fn snapshot = NULL;
 
 		lck_mtx_lock(&voice_lock);
 		ready = data_ready;
 		bound = ims_bound;
+		imsa_ready = imsa_bound;
 		if (client->remote_port != 0 && (status_service == 0 || client->service == status_service) &&
 		    (status_message == 0 || !client->status_sent) &&
 		    (client->service == QMI_VOICE_SERVICE ||
-		     (ready && (client->service != QMI_IMS_SERVICE || status_service != QMI_IMS_SERVICE || bound)))) {
+		     (ready && (client->service != QMI_IMS_SERVICE || (bind_all ? bound : (status_service != QMI_IMS_SERVICE || bound))) &&
+		      (client->service != QMI_IMSA_SERVICE || (bind_all ? imsa_ready : (status_service != QMI_IMSA_SERVICE || imsa_ready)))))) {
 			if (client->pending != 0) {
 				if (now - client->sent_at >= 5000) {
 					printf("mpss: voice: %s %#x timed out\n", client->name, client->pending);
+					if (client->service == QMI_IMSA_SERVICE && client->pending == IMSA_BIND)
+						imsa_bind_attempted = false;
+					if (client->service == QMI_IMSA_SERVICE && client->pending == IMSA_INDICATION_REGISTER)
+						imsa_indications_registered = false;
 					client->pending = 0;
 					client->pending_transaction = 0;
 				} else {
@@ -605,6 +820,8 @@ hakios_voice_close(void)
 	indications_registered = false;
 	data_ready = false;
 	ims_bind_attempted = ims_bound = false;
+	ims_provision_attempted = ims_provisioned = false;
+	imsa_bind_attempted = imsa_bound = imsa_indications_registered = false;
 	have_call = false;
 	port = voice_port;
 	voice_port = NULL;

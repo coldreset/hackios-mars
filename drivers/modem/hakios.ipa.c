@@ -325,6 +325,15 @@ static struct channel *channels[] = { &modem_tx, &modem_rx, &command, &lan_rx };
 #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
 
 static bool ready, trace, command_probe, probe_only, rp_ddr;
+struct ipa_rx_snap { uint32_t len, code; uint8_t b[16]; };
+static struct ipa_rx_snap ipa_rx_snaps[4];
+static uint32_t ipa_rx_snap_n;
+static uint32_t ipa_ul_calls, ipa_ul_ok, ipa_ul_total, ipa_ul_v4, ipa_ul_v6, ipa_ul_skip, ipa_ul_def0, ipa_ul_def1;
+static uint32_t ipa_met_init_rd, ipa_met_re_rd, ipa_rx_raw_active, ipa_tx_nodeag_active;
+struct ipa_ul_snap { uint8_t fam, act, rt, hash, e2, e4, e148, ok; uint16_t id, eq; };
+static struct ipa_ul_snap ipa_ul_snaps[16];
+static uint32_t ipa_ul_snap_n;
+
 static struct dma table, zero;                  /* the tables' page (below) and a page of zeros */
 
 static inline vm_offset_t
@@ -535,13 +544,17 @@ channel_setup(struct channel *ch)
 static void
 endpoint_program(const struct channel *ch)
 {
-	uint32_t ep = ch->endpoint, value, no_aggr = 0;
+	uint32_t ep = ch->endpoint, value, no_aggr = 0, rx_raw = 0, tx_nodeag = 0;
 
 	PE_parse_boot_argn("modem_ipa_no_aggr", &no_aggr, sizeof(no_aggr));
+	PE_parse_boot_argn("modem_ipa_rx_raw", &rx_raw, sizeof(rx_raw));
+	PE_parse_boot_argn("modem_ipa_tx_no_deaggr", &tx_nodeag, sizeof(tx_nodeag));
+	if (ch == &modem_rx) ipa_rx_raw_active = rx_raw ? 1u : 0u;
+	if (ch == &modem_tx) ipa_tx_nodeag_active = tx_nodeag ? 1u : 0u;
 	ipa_wr(ENDP_INIT_CFG(ep), 0);                   /* no fragment or checksum offload */
 	ipa_wr(ENDP_INIT_NAT(ep), 0);                   /* NAT bypassed */
 	value = 0;
-	if (ch->qmap) {
+	if (ch->qmap && !(ch == &modem_rx && rx_raw)) {
 		value = 4 /* HDR_LEN */ | 1u << 6 /* HDR_OFST_METADATA_VALID, at 0 */;
 		if (!ch->to_ipa) {
 			/* where the IPA writes the mux id (byte 1) and the packet's length (bytes 2-3) of the header it makes */
@@ -550,7 +563,7 @@ endpoint_program(const struct channel *ch)
 	}
 	ipa_wr(ENDP_INIT_HDR(ep), value);
 	value = 0;
-	if (ch->qmap) {
+	if (ch->qmap && !(ch == &modem_rx && rx_raw)) {
 		value = 1 /* HDR_ENDIANNESS: big */;
 		if (!ch->to_ipa) {
 			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID (pad) */ | 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
@@ -560,9 +573,14 @@ endpoint_program(const struct channel *ch)
 	}
 	ipa_wr(ENDP_INIT_HDR_EXT(ep), value);
 	if (!ch->to_ipa) {
-		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0);   /* the metadata's low byte, big-endian */
-		if (ch->qmap) {
-			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 1);
+		bool use_qmap_hdr = ch->qmap && !(ch == &modem_rx && rx_raw);
+		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), use_qmap_hdr ? 0xff000000u : 0u);
+		if (use_qmap_hdr) {
+			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0x01000000u);
+			if (ch == &modem_rx) ipa_met_init_rd = ipa_rd(ENDP_INIT_HDR_METADATA(ep));
+		} else if (ch == &modem_rx) {
+			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0u);
+			ipa_met_init_rd = ipa_rd(ENDP_INIT_HDR_METADATA(ep));
 		}
 	} else {
 		/* the command endpoint moves its data to the LAN receive endpoint (DMA mode); the rest is basic */
@@ -571,7 +589,7 @@ endpoint_program(const struct channel *ch)
 	if (!ch->to_ipa && ch->aggregate && !no_aggr) {
 		value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 12 |
 		    (ch->close_eof ? 1u << 23 /* SW_EOF_ACTIVE */ : 0);
-	} else if (ch->to_ipa && ch->qmap) {
+	} else if (ch->to_ipa && ch->qmap && !tx_nodeag) {
 		value = 2 /* AGGR_EN: deaggregate */ | 6u << 2 /* AGGR_TYPE: QCMAP */;
 	} else {
 		value = 0;
@@ -595,7 +613,7 @@ endpoint_program(const struct channel *ch)
 		PE_parse_boot_argn("modem_ipa_no_status", &status_off, sizeof(status_off));
 		if (ch == &modem_tx && !status_off) {
 			/* Exception/QMAP status goes to the modem's WAN consumer; normal packet status is suppressed. */
-			ipa_wr(ENDP_STATUS(ep), 1 | 16u << 1 | 1u << 9);
+			ipa_wr(ENDP_STATUS(ep), 1 | 12u << 1 | 1u << 9);
 		} else {
 			ipa_wr(ENDP_STATUS(ep), 0);
 		}
@@ -823,7 +841,9 @@ tables_setup(void)
 	uint8_t *header_image = (uint8_t *)table.virt + 0x600;
 
 	bzero(header_image, 0x440);
-	header_image[0x240 + 1] = 1;                 /* AP QMAP mux 1; modem headers occupy 0..0x23f */
+	for (uint32_t mux = 1; mux <= 4; mux++) {
+		header_image[0x240 + (mux - 1u) * 4u + 1u] = (uint8_t)mux;
+	}
 	dma_sync((vm_offset_t)header_image, 0x440);
 	PE_parse_boot_argn("modem_ipa_table_limit", &table_limit, sizeof(table_limit));
 	PE_parse_boot_argn("modem_ipa_default_routes", &default_routes, sizeof(default_routes));
@@ -995,6 +1015,17 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 	}
 	dma_sync((vm_offset_t)buffer, length);
 	ch->bytes += length;
+	if (ch == &modem_rx) {
+		uint32_t si = ipa_rx_snap_n;
+		if (si < 4u) {
+			ipa_rx_snaps[si].len = length;
+			ipa_rx_snaps[si].code = e->code;
+			uint32_t cp = length < 16u ? length : 16u;
+			memcpy(ipa_rx_snaps[si].b, buffer, cp);
+			if (cp < 16u) memset(ipa_rx_snaps[si].b + cp, 0, 16u - cp);
+		}
+		ipa_rx_snap_n++;
+	}
 	if (trace) {
 		printf("ipa: %s: slot %u: %u bytes (code %u): %02x %02x %02x %02x %02x %02x %02x %02x ...\n", ch->name, slot, length, e->code,
 		    buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7]);
@@ -1258,7 +1289,7 @@ ul_rule_body(const uint8_t *e, uint8_t *out)
 		rest = out;
 		extra = NULL;
 	}
-	if (e[2]) extra = hw_put8(extra, 0);
+	if (e[2]) extra = hw_put8(extra, e[3]);
 	if (e[4]) extra = hw_put8(extra, e[5]);
 	if (e[36]) extra = hw_put8(extra, e[37]);
 	for (unsigned n = 0; n < e[72] && n < 2; n++) {
@@ -1340,9 +1371,14 @@ hakios_ipa_install_ul_rules(const uint8_t *rules, uint32_t count)
 {
 	unsigned installed[2] = { 0, 0 }, hashed[2] = { 0, 0 }, priority[2] = { 0, 0 };
 	uint32_t default_route[2] = { ~0u, ~0u };
+	uint32_t max_id[2] = { 0, 0 };
+	uint64_t batch_first[2] = { 0, 0 };
 	unsigned fallback_only = 0;
+	ipa_ul_snap_n = 0;
 
 	PE_parse_boot_argn("modem_ipa_ul_fallback", &fallback_only, sizeof(fallback_only));
+	ipa_ul_calls++;
+	ipa_ul_total = count;
 	printf("ipa: UL install requested: ready %u rules %u fallback-only %u\n", ready, count, fallback_only);
 
 	if (!ready || rules == NULL || count == 0) {
@@ -1367,17 +1403,26 @@ hakios_ipa_install_ul_rules(const uint8_t *rules, uint32_t count)
 		if (family > 1) {
 			continue;
 		}
+		uint32_t action = rule_u32(r + 154), route = rule_u32(r + 159), rid = rule_u32(r + 168);
+		uint16_t eqb = (uint16_t)(e[0] | e[1] << 8);
+		if (ipa_ul_snap_n < 16u) {
+			struct ipa_ul_snap *sn = &ipa_ul_snaps[ipa_ul_snap_n++];
+			sn->fam = (uint8_t)family; sn->act = (uint8_t)action; sn->rt = (uint8_t)route;
+			sn->hash = r[172]; sn->e2 = e[2]; sn->e4 = e[4]; sn->e148 = e[148]; sn->ok = 0;
+			sn->id = (uint16_t)rid; sn->eq = eqb;
+		}
 		printf("ipa: UL rule %u: IPv%u action %u route %u id %u hash %u eq %#x\n", n,
-		    family == 0 ? 4 : 6, rule_u32(r + 154), rule_u32(r + 159), rule_u32(r + 168), r[172],
-		    (unsigned)(e[0] | e[1] << 8));
-		if (default_route[family] == ~0u) {
-			default_route[family] = rule_u32(r + 159);
+		    family == 0 ? 4 : 6, action, route, rid, r[172], (unsigned)eqb);
+		if (rid > max_id[family]) max_id[family] = rid;
+		if (default_route[family] == ~0u && action == 0 && route < 15u) {
+			default_route[family] = route;
 		}
 		if (fallback_only) {
 			continue;
 		}
 		body = ul_rule_body(e, image + 8);
 		if (body == ~(size_t)0 || body + 8 > sizeof(image)) {
+			ipa_ul_skip++;
 			printf("ipa: UL rule %u cannot be represented in hardware form; equation:", n);
 			for (unsigned i = 0; i < 150; i++) {
 				printf(" %02x", e[i]);
@@ -1394,7 +1439,8 @@ hakios_ipa_install_ul_rules(const uint8_t *rules, uint32_t count)
 			printf("ipa: no room for UL rule %u\n", n);
 			return false;
 		}
-		if (installed[family]++ == 0) ul_rule_first[family] = address;
+		if (n < 16u && n < ipa_ul_snap_n) ipa_ul_snaps[n].ok = 1;
+		if (installed[family]++ == 0) batch_first[family] = address;
 		if (r[172]) hashed[family]++;
 	}
 	if (!fallback_only && installed[0] == 0) {
@@ -1403,8 +1449,9 @@ hakios_ipa_install_ul_rules(const uint8_t *rules, uint32_t count)
 	}
 	for (unsigned family = 0; family < 2; family++) {
 		uint8_t fallback[24] = { 0 };
+		uint32_t fb_id = (max_id[family] + 1u) & 0xffffu;
 		uint64_t header = (uint64_t)default_route[family] << 21 | (uint64_t)installed[family] << 32 |
-		    (1ull << 48) | 0x20;
+		    ((uint64_t)(fb_id ? fb_id : 1u) << 48) | 0x20;
 		uint64_t address;
 
 		if (default_route[family] == ~0u) {
@@ -1417,12 +1464,19 @@ hakios_ipa_install_ul_rules(const uint8_t *rules, uint32_t count)
 			return false;
 		}
 		if (fallback_only) {
-			ul_rule_first[family] = address;
+			batch_first[family] = address;
 		}
+	}
+	for (unsigned family = 0; family < 2; family++) {
+		if (batch_first[family] == 0) continue;
+		ul_rule_first[family] = batch_first[family];
 	}
 	if (ul_rule_first[0] != 0) sram_wr64(0x310, ul_rule_first[0]);
 	if (ul_rule_first[1] != 0) sram_wr64(0x410, ul_rule_first[1]);
 	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x1111);
+	ipa_ul_v4 = installed[0]; ipa_ul_v6 = installed[1];
+	ipa_ul_def0 = default_route[0]; ipa_ul_def1 = default_route[1];
+	ipa_ul_ok = 1;
 	printf("ipa: uplink rules installed in plain tables: IPv4 %u (%u requested hashed), IPv6 %u (%u requested hashed), fallback-only %u\n",
 	    installed[0], hashed[0], installed[1], hashed[1], fallback_only);
 	return true;
@@ -1479,12 +1533,21 @@ hakios_ipa_reassert_defaults(void)
 		return;
 	}
 	{
-		uint32_t ep = modem_rx.endpoint;
-
-		ipa_wr(ENDP_INIT_HDR(ep), 0x2800c4);
-		ipa_wr(ENDP_INIT_HDR_EXT(ep), 0xb);
-		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), 0xff000000);
-		ipa_wr(ENDP_INIT_HDR_METADATA(ep), 1);
+		uint32_t ep = modem_rx.endpoint, rx_raw = 0;
+		PE_parse_boot_argn("modem_ipa_rx_raw", &rx_raw, sizeof(rx_raw));
+		ipa_rx_raw_active = rx_raw ? 1u : 0u;
+		if (rx_raw) {
+			ipa_wr(ENDP_INIT_HDR(ep), 0u);
+			ipa_wr(ENDP_INIT_HDR_EXT(ep), 0u);
+			ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), 0u);
+			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0u);
+		} else {
+			ipa_wr(ENDP_INIT_HDR(ep), 0x2800c4u);
+			ipa_wr(ENDP_INIT_HDR_EXT(ep), 0xbu);
+			ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), 0xff000000u);
+			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0x01000000u);
+		}
+		ipa_met_re_rd = ipa_rd(ENDP_INIT_HDR_METADATA(ep));
 	}
 	sram_wr64(0x298, table.phys);
 	sram_wr64(0x398, table.phys);
@@ -1681,4 +1744,69 @@ hakios_ipa_data_setup(bool defer_tables)
 	printf("ipa: THE DATA PATH IS UP: endpoints %u (commands), %u (LAN in), %u (to the modem), %u (from the modem); %s; %s\n",
 	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, table_state, line);
 	return true;
+}
+
+
+void
+hakios_ipa_diag_ul(uint32_t out[8])
+{
+	out[0] = ipa_ul_calls; out[1] = ipa_ul_ok; out[2] = ipa_ul_total;
+	out[3] = ipa_ul_v4; out[4] = ipa_ul_v6; out[5] = ipa_ul_skip;
+	out[6] = ipa_ul_def0; out[7] = ipa_ul_def1;
+}
+
+void
+hakios_ipa_diag_rings(uint32_t out[8])
+{
+	out[0] = modem_tx.next; out[1] = modem_tx.done; out[2] = modem_tx.events;
+	out[3] = modem_rx.next; out[4] = modem_rx.done; out[5] = ipa_rx_snap_n;
+	out[6] = ready ? gsi_rd(ERROR_LOG) : 0u;
+	out[7] = ready ? gsi_rd(GSI_STATUS) : 0u;
+}
+
+int
+hakios_ipa_diag_rx_snap(uint32_t idx, uint32_t *len, uint32_t *code, uint8_t b[16])
+{
+	if (idx >= 4u || idx >= ipa_rx_snap_n) return 0;
+	*len = ipa_rx_snaps[idx].len;
+	*code = ipa_rx_snaps[idx].code;
+	memcpy(b, ipa_rx_snaps[idx].b, 16u);
+	return 1;
+}
+
+
+void
+hakios_ipa_diag_ep_cfg(uint32_t ep, uint32_t out[10])
+{
+	if (!ready || ipa_regs == 0) { memset(out, 0, 10 * sizeof(uint32_t)); return; }
+	out[0] = ipa_rd(ENDP_INIT_CFG(ep));
+	out[1] = ipa_rd(ENDP_INIT_HDR(ep));
+	out[2] = ipa_rd(ENDP_INIT_HDR_EXT(ep));
+	out[3] = ipa_rd(ENDP_INIT_HDR_METADATA_MASK(ep));
+	out[4] = ipa_rd(ENDP_INIT_HDR_METADATA(ep));
+	out[5] = ipa_rd(ENDP_INIT_MODE(ep));
+	out[6] = ipa_rd(ENDP_INIT_AGGR(ep));
+	out[7] = ipa_rd(ENDP_INIT_SEQ(ep));
+	out[8] = ipa_rd(ENDP_STATUS(ep));
+	out[9] = (uint32_t)lan_rx.packets;
+}
+
+void
+hakios_ipa_diag_sram10(uint64_t out[10])
+{
+	if (!ready) { memset(out, 0, 10 * sizeof(uint64_t)); return; }
+	if (ipa_sram == 0) ipa_sram = ml_io_map(ipa_sram_phys, 0x5000);
+	if (ipa_sram == 0) { memset(out, 0, 10 * sizeof(uint64_t)); return; }
+	out[0] = sram_rd64(0x310); out[1] = sram_rd64(0x318);
+	out[2] = sram_rd64(0x410); out[3] = sram_rd64(0x418);
+	out[4] = sram_rd64(0x508); out[5] = sram_rd64(0x510);
+	out[6] = sram_rd64(0x518); out[7] = sram_rd64(0x520);
+	out[8] = sram_rd64(0x528); out[9] = sram_rd64(0x548);
+}
+
+void
+hakios_ipa_diag_meta(uint32_t out[4])
+{
+	out[0] = ipa_rx_raw_active; out[1] = ipa_tx_nodeag_active;
+	out[2] = ipa_met_init_rd; out[3] = ipa_met_re_rd;
 }
