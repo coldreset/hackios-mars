@@ -10,9 +10,8 @@ HackiOS on a Xiaomi 11 Pro (`mars`, M2102K1AC, SM8350 "lahaina", Adreno 660,
 userland, **without flashing or repartitioning**: the system image is uploaded to
 RAM and the kernel boots from there.
 
-Repository: `/opt/hackios/hackios` (WSL Ubuntu, run as root). The host is
-Windows; helper scripts live in
-`D:\Users\Administrator\Documents\deepseek-harness\default-workspace`.
+Repository: `/opt/hackios/hackios` (WSL Ubuntu). The host is
+Windows; helper scripts live in `<local-workspace>`.
 Public mirror: `coldreset/hackios-mars`, branch `main`, pushed from the local
 `release` branch (`git push mars release:main`).
 

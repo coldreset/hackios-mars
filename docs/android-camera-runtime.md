@@ -1,6 +1,6 @@
 # Android 相机运行原理与实现（mars / SM8350 实机 trace 记录）
 
-数据来源：本机 Android 13（kernel `5.4.233-qgki-gbb70cde46897`，adb `e3035782`）在用户实际操作
+数据来源：本机 Android 13（kernel `5.4.233-qgki-gbb70cde46897`，adb `<device-serial>`）在用户实际操作
 （后置拍照 → 0.6x/1x/2x/5x 变焦 → 录像 → 切前置拍照 → 切回后关闭相机）期间的 tracefs kprobe + clk/regulator/gpio 事件。
 
 - 原始 trace：`trace_usercam.txt`（8,728,284 B，83,941 行，时间 89.52 s – 197.30 s）

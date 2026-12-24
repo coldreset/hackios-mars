@@ -1,6 +1,6 @@
 # Legal review of HakiOS (and of funding it with a token)
 
-Date: 2026-10-26. Author: an AI assistant reading the repository and public sources. **This is not
+Date: 2026-10-26. Compiled from the repository and public sources. **This is not
 legal advice and not a lawyer's opinion.** It is a risk map with evidence, meant to tell you what to
 fix first and what to ask a real lawyer. Every claim about the repository was checked against the
 files named; every claim about law or cases is linked to the source it came from. Where I could not
