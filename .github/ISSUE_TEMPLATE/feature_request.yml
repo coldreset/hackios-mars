@@ -1,0 +1,16 @@
+name: 功能建议（Feature Request）
+description: 提出新功能、驱动适配或文档改进建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 想解决什么问题 / 建议内容
+      placeholder: 请描述目标功能及日常使用场景
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 参考实现或已知限制（可选）
+      placeholder: 如涉及相关开源驱动、寄存器信息或验证条件，请在此补充

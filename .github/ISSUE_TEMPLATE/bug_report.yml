@@ -1,0 +1,51 @@
+name: 问题反馈（Bug Report）
+description: 反馈编译、RAM 启动、驱动或用户态功能异常
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先确认日志已脱敏：**不要**粘贴设备序列号、IMEI/IMSI/ICCID、手机号、Token、本地路径或 Apple/厂商二进制文件。
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交 SHA
+      placeholder: 例如 v0.8-mars-preview 或 543a77f7
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 运行方式
+      options:
+        - RAM 临时启动（xl-live / xnuloader）
+        - 已刷入 boot 分区
+        - 仅离线编译 / 文档
+    validations:
+      required: true
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: 相关模块
+      options:
+        - 蜂窝 / 基带（modem / IPA / pdp_ip0）
+        - 相机 / 图像（camera / ISP / JPEG）
+        - Wi-Fi / 蓝牙
+        - 音频 / 按键 / 电池 / 温控
+        - 图形 / 桌面 / 用户态
+        - 构建脚本 / 文档 / 其他
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与启动参数
+      placeholder: 请简述操作步骤及不含敏感信息的 boot-args（如有）
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志片段
+      render: text
+      placeholder: 仅贴与报错相关的关键行（请先去除序列号/ICCID/IP/本地路径）
