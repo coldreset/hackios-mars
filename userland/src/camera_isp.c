@@ -1,9 +1,10 @@
 /*
  * The cameras' frames made into pictures by the processor (see camera_isp.h): one pixel per 2x2
- * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
- * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
+ * cell, interpolated between the four nearby cells for each pixel of a preview, or every pixel by bilinear
+ * demosaic of CFA-plane filtered samples (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
  * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
- * one is set), sRGB's curve. Grey-world white balance; no noise reduction yet. The colour matrix and
+ * one is set), sRGB's curve. Grey-world white balance. Stills add a small same-CFA-colour bilateral
+ * filter before demosaic; previews do not. The colour matrix and
  * the lens shading can come from the camera's own tuning (isp_load_tuning(), isp_tune()).
  */
 #include <fcntl.h>
@@ -309,7 +310,7 @@ isp_cct(const struct isp *isp)
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
-void
+unsigned
 isp_awb(struct isp *isp, const struct isp_stats *s)
 {
 	/*
@@ -317,6 +318,7 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
 	 */
 	float r, b;
+	unsigned result = ISP_AWB_MEASURED;
 
 	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
 		r = (float)(1 / s->neutral[0]);
@@ -328,7 +330,7 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		r = (float)(s->mean[1] / s->mean[0]);
 		b = (float)(s->mean[1] / s->mean[2]);
 	} else {
-		return;
+		return 0;
 	}
 
 	/*
@@ -347,10 +349,14 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
 		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
 	}
+	if (r <= 0.5f || r >= 4 || b <= 0.5f || b >= 4) {
+		result |= ISP_AWB_CLAMPED;
+	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
 	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
 	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	return result;
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */
@@ -458,11 +464,12 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	if (isp->turned) {
 		row = height - 1 - row;         /* (and each line from its end, below) */
 	}
-	if (cw < width && ch < height) {
+	{
 		/*
-		 * Magnified (the zoom): each pixel between the four cells around it. The nearest cell blown up
-		 * to a square of pixels showed every cell's own colour, its noise and the colours a 2x2 cell
-		 * gets wrong at an edge, as coloured dots.
+		 * Every preview pixel, at 1x as well as when magnified, is interpolated between the four cells
+		 * around it. Copying the nearest cell showed each cell's own colour, noise and the colours a
+		 * 2x2 cell gets wrong at an edge as coloured dots. Minification now samples the nearby cells
+		 * rather than only the one at the output pixel's integer position.
 		 */
 		float fy = y0 + (row + 0.5f) * ch / height - 0.5f, ty, v_at;
 		uint32_t cy0 = fy < 0 ? 0 : (uint32_t)fy, cy1;
@@ -498,24 +505,6 @@ render_line(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 			pixel(isp, &p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
 		}
 		return;
-	}
-	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
-	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
-	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
-
-	for (uint32_t x = 0; x < width; x++, at += step) {
-		uint32_t cx = (uint32_t)(at >> 16);
-		int v[4], g = 0;
-
-		cell(top, f->stride, cx, v);
-		for (int j = 0; j < 4; j++) {
-			g += j != r && j != b ? v[j] : 0;
-		}
-		if (isp->lsc.on) {
-			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
-		}
-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
 	}
 }
 
@@ -633,6 +622,78 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 	}
 }
 
+/*
+ * Still photographs only: filter each colour plane before interpolating the missing colours.
+ * A 7x7 same-CFA-colour bilateral average compares red raw codes only with red sites, blue with
+ * blue, and so on. Raw codes from different colour filters can differ by hundreds on a neutral
+ * object; comparing across filters would treat that as an edge and add coloured fringes.
+ *
+ * The result is rounded back to the sensor's ten-bit codes, so the established demosaic, shading,
+ * white balance, colour matrix and gamma below operate unchanged. If dst allocation fails the
+ * caller keeps the original raw frame. No temporal or spatial detail is synthesised.
+ */
+void
+isp_filter_still_raw_rows(const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *dst,
+    uint32_t first_row, uint32_t end_row)
+{
+	const int w = (int)f->width, h = (int)f->height;
+	int colour[4];
+
+	if (first_row >= end_row || end_row > f->height) {
+		return;
+	}
+	cfa(f->bayer, colour);
+	for (uint32_t y = first_row; y < end_row; y++) {
+		uint8_t *out = dst + (size_t)y * f->stride;
+
+		/*
+		 * This row belongs only to the caller filtering it. Clear the packed low-bit
+		 * byte before filling each four-pixel group; never clear another worker's row.
+		 */
+		memset(out, 0, f->stride);
+		for (int x = 0; x < w; x++) {
+			int centre_colour = colour[(y & 1) * 2 + (x & 1)];
+			const uint8_t *p = raw + (size_t)y * f->stride + (size_t)(x >> 2) * 5;
+			int i = x & 3;
+			int centre = (p[i] << 2 | (p[4] >> (i * 2) & 3)) - (int)f->black;
+			float sum = 0, weight = 0;
+
+			if (centre < 0) {
+				centre = 0;
+			}
+			for (int dy = -3; dy <= 3; dy++) {
+				int yy = y + dy;
+				yy = yy < 0 ? 0 : yy >= h ? h - 1 : yy;
+				for (int dx = -3; dx <= 3; dx++) {
+					int xx = x + dx;
+					xx = xx < 0 ? 0 : xx >= w ? w - 1 : xx;
+					if (colour[(yy & 1) * 2 + (xx & 1)] != centre_colour) {
+						continue;
+					}
+					const uint8_t *q = raw + (size_t)yy * f->stride + (size_t)(xx >> 2) * 5;
+					int j = xx & 3;
+					int v = (q[j] << 2 | (q[4] >> (j * 2) & 3)) - (int)f->black;
+					float d;
+					float gain;
+					if (v < 0) {
+						v = 0;
+					}
+					d = (float)(v - centre);
+					gain = 1 / (1 + d * d / (32 * 32));
+					sum += (float)v * gain;
+					weight += gain;
+				}
+			}
+			int code = (int)f->black + (int)(sum / weight + 0.5f);
+			if (code > 1023) {
+				code = 1023;
+			}
+			out[(x >> 2) * 5 + i] = (uint8_t)(code >> 2);
+			out[(x >> 2) * 5 + 4] |= (uint8_t)((code & 3) << (i * 2));
+		}
+	}
+}
+
 /* one line (y) at full size as 8-bit R, G, B, from the lines y - 1, y, y + 1 (l[0..2]) */
 static void
 full_line(const struct isp *isp, const struct hakios_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
@@ -723,7 +784,7 @@ demosaic_row(const struct isp *isp, const struct hakios_camera_frame *f, const u
 }
 
 void
-isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+isp_render_still_nv12_filtered(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
 {
 	uint32_t x0, y0, cw, ch, fw = f->width;
@@ -807,6 +868,32 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
 		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
+}
+
+/*
+ * A self-contained still renderer. The original candidate called this function once for each
+ * of the eight output strips; each call then filtered the entire 12 MP raw frame, so eight
+ * workers repeated the same filter. Keep this API for callers with one output strip, but use
+ * isp_filter_still_raw_rows() + isp_render_still_nv12_filtered() when rendering in pieces.
+ */
+void
+isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	static __thread uint8_t *prefiltered;
+	static __thread size_t have_prefiltered;
+	const size_t prefiltered_bytes = (size_t)f->stride * f->height;
+
+	if (prefiltered_bytes > have_prefiltered) {
+		free(prefiltered);
+		prefiltered = malloc(prefiltered_bytes);
+		have_prefiltered = prefiltered ? prefiltered_bytes : 0;
+	}
+	if (prefiltered != NULL) {
+		isp_filter_still_raw_rows(f, raw, prefiltered, 0, f->height);
+		raw = prefiltered;
+	}
+	isp_render_still_nv12_filtered(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
 }
 
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */

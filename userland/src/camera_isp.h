@@ -1,8 +1,9 @@
 /*
  * What the phone's ISP would do with the cameras' RAW10 frames, done by the processor instead
  * (src/camera_isp.c): the levels of a frame, the exposure for the next ones (AE), the white balance
- * (AWB), and a picture: each 2x2 Bayer cell one pixel of colour, scaled to the size asked for, or
- * every pixel (bilinear demosaic) at the sensor's own size; lens shading (a grid of gains per
+ * (AWB), and a picture: each 2x2 Bayer cell gives one colour sample; previews interpolate between
+ * the nearby cells, while stills apply a same-CFA-colour bilateral noise filter before bilinear
+ * demosaic and scaling; lens shading (a grid of gains per
  * colour), the white balance's and AE's gains, a colour matrix, a gamma; as 8-bit YCbCr 4:2:0 (NV12,
  * full range: CoreVideo's 420f, or video range: 420v) or BGRA.
  */
@@ -97,7 +98,10 @@ bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct i
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the
  * tuning's reference lights when there is one, a little of the way at a time.
  */
-void isp_awb(struct isp *isp, const struct isp_stats *s);
+/* Bit flags from isp_awb: a usable estimate was measured, and a requested gain hit its clamp. */
+#define ISP_AWB_MEASURED        1u
+#define ISP_AWB_CLAMPED         2u
+unsigned isp_awb(struct isp *isp, const struct isp_stats *s);
 /*
  * A picture of the frame, width x height, of the sensor's middle part with the picture's proportions
  * (rows from first_row to end_row only, for doing it in pieces). NV12: y and uv planes, full range (420f) or video
@@ -113,12 +117,30 @@ void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f,
  */
 /*
  * A photograph, width x height: every pixel of the sensor's part the picture shows (the zoom's, turned as the
- * moving pictures are) demosaiced as isp_render_full_nv12() does, and scaled to the picture between the
- * two nearest lines and pixels; rows from first_row to end_row (even), NV12.
+ * moving pictures are), after a same-colour-plane bilateral filter of the raw samples, demosaiced as
+ * isp_render_full_nv12() does, and scaled to the picture between the two nearest lines and pixels;
+ * rows from first_row to end_row (even), NV12.
  */
 void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
+/*
+ * The same-filter bilateral preparation of a still, separated from rendering so a threaded caller
+ * can filter the frame once and then give disjoint output strips to isp_render_still_nv12_filtered().
+ * dst has room for f->stride * f->height bytes and must not overlap raw. Rows [first_row, end_row)
+ * are written; callers may filter disjoint row ranges concurrently into the same dst allocation.
+ * This is an in-place-quality preparation, not an optional preview effect.
+ */
+void isp_filter_still_raw_rows(const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *dst,
+    uint32_t first_row, uint32_t end_row);
+/*
+ * Render rows of a still from a buffer already prepared by isp_filter_still_raw_rows(). Raw frames
+ * (the fallback when that allocation is unavailable) are also accepted: rendering is then the
+ * same ISP path without the prefilter, never an alternative photograph or a synthetic replacement.
+ */
+void isp_render_still_nv12_filtered(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *filtered,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row,
+    uint32_t end_row, bool video_range);
 void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*

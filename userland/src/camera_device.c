@@ -47,6 +47,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "camera_3a_status.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -131,7 +132,9 @@ static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera
  * the pixel buffer with no check that it is there -- CFDictionaryGetValue(NULL, ...): mediaserverd
  * died of SIGSEGV -- and adds its own keys to it. The keys are CoreMedia's; the values come from the
  * frame's header and our ISP's levels, in Apple's units where they are known (the exposure in seconds,
- * gains with 256 for 1x); lux and SNR are rough.
+ * gains with 256 for 1x); lux and SNR are rough. AE/AWB stability count quiet frames after a
+ * measured update; AFStatus/Focusing/AFLocked follow the walker's actual phase and lock. These
+ * report convergence of this software 3A, not a guarantee that the photograph is sharp.
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
@@ -815,8 +818,32 @@ struct render_job {
 	const uint8_t *raw;
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
-	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12_filtered) */
 };
+
+/* Disjoint raw rows of one shared, once-filtered still buffer. */
+struct filter_job {
+	const struct hakios_camera_frame *f;
+	const uint8_t *raw;
+	uint8_t *dst;
+	uint32_t pieces;
+};
+
+static void
+filter_piece(void *context, size_t i)
+{
+	struct filter_job *j = context;
+	uint32_t rows = (j->f->height + j->pieces - 1) / j->pieces;
+	uint32_t first = (uint32_t)i * rows, end = first + rows;
+
+	if (first >= j->f->height) {
+		return;
+	}
+	if (end > j->f->height) {
+		end = j->f->height;
+	}
+	isp_filter_still_raw_rows(j->f, j->raw, j->dst, first, end);
+}
 
 static void
 render_piece(void *context, size_t i)
@@ -830,7 +857,7 @@ render_piece(void *context, size_t i)
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
-		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		isp_render_still_nv12_filtered(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
 	} else {
@@ -918,7 +945,8 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
-frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port)
+frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
+    const struct camera_3a_status *three_a)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -940,13 +968,14 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	md_put(m, MD_AF_STATUS, number_i(0));
-	md_put(m, MD_FOCUSING, number_i(0));
-	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
+	/* AFStatus 2 is the coarse-search value the stock graph defers a still capture for. */
+	md_put(m, MD_AF_STATUS, number_i(three_a->af_searching ? 2 : 0));
+	md_put(m, MD_FOCUSING, number_i(three_a->af_searching ? 1 : 0));
+	md_put(m, MD_AE_STABLE, CFRetain(three_a->ae_stable ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
+	md_put(m, MD_AWB_STABLE, CFRetain(three_a->awb_stable ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AF_LOCKED, CFRetain(three_a->af_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
@@ -983,8 +1012,35 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
+	uint8_t *filtered = NULL;
+
+	/*
+	 * A still is rendered as eight concurrent strips. The bilateral preparation reads a 7x7
+	 * neighbourhood across the whole raw frame, so do it once into one buffer, with the eight
+	 * workers owning disjoint source rows. Calling the self-contained still renderer from every
+	 * strip instead made each worker filter all 12 MP and delayed the delivered picture by
+	 * seconds on the phone. If this allocation fails, render the original raw without the
+	 * prefilter; the photograph must still be delivered.
+	 */
+	if (job.still) {
+		const size_t filtered_bytes = (size_t)f->stride * f->height;
+		struct filter_job filter;
+
+		filtered = malloc(filtered_bytes);
+		if (filtered != NULL) {
+			filter.f = f;
+			filter.raw = raw;
+			filter.dst = filtered;
+			filter.pieces = job.pieces;
+			dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &filter, filter_piece);
+			job.raw = filtered;
+		} else {
+			say("%s: no memory for the photograph's filter: made without it", out->name);
+		}
+	}
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+	free(filtered);
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -1092,7 +1148,6 @@ colour_temperature(const struct isp *isp)
  * -- it finds what was tapped however far out of focus it was, where the climb gave up on the flat
  * of the curve.
  */
-enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 #define AF_NEAR         16              /* (off the stop at 0) */
 #define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
 #define AF_STEP         48
@@ -1149,6 +1204,15 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	if (af->at == 0 && af->target == 0) {
 		af->at = af->target = f->focus;         /* (where the kernel put it) */
 	}
+	if (locked) {
+		/*
+		 * A lock during a scan must stop the walker before it sends its next step.  Reporting a lock
+		 * while CLIMB, SWEEP or FINE_SEARCH kept moving would be both stale metadata and the opposite
+		 * of what Camera.app asked for.  The parked lens remains available to the next AutoFocusNow.
+		 */
+		(void)camera_af_obey_lock(&af->state, &af->at, &af->target, &af->wait, &af->now, &af->sweep);
+		return;
+	}
 	if (af->wait > 0) {
 		af->wait--;
 		return;
@@ -1169,8 +1233,8 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	af->measured = 0;
 	switch (af->state) {
 	case AF_WATCH:
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
-		    level < af->level * 1.4f)) {
+		if (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+		    level < af->level * 1.4f) {
 			af->unlike = 0;
 			return;
 		}
@@ -1316,6 +1380,7 @@ worker(void *context)
 	bool switched = false;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
+	struct camera_3a_status three_a;
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("hakios-camera");
@@ -1324,6 +1389,7 @@ worker(void *context)
 		return NULL;
 	}
 	isp_init(&isp);
+	camera_3a_reset(&three_a);
 	while (s->running && failures < 5) {
 		ssize_t n;
 
@@ -1369,7 +1435,9 @@ worker(void *context)
 		struct hakios_camera_command c;
 
 		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
+		float wb_r_before = isp.wb[0], wb_b_before = isp.wb[2];
+		unsigned awb_result = isp_awb(&isp, &st);
+		camera_3a_note_awb(&three_a, awb_result == ISP_AWB_MEASURED, wb_r_before, wb_b_before, isp.wb[0], isp.wb[2]);
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
@@ -1383,9 +1451,12 @@ worker(void *context)
 		isp_tune(&isp, lux, cct);
 		isp.zoom = s->zoom;
 		isp.turned = s->camera->turned;
-		if (isp_ae(&isp, f, &st, &c)) {
+		bool ae_command = isp_ae(&isp, f, &st, &c);
+		if (ae_command) {
 			(void)write(device, &c, sizeof(c));
 		}
+		bool ae_applied = !isp.asked || (f->exposure_lines == isp.asked_lines && f->gain == isp.asked_gain);
+		camera_3a_note_ae(&three_a, ae_command, ae_applied);
 		if (s->af_now) {
 			s->af_now = false;
 			/* (whatever it was doing: at once, from the next frame) */
@@ -1394,9 +1465,15 @@ worker(void *context)
 			af.sweep = true;
 		}
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		three_a.af_searching = camera_af_searching(af.state);
+		/*
+		 * AFLocked reports a requested lock only once the actuator is no longer in a search and the
+		 * current sensor has one. LockAFNow itself is still only a request; AE/AWB locks remain absent.
+		 */
+		three_a.af_locked = s->af_locked && f->focus != HAKIOS_CAMERA_NO_FOCUS && !three_a.af_searching;
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, &three_a);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer

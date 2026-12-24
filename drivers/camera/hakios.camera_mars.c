@@ -91,6 +91,7 @@
 #include <sys/hakios.audio.h>
 #include <sys/hakios.camera.h>
 #include <sys/hakios.input.h>
+#include "camera_ak7314_af.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -3910,29 +3911,19 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
 }
 
 /*
- * The wide camera's lens: a voice-coil motor driven by a Dongwoon DW9800 on the sensor's own I2C at
- * 0x0c (the module file's actuatorDriver, "hakios_sunny_s5khm2sd_dw9800_wide"), powered by the
- * PM8350C's L9 (the device tree's actuator0: cam_vaf at 2.8 V, a regulator the SD card's slot has as
- * its vdd too; RPMh's "ldoc9"). The module file's initialisation, as it is: 0x02 = 0x01 (power down),
- * 0x02 = 0x00 and 1 ms, 0x02 = 0x02 (ring control), 0x06 = 0x40 (SAC3), 0x07 = 0x07 (its timing), the
- * position 0x190 and 20 ms, then 0x12c. The position is ten bits, 0x03 (the high two) and 0x04 written
- * together (its registerParam). Those registers only are written. The other three cameras' lenses
- * are fixed. When the motor does not answer, L9 is switched on (and back off at the end) and it is
- * asked again; at the end the lens is let down to 0 and the chip powered down.
+ * Only the wide camera's S5KGN2 module has this autofocus path. Its actuator
+ * is an AK7314 at seven-bit CCI address 0x0c, as recorded by the Mars wide
+ * actuator module (not a DW9800 despite the old label). The vendor register
+ * parameters describe a ten-bit DAC at 0x00: the code is shifted left six and
+ * sent as two big-endian bytes. Registers 0x03/0x04 and 0x06/0x07 used by
+ * the previous implementation are not part of this command set.
+ *
+ * The module's power sequence already switches VIO and VAF through the
+ * sensor's supplies. Do not borrow RPMh's ldoc9 here: that is a different
+ * rail from the one this module names, and it must not be toggled as a guess.
  */
-#define AF_ADDRESS              0x0c
-#define AF_CONTROL              0x02            /* [0] power down, [1] ring control */
-#define AF_POSITION             0x03            /* and 0x04: ten bits */
-#define AF_MODE                 0x06
-#define AF_TIMING               0x07
-#define VAF_MV                  2800
-#define VRM_VOLTAGE             0x0             /* an RPMh VRM resource's registers (rpmh-regulator.c) */
-#define VRM_ENABLE              0x4
-#define VRM_MODE                0x8
-#define VRM_MODE_HPM            7               /* a PMIC5 LDO's high power mode */
-
-static bool vaf_voted;
 static uint32_t af_position = HAKIOS_CAMERA_NO_FOCUS;
+static bool af_awake;
 
 /* (a look, for now: what the LDOs say after the motor does something; said only when not all is well) */
 static void
@@ -3949,83 +3940,41 @@ af_look(const char *when)
 }
 
 static bool
-af_write(uint8_t reg, uint16_t value)
+af_bus_write(void *context, uint8_t address, const uint8_t *bytes, unsigned int length)
 {
-	uint8_t out[3] = { reg, (uint8_t)value, 0 };
-
-	if (reg != AF_CONTROL && reg != AF_POSITION && reg != AF_MODE && reg != AF_TIMING) {
-		return false;
-	}
-	if (reg == AF_POSITION) {
-		out[1] = (uint8_t)(value >> 8 & 3);
-		out[2] = (uint8_t)value;
-	}
-	return i2c_transfer(&cci_bus, AF_ADDRESS, out, reg == AF_POSITION ? 3 : 2, NULL, 0);
+	(void)context;
+	return i2c_transfer(&cci_bus, address, bytes, length, NULL, 0);
 }
 
-/* L9C at 2.8 V in high power mode, or given back. True: RPMh has said done. */
-static bool
-vaf(bool on)
+static void
+af_bus_delay(void *context, uint32_t microseconds)
 {
-	uint16_t levels[1];
-	unsigned count;
-	uint32_t base = rpmh_resource("ldoc9", levels, 1, &count), addresses[3], values[3];
-	bool done;
-
-	if (base == 0) {
-		say("camera: RPMh has no ldoc9 (the lens motor's supply)\n");
-		return false;
-	}
-	addresses[0] = base + VRM_VOLTAGE;
-	values[0] = VAF_MV;
-	addresses[1] = base + VRM_MODE;
-	values[1] = VRM_MODE_HPM;
-	addresses[2] = base + VRM_ENABLE;
-	values[2] = on;
-	/* the vote is recorded before the request, as rails() does: one RPMh finishes after our wait must still be given back */
-	vaf_voted = on;
-	done = on ? rpmh_write(3, addresses, values) : rpmh_write(1, &addresses[2], &values[2]);
-	say("camera: RPMh %s L9C (%#x) %s\n", done ? "took" : "DID NOT SAY IT TOOK", base, on ? "on at 2800 mV" : "off");
-	return done;
+	(void)context;
+	sensor_delay(microseconds);
 }
 
 static void
 af_up(bool sensor_frames)
 {
 	af_position = HAKIOS_CAMERA_NO_FOCUS;
-	if (hw != &sensors[1] || !sensor_frames) {
+	af_awake = false;
+	/* sensors[0] is the wide S5KGN2; the front sensor has no AK7314 to initialise here. */
+	if (hw != &sensors[0] || !sensor_frames) {
 		return;
 	}
-	if (!af_write(AF_CONTROL, 0x01)) {
-		say("camera: the lens motor (DW9800 at 0x0c) does not answer: its supply on\n");
-		if (!vaf(true)) {
-			return;
-		}
-		wait_ms(2);
-		af_look("the lens motor's supply on");
-		if (!af_write(AF_CONTROL, 0x01)) {
-			say("camera: the lens motor does not answer with its supply on either: no focus in this session\n");
-			(void)vaf(false);
-			return;
-		}
+	if (!camera_ak7314_start(af_bus_write, af_bus_delay, NULL)) {
+		say("camera: the AK7314 at 0x0c did not acknowledge INIT/ACTIVE: no focus in this session\n");
+		return;
 	}
-	if (!af_write(AF_CONTROL, 0x00)) {
-		goto failed;
+	af_awake = true;
+	/* Keep the old driver's chosen resting target, now encoded for this part. */
+	if (!camera_ak7314_move(300, af_bus_write, af_bus_delay, NULL)) {
+		say("camera: the AK7314 did not take its starting position: no focus in this session\n");
+		return;
 	}
-	wait_ms(1);
-	if (!af_write(AF_CONTROL, 0x02) || !af_write(AF_MODE, 0x40) || !af_write(AF_TIMING, 0x07) || !af_write(AF_POSITION, 0x190)) {
-		goto failed;
-	}
-	wait_ms(20);
-	if (!af_write(AF_POSITION, 0x12c)) {
-		goto failed;
-	}
-	af_position = 0x12c;
+	af_position = 300;
 	af_look("the lens motor initialised");
-	say("camera: the lens motor (DW9800) is up, the lens at %u\n", af_position);
-	return;
-failed:
-	say("camera: the lens motor stopped answering during its initialisation: no focus in this session\n");
+	say("camera: the AK7314 lens motor is active, the lens at %u\n", af_position);
 }
 
 static void
@@ -4035,19 +3984,21 @@ af_move(uint32_t position)
 		return;
 	}
 	position = position > 1023 ? 1023 : position;
-	if (position != af_position && af_write(AF_POSITION, (uint16_t)position)) {
+	if (position != af_position && camera_ak7314_move(position, af_bus_write, af_bus_delay, NULL)) {
 		char when[48];
 
 		snprintf(when, sizeof(when), "the lens from %u to %u", af_position, position);
 		af_position = position;
 		af_look(when);
+	} else if (position != af_position) {
+		say("camera: the AK7314 did not take position %u; keeping %u\n", position, af_position);
 	}
 }
 
 static void
 af_down(void)
 {
-	if (af_position != HAKIOS_CAMERA_NO_FOCUS) {
+	if (af_awake && af_position != HAKIOS_CAMERA_NO_FOCUS) {
 		/* down in steps, not to knock the lens against its stop */
 		while (af_position > 0) {
 			uint32_t was = af_position;
@@ -4058,12 +4009,16 @@ af_down(void)
 			}
 			wait_ms(10);
 		}
-		(void)af_write(AF_CONTROL, 0x01);
-		af_position = HAKIOS_CAMERA_NO_FOCUS;
 	}
-	if (vaf_voted) {
-		(void)vaf(false);
+	if (af_awake) {
+		if (camera_ak7314_sleep(af_bus_write, af_bus_delay, NULL)) {
+			af_look("the lens motor put to sleep");
+		} else {
+			say("camera: the AK7314 did not acknowledge standby\n");
+		}
 	}
+	af_awake = false;
+	af_position = HAKIOS_CAMERA_NO_FOCUS;
 }
 
 static bool
