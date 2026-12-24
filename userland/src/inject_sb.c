@@ -253,8 +253,14 @@ move_left_flank(id view, double shift)
 	if (name != NULL && strcmp(name, "_UIStatusBarStringView") == 0) {
 		hakios_rect frame = ((hakios_rect (*)(id, SEL))objc_msgSend)(view, sel_registerName("frame"));
 
-		if (frame.x < 60.0 && frame.y < 44.0) {
-			frame.x += shift;
+		/*
+		 * UIKit can run -layoutSubviews again without restoring the original clock origin.
+		 * Adding an offset on every pass makes the clock crawl to the right; refreshing the
+		 * cellular items once a second made that visible.  Aim at one fixed slot instead.
+		 * 60pt is the stable position the original 34pt move reached (original x about 26pt).
+		 */
+		if (frame.x < 54.0 && frame.y < 44.0) {
+			frame.x = 60.0;
 			((void (*)(id, SEL, hakios_rect))objc_msgSend)(view, sel_registerName("setFrame:"), frame);
 		}
 	}
@@ -274,7 +280,7 @@ static void
 status_bar_layout(id self, SEL selector)
 {
 	original_status_bar_layout(self, selector);
-	move_left_flank(self, 34.0);
+	move_left_flank(self, 0.0);
 }
 
 static void
@@ -411,6 +417,8 @@ static void (*original_update_signal_item)(id self, SEL sel, long item, void *da
 static id cellular_aggregator;
 static int cellular_last_bars = -2, cellular_said;
 static bool cellular_displayed;
+static bool cellular_service_displayed;
+static dispatch_source_t cellular_timer;
 
 /* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
 struct block_layout {
@@ -498,6 +506,8 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	size_t size = sizeof(name) - 1;
 	int registered = sysctl_int("kern.hakios.cellular_registered");
 
+	/* The original updater may withdraw the string while CoreTelephony resets. */
+	cellular_service_displayed = false;
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
@@ -513,6 +523,7 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 			/* hakios-blocks: the service string setter takes the string alone */
 			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string);
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+			cellular_service_displayed = true;
 			if (strcmp(shown, name) != 0) {
 				snprintf(shown, sizeof(shown), "%s", name);
 				say("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
@@ -529,6 +540,36 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
  * number. So for the cellular signal view (not the Wi-Fi one), while the kernel says the modem is
  * registered, the mode is made active. The modes seen are said in the log once each.
  */
+
+static bool
+is_wifi_view_class(const char *name)
+{
+	return name != NULL && (strstr(name, "Wifi") != NULL || strstr(name, "WiFi") != NULL);
+}
+
+static id wifi_views[8];
+static unsigned wifi_view_count;
+static unsigned wifi_hook_said;
+static unsigned wifi_swept;
+
+static void
+wifi_note_view(id view)
+{
+	for (unsigned i = 0; i < wifi_view_count; i++) {
+		if (wifi_views[i] == view) {
+			return;
+		}
+	}
+	if (wifi_view_count < sizeof(wifi_views) / sizeof(wifi_views[0])) {
+		CFRetain((CFTypeRef)view);
+		wifi_views[wifi_view_count++] = view;
+		if (wifi_hook_said < 16) {
+			say("hakios: wifi: saved view %s (%u)\n", object_getClassName(view), wifi_view_count);
+			wifi_hook_said++;
+		}
+	}
+}
+
 static void (*original_set_signal_mode)(id self, SEL sel, long mode);
 static long cellular_active_mode = 2;  /* _UIStatusBarSignalView: 0 inactive, 1 searching, 2 active */
 
@@ -538,6 +579,7 @@ set_signal_mode(id self, SEL sel, long mode)
 	static unsigned said_modes;
 	const char *name = object_getClassName(self);
 	bool cellular = name != NULL && strstr(name, "Cellular") != NULL;
+	bool wifi = is_wifi_view_class(name);
 	long wanted = mode;
 
 	if (cellular && mode < 8 && !(said_modes & (1u << mode))) {
@@ -546,6 +588,12 @@ set_signal_mode(id self, SEL sel, long mode)
 	}
 	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
 		wanted = cellular_active_mode;
+	}
+	if (wifi) {
+		wifi_note_view(self);
+		if (sysctl_int("kern.hakios.wifi_joined") > 0 && mode != cellular_active_mode) {
+			wanted = cellular_active_mode;
+		}
 	}
 	original_set_signal_mode(self, sel, wanted);
 }
@@ -628,24 +676,246 @@ cellular_hook(void)
 		}
 		free(list);
 	}
-	/* every 3 s: when the kernel's registration or bars change, the item is asked to update itself */
+	/*
+	 * Keep the source in a static: releasing it at the end of this constructor cancels it.
+	 * This timer is a state watcher, not a screen refresh clock.  Calling the aggregator's
+	 * item updaters once per second while registered made SpringBoard animate the clock and
+	 * signal item continuously (observed on b67).  Refresh only on a real state change, the
+	 * first time an aggregator is seen, or after one of our overrides has been withdrawn.
+	 */
+	cellular_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(cellular_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+	    NSEC_PER_SEC, NSEC_PER_SEC / 4);
+	dispatch_source_set_event_handler(cellular_timer, ^{
+		static int last_registered = -3, last_bars = -3;
+		static unsigned beats, transitions;
+		static char last_operator[64];
+		static bool have_operator;
+		static void *last_aggregator;
+		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		char operator_name[64] = "";
+		size_t operator_size = sizeof(operator_name) - 1;
+		bool changed = registered != last_registered || bars != last_bars;
+		bool operator_changed, aggregator_changed;
+
+		beats++;
+		if (changed && transitions++ < 16) {
+			say("hakios: cellular: exported state now up=%d registered=%d bars=%d dbm=%d radio=%d\n",
+			    sysctl_int("kern.hakios.cellular_up"), registered, bars,
+			    sysctl_int("kern.hakios.cellular_dbm"), sysctl_int("kern.hakios.cellular_radio"));
+		}
+		last_registered = registered;
+		last_bars = bars;
+		if (registered > 0) {
+			(void)sysctlbyname("kern.hakios.cellular_operator", operator_name, &operator_size, NULL, 0);
+			operator_name[sizeof(operator_name) - 1] = 0;
+		}
+		operator_changed = strcmp(last_operator, operator_name) != 0;
+		if (operator_changed) {
+			snprintf(last_operator, sizeof(last_operator), "%s", operator_name);
+		}
+		aggregator_changed = last_aggregator != (void *)cellular_aggregator;
+		if (cellular_aggregator != nil &&
+		    (changed || aggregator_changed || operator_changed ||
+		     (registered > 0 && (!cellular_displayed || !cellular_service_displayed)))) {
+			SEL update = sel_registerName("_updateSignalStrengthItem");
+			SEL service = sel_registerName("_updateServiceItem");
+			bool show_signal = changed || aggregator_changed || (registered > 0 && !cellular_displayed);
+			bool show_service = changed || aggregator_changed || operator_changed ||
+			    (registered > 0 && !cellular_service_displayed);
+
+			if (show_signal && class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
+				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
+				if (changed && transitions < 16) {
+					say("hakios: cellular: refreshed signal item (registered %d, bars %d, displayed %d)\n",
+					    registered, bars, cellular_displayed);
+				}
+			}
+			if (show_service && class_getInstanceMethod(object_getClass(cellular_aggregator), service)) {
+				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, service);
+			}
+			last_aggregator = (void *)cellular_aggregator;
+		}
+	});
+	dispatch_resume(cellular_timer);
+}
+
+
+static void (*original_set_number_of_active_bars)(id self, SEL sel, long bars);
+static void (*original_wifi_set_signal_mode)(id self, SEL sel, long mode);
+
+static int
+wifi_bars_for_rssi(int rssi)
+{
+	if (rssi >= -55) {
+		return 3;
+	}
+	if (rssi >= -67) {
+		return 2;
+	}
+	return 1;
+}
+
+static void
+set_number_of_active_bars(id self, SEL sel, long bars)
+{
+	const char *name = object_getClassName(self);
+
+	if (is_wifi_view_class(name)) {
+		int joined = sysctl_int("kern.hakios.wifi_joined");
+		int rssi = sysctl_int("kern.hakios.wifi_rssi");
+
+		wifi_note_view(self);
+		if (joined > 0) {
+			bars = wifi_bars_for_rssi(rssi);
+		}
+		if (wifi_hook_said < 16) {
+			say("hakios: wifi: %s setNumberOfActiveBars %ld (joined %d rssi %d)\n", name, bars, joined, rssi);
+			wifi_hook_said++;
+		}
+	}
+	original_set_number_of_active_bars(self, sel, bars);
+}
+
+static void
+wifi_signal_mode(id self, SEL sel, long mode)
+{
+	const char *name = object_getClassName(self);
+
+	wifi_note_view(self);
+	if (sysctl_int("kern.hakios.wifi_joined") > 0 && mode != cellular_active_mode) {
+		mode = cellular_active_mode;
+	}
+	if (wifi_hook_said < 16) {
+		say("hakios: wifi: %s setSignalMode %ld (joined %d)\n", name, mode,
+		    sysctl_int("kern.hakios.wifi_joined"));
+		wifi_hook_said++;
+	}
+	original_wifi_set_signal_mode(self, sel, mode);
+}
+
+static BOOL
+wifi_responds(id obj, const char *selector)
+{
+	return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel_registerName(selector));
+}
+
+static void
+wifi_walk_view(id view)
+{
+	if (view == nil) {
+		return;
+	}
+	const char *name = object_getClassName(view);
+
+	if (is_wifi_view_class(name)) {
+		wifi_note_view(view);
+	}
+	id subs = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+	if (subs != nil && wifi_responds(subs, "count")) {
+		unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(subs, sel_registerName("count"));
+
+		for (unsigned long i = 0; i < count; i++) {
+			id child = ((id (*)(id, SEL, unsigned long))objc_msgSend)(subs, sel_registerName("objectAtIndex:"), i);
+			wifi_walk_view(child);
+		}
+	}
+}
+
+static void
+wifi_sweep_views(void)
+{
+	Class app_class = objc_getClass("UIApplication");
+	id app = app_class ? ((id (*)(id, SEL))objc_msgSend)((id)app_class, sel_registerName("sharedApplication")) : nil;
+	id windows = app ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")) : nil;
+
+	if (windows == nil || !wifi_responds(windows, "count")) {
+		return;
+	}
+	unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(windows, sel_registerName("count"));
+	for (unsigned long i = 0; i < count; i++) {
+		id window = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
+		wifi_walk_view(window);
+	}
+}
+
+/*
+ * The Wi-Fi signal view, like the cellular one, is only drawn dark when UIKit is told the signal
+ * is active.  Its bars count comes from setNumberOfActiveBars:; wifid and the status bar domain
+ * may never supply a real number here, so the kernel's station state (joined + RSSI) is used.
+ */
+static void
+wifi_hook(void)
+{
+	Class cls = objc_getClass("_UIStatusBarWifiSignalView");
+
+	if (cls == NULL) {
+		say("hakios: wifi: no _UIStatusBarWifiSignalView class\n");
+		return;
+	}
+	{
+		Method bars = class_getInstanceMethod(cls, sel_registerName("setNumberOfActiveBars:"));
+
+		if (bars != NULL) {
+			original_set_number_of_active_bars = (void (*)(id, SEL, long))method_getImplementation(bars);
+			method_setImplementation(bars, (IMP)set_number_of_active_bars);
+			say("hakios: wifi: -[_UIStatusBarWifiSignalView setNumberOfActiveBars:] replaced (types \"%s\")\n",
+			    method_getTypeEncoding(bars));
+		} else {
+			say("hakios: wifi: no -[_UIStatusBarWifiSignalView setNumberOfActiveBars:]\n");
+		}
+	}
+	{
+		Method mode = class_getInstanceMethod(cls, sel_registerName("setSignalMode:"));
+
+		if (mode == NULL) {
+			say("hakios: wifi: no -[_UIStatusBarWifiSignalView setSignalMode:]\n");
+		} else if (method_getImplementation(mode) == (IMP)set_signal_mode) {
+			say("hakios: wifi: setSignalMode: is already the shared replacement\n");
+		} else {
+			original_wifi_set_signal_mode = (void (*)(id, SEL, long))method_getImplementation(mode);
+			method_setImplementation(mode, (IMP)wifi_signal_mode);
+			say("hakios: wifi: -[_UIStatusBarWifiSignalView setSignalMode:] replaced separately\n");
+		}
+	}
+	say("hakios: wifi: the kernel says joined=%d rssi=%d\n",
+	    sysctl_int("kern.hakios.wifi_joined"), sysctl_int("kern.hakios.wifi_rssi"));
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
-		static int last_registered = -2, last_bars = -2;
-		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		static int last_joined = -2, last_rssi = 0;
+		static unsigned last_count;
+		int joined = sysctl_int("kern.hakios.wifi_joined");
+		int rssi = sysctl_int("kern.hakios.wifi_rssi");
+		int bars = wifi_bars_for_rssi(rssi);
 
-		if (((registered != last_registered || bars != last_bars) || (registered > 0 && !cellular_displayed)) &&
-		    cellular_aggregator != nil) {
-			SEL update = sel_registerName("_updateSignalStrengthItem");
+		if (wifi_view_count == 0 && wifi_swept < 30) {
+			wifi_swept++;
+			wifi_sweep_views();
+		}
+		if (wifi_view_count != 0 &&
+		    (joined != last_joined || rssi != last_rssi || wifi_view_count != last_count)) {
+			for (unsigned i = 0; i < wifi_view_count; i++) {
+				id view = wifi_views[i];
 
-			last_registered = registered;
-			last_bars = bars;
-			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
-				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
-				say("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
+				if (joined > 0) {
+					if (wifi_responds(view, "setSignalMode:")) {
+						((void (*)(id, SEL, long))objc_msgSend)(view, sel_registerName("setSignalMode:"), cellular_active_mode);
+					}
+					if (wifi_responds(view, "setNumberOfActiveBars:")) {
+						((void (*)(id, SEL, long))objc_msgSend)(view, sel_registerName("setNumberOfActiveBars:"), bars);
+					}
+				}
 			}
+			if (wifi_hook_said < 24) {
+				say("hakios: wifi: refreshed %u view(s): joined %d rssi %d bars %d\n",
+				    wifi_view_count, joined, rssi, bars);
+				wifi_hook_said++;
+			}
+			last_joined = joined;
+			last_rssi = rssi;
+			last_count = wifi_view_count;
 		}
 	});
 	dispatch_resume(timer);
@@ -1758,6 +2028,7 @@ hakios_springboard_init(void)
 		    sysctl_int("kern.hakios.cellular_dbm"), sysctl_int("kern.hakios.cellular_radio"));
 	}
 	cellular_hook();
+	wifi_hook();
 	status_bar_hook();
 	say("hakios: battery UI: shows%% %s, set-shows%% %s, bolt %s, chargePercent %s, setChargePercent %s, lockscreen ring %s\n",
 	    original_battery_view_shows_percentage ? "ok" : "NO",
@@ -1853,12 +2124,6 @@ hakios_springboard_init(void)
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			say("hakios: opening Bluetooth Settings through SpringBoard\n");
 			open_settings("prefs:root=Bluetooth", 20);
-		});
-	}
-	if (access("/redwood/etc/cell-settings", F_OK) == 0) {
-		say("hakios: Cellular Settings marker found; scheduling native page\n");
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			open_settings("prefs:root=Cellular", 19);
 		});
 	}
 }

@@ -27,6 +27,7 @@
 #include <sys/hakios.input.h>
 #include <sys/hakios.sta.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
@@ -369,3 +370,41 @@ hakios_sta_address(uint8_t *address)
 	}
 	return ops != NULL;
 }
+
+/*
+ * The Wi-Fi signal the status bar reads.  The station's phase and the RSSI of
+ * the network it is joined to live behind hakios_sta_state(), so these two
+ * knobs only have to copy them out for a user-space reader.
+ */
+SYSCTL_DECL(_kern_hakios);
+
+static int
+hakios_sta_sysctl_joined(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	struct hakios_sta_state state;
+	int joined;
+
+	hakios_sta_state(&state);
+	joined = state.phase == HAKIOS_STA_JOINED ? 1 : 0;
+	return sysctl_handle_int(oidp, &joined, 0, req);
+}
+
+static int
+hakios_sta_sysctl_rssi(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	struct hakios_sta_state state;
+	int rssi;
+
+	hakios_sta_state(&state);
+	rssi = state.phase == HAKIOS_STA_JOINED ? state.bss.rssi : 0;
+	return sysctl_handle_int(oidp, &rssi, 0, req);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_joined,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    hakios_sta_sysctl_joined, "I", "1: the station is joined to a network");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_rssi,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    hakios_sta_sysctl_rssi, "I", "the joined network RSSI in dBm");

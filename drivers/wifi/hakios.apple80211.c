@@ -590,6 +590,16 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 383: {
+		/* IO80211 interface property plist (IO80211InterfaceIPConfigurationBusy,
+		 * WifidEnumeratedInfra, MIMOPowerSaveParams, ...): settings only, nothing
+		 * the station boundary needs; accept so wifid does not treat the
+		 * interface as misconfigured. */
+		if (request->req_len < 8 || request->req_data == USER_ADDR_NULL) {
+			return EINVAL;
+		}
+		return 0;
+	}
 	default:
 		return EOPNOTSUPP;
 	}

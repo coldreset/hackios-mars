@@ -4440,33 +4440,19 @@ void hakiospcie_wifi_init(void) {
  * ath11k object is not linked in yet, so these say what they are instead of failing silently.
  */
 
-static lck_grp_t *pcie_group;
-static lck_mtx_t *pcie_lock;
-
-static void
-pcie_lock_once(void)
-{
-	if (pcie_lock == NULL) {
-		pcie_group = lck_grp_alloc_init("wifi-pcie", LCK_GRP_ATTR_NULL);
-		pcie_lock = lck_mtx_alloc_init(pcie_group, LCK_ATTR_NULL);
-	}
-}
+static LCK_GRP_DECLARE(pcie_lx_group, "wifi-pcie");
+static LCK_MTX_DECLARE(pcie_lx_lock, &pcie_lx_group);
 
 void
 lx_os_lock(void)
 {
-	pcie_lock_once();
-	if (pcie_lock != NULL) {
-		lck_mtx_lock(pcie_lock);
-	}
+	lck_mtx_lock(&pcie_lx_lock);
 }
 
 void
 hakiospcie_lx_os_unlock(void)
 {
-	if (pcie_lock != NULL) {
-		lck_mtx_unlock(pcie_lock);
-	}
+	lck_mtx_unlock(&pcie_lx_lock);
 }
 
 int
@@ -4474,12 +4460,9 @@ lx_os_sleep(const void *address, unsigned long long nanoseconds)
 {
 	uint64_t interval, deadline;
 
-	if (pcie_lock == NULL) {
-		return 0;
-	}
 	nanoseconds_to_absolutetime(nanoseconds, &interval);
 	clock_absolutetime_interval_to_deadline(interval, &deadline);
-	return lck_mtx_sleep_deadline(pcie_lock, LCK_SLEEP_DEFAULT, (event_t)address, THREAD_UNINT, deadline);
+	return lck_mtx_sleep_deadline(&pcie_lx_lock, LCK_SLEEP_DEFAULT, (event_t)address, THREAD_UNINT, deadline);
 }
 
 void
