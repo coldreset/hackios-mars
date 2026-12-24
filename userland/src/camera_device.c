@@ -446,9 +446,9 @@ static const struct camera {
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
 	/* Gated behind hakios_multilens marker until verified on real hardware against .tab modes */
 	{ 2, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", false, 1.8, 2.2, 1.12, 108.0,
-	  { { 4208, 3120, 30 }, { 3840, 2160, 30 } } },        /* OV13B10 */
+	  { { 4208, 3120, 30 }, { 4208, 2368, 30 } } },        /* OV13B10 mode[0], mode[1] */
 	{ 3, "Telephoto Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:3", false, 9.0, 2.2, 1.0, 20.0,
-	  { { 3264, 2448, 30 }, { 3840, 2160, 30 } } },        /* OV08A10 (fixed focus initially) */
+	  { { 3264, 2448, 30 }, { 3264, 1836, 30 } } },        /* OV08A10 mode[0], mode[1] (fixed focus) */
 };
 
 struct stream {

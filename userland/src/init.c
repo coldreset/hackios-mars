@@ -1085,6 +1085,68 @@ set_language(void)
 	}
 }
 
+
+/*
+ * Optional read-only mounts for Mav17 baseband metadata and multi-carrier bundles.
+ * Carrier-agnostic: only links Unknown.bundle as fallback when /redwood/cb-root/iPhone is present.
+ */
+static void
+mount_carrier_bundles(void)
+{
+	static const char *const bl_names[6] = {
+		"CarrierDefault.bundle", "Carrier1Bundle.bundle", "Operator1Bundle.bundle",
+		"CarrierBootstrap.bundle", "Carrier2Bundle.bundle", "Operator2Bundle.bundle",
+	};
+	struct stat st;
+
+	if (stat("/redwood/mav17-preboot", &st) == 0 && stat("/private/preboot", &st) == 0) {
+		if (mount("bindfs", "/private/preboot", MNT_RDONLY | MNT_UNION, (void *)"/redwood/mav17-preboot") == 0) {
+			printf("  mav17-preboot: union-mounted read-only on /private/preboot\n");
+		}
+	}
+	if (stat("/redwood/cb-root/iPhone", &st) != 0) {
+		return;
+	}
+	(void)mkdir("/private/var/mobile", 0755);
+	(void)mkdir("/private/var/mobile/Library", 0755);
+	(void)mkdir("/private/var/mobile/Library/Carrier Bundles", 0755);
+	(void)mkdir("/private/var/mobile/Library/Carrier Bundles/iPhone", 0755);
+	(void)mkdir("/private/var/mobile/Library/Carrier Bundles/Overlay", 0755);
+	(void)mkdir("/private/var/mobile/Library/Carrier Bundles/BundleLinks", 0755);
+	(void)mkdir("/private/var/mobile/Library/Carrier Bundles/Library", 0755);
+	(void)mkdir("/private/var/mobile/Library/Carrier Bundles/Library/Preferences", 0755);
+	(void)chmod("/private/var/mobile/Library/Carrier Bundles", 0777);
+	(void)chmod("/private/var/mobile/Library/Carrier Bundles/Overlay", 0777);
+	(void)chmod("/private/var/mobile/Library/Carrier Bundles/BundleLinks", 0777);
+	(void)chmod("/private/var/mobile/Library/Carrier Bundles/Library/Preferences", 0777);
+	(void)unlink("/private/var/wireless/Library/Preferences/com.apple.commcenter.attach_apn.plist");
+	for (int i = 0; i < 6; i++) {
+		static const char base[] = "/private/var/mobile/Library/Carrier Bundles/BundleLinks/";
+		static const char *const sfxs[3] = { "/Info.plist", "/MCC2ISO.plist", "/carrier.plist" };
+		char bp[256], bf[320];
+		size_t bl = strlen(base), nl = strlen(bl_names[i]);
+		if (bl + nl >= sizeof(bp)) continue;
+		memcpy(bp, base, bl);
+		memcpy(bp + bl, bl_names[i], nl + 1);
+		for (int j = 0; j < 3; j++) {
+			size_t sl = strlen(sfxs[j]);
+			if (bl + nl + sl >= sizeof(bf)) continue;
+			memcpy(bf, bp, bl + nl);
+			memcpy(bf + bl + nl, sfxs[j], sl + 1);
+			(void)unlink(bf);
+		}
+		(void)rmdir(bp);
+		(void)unlink(bp);
+	}
+	if (mount("bindfs", "/private/var/mobile/Library/Carrier Bundles/iPhone", MNT_RDONLY, (void *)"/redwood/cb-root/iPhone") == 0) {
+		(void)symlink("../iPhone/Unknown.bundle", "/private/var/mobile/Library/Carrier Bundles/BundleLinks/CarrierDefault.bundle");
+		(void)symlink("../iPhone/Unknown.bundle", "/private/var/mobile/Library/Carrier Bundles/BundleLinks/CarrierBootstrap.bundle");
+		printf("  cb-root: mounted read-only on /private/var/mobile/Library/Carrier Bundles/iPhone\n");
+	} else {
+		printf("  cb-root: bindfs failed: %s\n", strerror(errno));
+	}
+}
+
 static void
 mount_writable(void)
 {
@@ -1763,6 +1825,7 @@ main(int argc, char **argv, char **envp)
 				/* On a storage boot this is the only path to launchd: load the saved
 				 * /private/var before the daemons start, exactly as the RAM-root path does. */
 				restore_var();
+				mount_carrier_bundles();
 				/*
 				 * The volume is the root now, so this image's /etc/rc is not at /etc/rc any more
 				 * (that is the volume's, and Apple has none): hand process 1 over here instead.
@@ -1803,6 +1866,7 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	mount_carrier_bundles();
 	test_files();
 	test_writable();
 	test_memory();
