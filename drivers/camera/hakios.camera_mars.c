@@ -91,7 +91,7 @@
 #include <sys/hakios.audio.h>
 #include <sys/hakios.camera.h>
 #include <sys/hakios.input.h>
-#include "camera_ak7314_af.h"
+#include "hakios.camera_ak7314_af.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);

@@ -28,6 +28,7 @@ gpu      iokit/Kernel/hakios.gpu.cpp
 
 camera   bsd/dev/hakios.camera.c
 camera   bsd/dev/hakios.camera_mars.c
+camera   bsd/dev/hakios.camera_ak7314_af.h
 camera   bsd/dev/hakios.torch.c
 
 haptic   bsd/dev/hakios.haptic.c
@@ -86,3 +87,4 @@ bluetooth bsd/dev/hakios.bt_firmware.h
 wifi     bsd/dev/hakios.wifi_pcie.c
 wifi     bsd/dev/hakios.radio_pcie.c
 wifi     bsd/dev/hakios.lx_pcie.c
+wifi     bsd/dev/hakios.pcie_mhi_protocol.h

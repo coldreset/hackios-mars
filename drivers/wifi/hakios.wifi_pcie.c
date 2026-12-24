@@ -28,7 +28,7 @@
 #include <sys/random.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
-#include "hakiospcie_mhi_protocol.h"
+#include "hakios.pcie_mhi_protocol.h"
 
 /* ---- what this file uses before it defines it (see the end of the file) ---- */
 bool hakios_qrtr_attach(int (*send)(const void *, unsigned));
