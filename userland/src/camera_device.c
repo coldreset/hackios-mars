@@ -116,6 +116,8 @@ static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
+static CFStringRef port_superwide;      /* kFigCapturePortType_BackFacingSuperWideCamera (optional) */
+static CFStringRef port_tele;           /* kFigCapturePortType_BackFacingTelephotoCamera (optional) */
 
 /*
  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
@@ -165,6 +167,10 @@ find_functions(void)
 	port_back = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_superwide = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingTelephotoCamera");
+	port_tele = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
@@ -433,11 +439,16 @@ static const struct camera {
 	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
 	double          focal_length, f_number, pixel_size, fov;
 	int             formats[2][3];  /* sensor width, height, frames a second of "Photo" and of a video format */
-} cameras[2] = {
+} cameras[4] = {
 	{ 0, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
 	{ 1, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", true, 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
+	/* Gated behind hakios_multilens marker until verified on real hardware against .tab modes */
+	{ 2, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", false, 1.8, 2.2, 1.12, 108.0,
+	  { { 4208, 3120, 30 }, { 3840, 2160, 30 } } },        /* OV13B10 */
+	{ 3, "Telephoto Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:3", false, 9.0, 2.2, 1.0, 20.0,
+	  { { 3264, 2448, 30 }, { 3840, 2160, 30 } } },        /* OV08A10 (fixed focus initially) */
 };
 
 struct stream {
@@ -1535,7 +1546,7 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+static CMBaseObjectRef all_streams[4];  /* back, front, optional ultra-wide and tele */
 static OSStatus stream_stop(CMBaseObjectRef o);
 
 static OSStatus
@@ -1553,7 +1564,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		return 0;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 4; i++) {
 		if (all_streams[i] != NULL && all_streams[i] != o && stream_of(all_streams[i])->running) {
 			say("stream: the %s's frames stop for the %s's", stream_of(all_streams[i])->camera->name, s->camera->name);
 			(void)stream_stop(all_streams[i]);
@@ -1867,7 +1878,8 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[4] = { NULL, NULL, NULL, NULL };
+	CFIndex nstreams = 0;
 	struct device *d;
 
 	(void)options;
@@ -1878,28 +1890,37 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
+	if ((stream[nstreams] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
+	nstreams++;
+	if ((stream[nstreams] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
+	}
+	nstreams++;
+	if (access("/redwood/var/mobile/Library/Preferences/hakios_multilens", F_OK) == 0) {
+		if (port_superwide != NULL) {
+			CMBaseObjectRef sw = stream_create(allocator, &cameras[2], port_superwide);
+			if (sw != NULL) stream[nstreams++] = sw;
+		}
+		if (port_tele != NULL) {
+			CMBaseObjectRef tl = stream_create(allocator, &cameras[3], port_tele);
+			if (tl != NULL) stream[nstreams++] = tl;
+		}
 	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		CFRelease(stream[1]);
+		for (CFIndex i = 0; i < nstreams; i++) CFRelease(stream[i]);
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	d->streams = CFArrayCreate(NULL, (const void **)stream, nstreams, &kCFTypeArrayCallBacks);
+	for (int i = 0; i < 4; i++) all_streams[i] = (i < nstreams) ? stream[i] : NULL;
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	CFRelease(stream[1]);
+	for (CFIndex i = 0; i < nstreams; i++) CFRelease(stream[i]);
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	say("the device made: %ld streams (wide+front%s)", (long)nstreams, nstreams > 2 ? "+multilens" : "");
 	return 0;
 }
