@@ -1910,18 +1910,19 @@ extern "C" void coachz_baseband_report(unsigned second)
       else if (second == 80u && bb_ia_step == 3) { bb_ia_step = 4; __atomic_store_n(&bb_ia_cmd, 4u, __ATOMIC_RELEASE); }
       else if (second == 100u && bb_ia_step == 4) { bb_ia_step = 5; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       else if (second == 120u && bb_ia_step == 5) { bb_ia_step = 6; __atomic_store_n(&bb_ia_cmd, 4u, __ATOMIC_RELEASE); }
-      if (second == 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
-      else if (second == 50u && bb_wi_step == 1) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
-      else if (second == 60u && bb_wi_step == 2) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
-      else if (second == 80u && bb_wi_step == 3 && bb_wi_hdl != 0u) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
+      if (second >= 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
+      else if (second >= 50u && bb_wi_step == 1) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
+      else if (second >= 60u && bb_wi_step == 2 && bb_ns_r0 == 8 && bb_ia_b == 0) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (bb_wi_step == 3 && bb_wi_hdl != 0u) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
       else if (second >= 170u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
-      if (second == 70u || second == 90u || second == 110u || second == 120u || second == 130u) {
+      if (second == 70u || second == 90u || second == 110u || second == 120u || second == 130u || second == 140u || second == 150u) {
         bb_ring("[ims-p] t=%u tx=%u rx=(c%u/a%u) imsc=e%x imsa=(b=e%x ind=e%x n=%u m=0x%x r=e%x st=%d s=e%x 16=%u 17=%u)\n",
                 second, bb_ia_tx, bb_ic_rx, bb_ia_rx, bb_ic_b,
                 bb_ia_b, bb_ia_ind_e, bb_ia_ind_n, bb_ia_ind_m,
                 bb_ia_r_e, bb_ia_r_st, bb_ia_s_e, bb_ia_s16, bb_ia_s17);
-        bb_ring("[wds-ims] t=%u b=e%x f=e%x s=e%x h=%x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d st=e%x\n",
-                second, bb_wi_bind_e, bb_wi_fam_e, bb_wi_start_e, bb_wi_hdl,
+        bb_ring("[wds-ims] t=%u r0=%d srad=%d b=e%x f=e%x s=e%x h=%x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d st=e%x\n",
+                second, bb_ns_r0, bb_ns_sig_radio,
+                bb_wi_bind_e, bb_wi_fam_e, bb_wi_start_e, bb_wi_hdl,
                 bb_wi_rsn, bb_wi_vty, bb_wi_vcd,
                 bb_wi_set_e, bb_wi_ip4, bb_wi_ip6, bb_wi_pcscf, bb_wi_mtu, bb_wi_stop_e);
       }
