@@ -91,8 +91,8 @@ flowchart TB
 | 内核核心 | Apple XNU 8796.121.2、HakiOS 补丁与新增内核文件 | `xnu/`、内核源码与 `hakios-kernel` | 内核可启动不等于用户态、电话栈或全部驱动均可用 |
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
-| 相机数据通路 | 传感器/ISP 驱动产生帧，经 `/dev/hakios-camera` 与 HakiOS 媒体适配库 `libhakios.media.dylib` 交给原厂 `mediaserverd` 和 Camera.app | `drivers/` 的相机部分、`userland/` 的适配库与 `tools/camtuning.py` | 原厂应用的主摄拍照与 HEIC 落盘已有实测；公开源码包含四摄调色表选择修正。HEVC 编码慢、切换镜头、录像和其他高级拍摄未完成，见[相机进展与性能诊断](docs/camera-mars.md) |
-| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带及上层 Apple 通信服务 | `drivers/wifi/`、`drivers/modem/` 等 | Wi‑Fi 有部分实机记录；蓝牙不完整；蜂窝在隔离 RAM 试验里有原厂通信服务、LTE 注册与 PS 附着证据，但尚未成为稳定可用的日常电话或数据功能，且不属于可刷写的发行镜像 |
+| 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c` | 主摄默认 JPEG 秒拍（~111 ms）与 AK7314 对焦已通；手电筒 `AVFlashlight` 全链路（100%/25%/关）已通；副摄独立抓帧已通，UI 切换、录像与 HEVC 提速未完成，见[相机文档](docs/camera-mars.md) |
+| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 基本可用；蓝牙不完整；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网与 `IMS PDN`（`mux=2` IPv6 + 双 P-CSCF），`IMSA` 注册（待 `QMI_IMS_DCM` 服务）、`fPdpId=0`、通话与短信未闭环 |
 | 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
@@ -100,23 +100,23 @@ flowchart TB
 
 ## 发行附件
 
-过往版本的二进制附件曾包含独立内核、启动镜像和发行说明，不包含 Darwin 用户态或厂商固件。旧版的 `xnu4.img` 是给 ABL `fastboot` 刷入 `boot` 的镜像，内含旧启动链与旧内核；它不是 v0.5 或 v0.6 的附件，不能用它取得本文所述修正。任何刷写前都应备份原厂 `boot`，并按对应发行的 `README-FLASH.md` 核对用途、校验和与回退方法。
+各预览版附件仅包含本仓库构建产物（如独立内核 `hakios-kernel`、`README-FLASH.md`、`SHA256SUMS`），**不包含** Apple 系统文件、IPSW、厂商固件、私钥或用户态镜像。
 
-**相机调色修正在用户态源码，不在内核附件里。** 要让该修正进入正在运行的 Darwin，需要按仓库的 `userland/` 流程用你自己准备的系统文件重新构建 `root.apfs` / `system.apfs`，不能只替换内核就期待用户态调色逻辑变化。固件、IPSW 与生成的用户态镜像不随 Release 上传。
+> **注意**：`hakios-kernel` 是 Mach-O 内核载荷，**不是**可直接 `fastboot flash boot` 刷入的通用刷机包。用户态改动（如 `pdp_netd`、相机默认 JPEG、Carrier Bundles `chown`）需按 `userland/` 流程自行重建镜像后才生效。
 
-**v0.5 预览的范围。** 本预览把 Mars 上原厂语音备忘录的录音链路、音频驱动策略和 arm64 I/O 映射空间修正整理为可审查的提交，并补齐变更记录与限制说明。`v0.5-mars-preview` 的 GitHub Release 附独立文件 `hakios-kernel`（SHA‑256 `7d5f1b6fb0c59af82ca374c1c391e141be1a05181f7461bc8dc03cf14d4b44c1`）、使用说明与 `SHA256SUMS`；它是用于已有内核载荷/镜像构建流程的 Mach‑O，**不是可用 `fastboot flash boot` 直接刷入的完整启动镜像，也不是通用安装器**。本次不上传完整启动镜像、根目录 APFS、原厂服务清单或 Darwin 用户态。旧 `v0.4-mars-preview` 及更早版本的附件不代表这组修正，不能把下载旧附件后的表现归因于 v0.5。
+| 版本 | 核心内容 | 发布状态 |
+|---|---|---|
+| **`v0.10-mars-preview`** | `IMS`/`IMSA` 服务发现、门控 `modem_ims_pdn=1`（`mux=2`）、`chown(501,501)` 与 `pdp_ip0 Link` | [当前预发行](https://github.com/coldreset/hackios-mars/releases/tag/v0.10-mars-preview) |
+| `v0.9-mars-preview` | 提前临时 LTE-only（`CommCenter` 原生 4G/`460-11`/NITZ）、启用 `PM8350C` 手电筒 | 历史预发行 |
+| `v0.8-mars-preview` | JPEG 拍照提速（~96×）、`dsp_ask_to_stop(2000)` 关机修复、真实 4 格信号桥接 | 历史预发行 |
+| `v0.7-mars-preview` | 整合音频/平台/Wi-Fi/相机修复与 Trial 52–81 原生 4G LTE 数据面源码 | 历史预发行 |
+| `v0.5` / `v0.6` | 语音备忘录录音修复 / 蜂窝 bring-up 阶段诊断归档 | 历史归档 |
 
-**v0.6 预览的范围。** `v0.6-mars-preview` 公开 Mars 蜂窝 bring-up 的阶段性进展与可审查补丁，不把它包装成可用的电话功能。GitHub Release 的 `hakios-kernel`（SHA‑256 `fb35dd7f0ce238e67b1790f85f5ea5f2fbce1c33624002e89d60580f3fa0f23a`）是 Trial 50/51 使用的 Mach‑O arm64 诊断内核，附带 `README-FLASH.md` 与 `SHA256SUMS`。它依赖特定的 RAM 试验根目录、启动参数、自有 Darwin 用户态和匹配固件；这些均不随发行分发，该文件**不是可直接刷入的启动镜像、不是通用安装器，也不能单独启用蜂窝**。仓库新增的六份补丁是阶段成果归档，并非已经自动并入默认构建的完整产品实现；补丁和诊断内核也不能互相替代或声称逐字同源。旧版附件不代表 v0.6 的蜂窝结果。
-
-**v0.7 预览的范围。** `v0.7-mars-preview` 将已验证的音频（`e7073faf`）、Mars 平台（`3a818d80`）、Wi-Fi（`80ea797a`）、相机（`0bf8d8cd`）、`drivers/map` 注册（`9c6930cc`）、文档脱敏（`a894dbde`、`628c7c07`）以及 Trial 52–81 原生蜂窝桥 / IPA v4.9 / `pdp_ip0` 数据面源码（`18dcd8cb`）统一合入主分支，并通过 `tools/drivers-check.py`（95 个文件 / 12 个子系统）。**Trial 81 已在隔离 RAM 环境中通过 `pdp_ip0` 跑通真实 4G LTE 上网（27.6 MB，DNS 解析成功，HTTP/1.1 200 OK，`geod`/`WeatherWidget`/`trustd` 均 `ESTABLISHED`）**；仅在 `46011` 单卡完成端到端实测，其余 3 家运营商仅验证多运营商资源包就绪、未实卡测试。本预览仍为源码整合更新，**不附带可直刷的启动镜像、Apple 文件、固件、SIM 数据或通用安装器**。
-
-**语音备忘录修复分布在哪些层。** 驱动与内核改动在公开源码中；恢复原厂 `com.apple.voicememod.plist` 的 LaunchDaemon 注册，则需要使用者从自己持有的系统文件准备运行根目录。仓库不包含该 Apple 清单、IPSW、打包后的系统镜像或生成的用户态，也不把任何内核附件称为能够自行补回缺失服务的完整刷机包。公开源码虽已整理，但尚未据此交付可复用的完整安装器；实机结论、测试残留和回退边界见[语音备忘录修复记录](docs/voicememos-mars.md)。
-
-**相机基础拍照与性能诊断。** 在已有驱动、调色修正和原厂 Camera / Photos 的基础上，RAM 试运行复测了主摄自动取景、拍照与 HEIC 保存，并把真实成片导出后完整解码。原厂像素渲染阶段约需 0.5–1.0 秒，随后的软件 HEVC 编码通常仍需约 10–15 秒；增加线程数或更换试验质量档没有带来稳定提速，均未采用。只读调用栈诊断进一步确认：编码器确实在多个工作线程上执行，而此前怀疑的 `rootQueue.58` 热栈属于 CMCapture 的缓冲/等待路径。当前没有可发布的编码提速补丁；上述试验仅在临时 RAM 环境运行并已恢复 Android，本更新只公开进展和证据，不发布新的系统镜像、内核附件或 Apple 派生文件。测试条件、数据及未决问题见[相机进展与性能诊断](docs/camera-mars.md)。
+详细技术记录与校验值见各 Release 页面与 [更新日志](CHANGELOG.md)。
 
 ## 源码构建的当前状态
 
-仓库为 Linux 构建环境提供脚本并公开了驱动与用户态源码。`v0.7-mars-preview` 已修复 `drivers/map` 注册并通过 `tools/drivers-check.py`（95 files / 12 subsystems），但全新隔离树中直接重建仍缺少部分生成头及用户自备的 IPSW/固件输入；下列命令是开发入口，不是本预览已经验证通过的通用复现步骤。
+仓库为 Linux 构建环境提供脚本并公开了驱动与用户态源码。`v0.10-mars-preview` 已通过 `tools/drivers-check.py`（95 files / 12 subsystems），但全新隔离树中直接重建仍缺少部分生成头及用户自备的 IPSW/固件输入；下列命令是开发入口，不是本预览已经验证通过的通用复现步骤。
 
 ```sh
 git clone https://github.com/coldreset/hackios-mars.git
@@ -135,12 +135,12 @@ SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
 
 ## 已知限制
 
-- **不是完整原生手机系统**：关键的电话、短彩信、VoLTE、蓝牙音频、相机录像和稳定网络等仍有实质缺口。
-- **蜂窝数据已打通，但日常电话仍未完成**：v0.7 在隔离 RAM 试验（Trial 81）中已验证 `pdp_ip0` 跑通 27.6 MB 真实 4G LTE 流量（DNS + HTTP/1.1 200 OK + Apple 后台服务 `ESTABLISHED`）；但仅在电信 `46011` 单卡实测，其余 3 家国内运营商仅保持多运营商 bundle 就绪、未实卡测试。`CommCenter` 自身接管自动拨号、稳定信号格显示、VoLTE/IMS、语音通话、短信、eSIM 及长时稳定性仍待完成；仓库不分发 Mav17 固件、Apple 服务清单、SIM 配置或可直刷镜像。
-- **不是通用刷机包或安装器**：发行镜像由 `fastboot` 在 ABL 下显式刷写，不能由 HakiOS loader 的 fastboot 命令代刷；在 RAM 中运行开发者载荷与已刷写的 `boot` 是两种状态。
-- **发热与卡顿未解决**：CPU 能切频、TSENS 能读数，不代表已有成熟的调度和热管理；不能据单个降频原型承诺日常体验。
-- **相机仍未完整**：主摄经原厂应用拍照并保存真实 HEIC 的链路已跑通，但软件编码仍是明显瓶颈。色彩主观表现、白平衡、各镜头一致性、超广与长焦虚拟多摄、夜景、人像深度、防抖、录像及慢动作仍需逐项实测；不能把基础成片成功等同于完整相机或编码速度已修复。
-- **文档与代码可能不一致**：上游保留了较长的英文历史文档；本仓库入口与发行说明仅维护中文。遇到冲突时，以当前源码、发行附件的校验和与实机日志为准。
+- **不是完整原生手机系统**：VoLTE 语音、短彩信、蓝牙音频、相机录像与长时稳定性仍有实质缺口。
+- **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：`v0.10` 在 RAM 试验中已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ，以及 `mux=2` 专用 `IMS PDN`（真实 IPv6 + 双 P-CSCF + `MTU=1432`）。**尚待解决**：`CommCenter` 原生激活 `fPdpId=0`（提示 `context is not assigned`）、`IMSA` SIP 注册（`st=0`，SM8350 需宿主侧 `QMI_IMS_DCM` 服务）、语音通话、短信与 eSIM；仅在电信 `46011` 单卡实测。
+- **不是通用刷机包或安装器**：请优先使用纯内存（RAM）模式启动测试；任何刷写前务必备份原厂 `boot_a` / `boot_b`。
+- **发热与卡顿未解决**：CPU 调频与 TSENS 读数可用，但尚无成熟的整机调度与热管理。
+- **相机仍未完整**：主摄默认 JPEG 拍照约 111 ms 已通、手电筒 `PM8350C` 全链路已通；软件 HEVC 编码仍约 10–15 秒，超广角/长焦 UI 切换、录像、夜景与人像模式未完成。
+- **文档与代码约定**：仓库入口与发行说明以中文维护，`docs/` 保留部分上游英文技术文档；遇到冲突时以当前源码、校验和与实机日志为准。
 
 ## 仓库结构
 
