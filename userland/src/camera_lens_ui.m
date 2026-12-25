@@ -288,6 +288,7 @@ static void hakios_hide_stock_zoom(UIView *v);
 	self.currentZoom = hakios_zoom_base((int)sensor);
 	self.lastSentSensor = (int)sensor;
 	[self updateLabelsForSensor:sensor zoom:self.currentZoom];
+	if (self.superview != nil) hakios_hide_stock_zoom(self.superview);
 	if (send) {
 		char name[64];
 		snprintf(name, sizeof(name), "com.hakios.camera.lens.%ld", (long)sensor);

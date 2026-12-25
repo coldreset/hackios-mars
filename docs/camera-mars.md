@@ -130,3 +130,15 @@
 - **独立拍照闪光灯状态机（区别于持续手电筒 `TorchLevel`）**：
   - `camera_device.c` 严格分离 `user_torch_milli`（手电筒持续亮度）与 `FlashMode`（`Off / On / Auto`）：后摄 `On`（或 `Auto` 且 `lux > 420`）执行 **预闪（`400/1000` 两帧稳 AE/AWB）→ 主闪（`1000/1000`）→ 读完立即灭灯并恢复 `user_torch_milli`**，带 `1.5 s` 硬超时兜底；前摄触发 **Retina 屏幕暖白瞬闪**（`com.hakios.camera.retina_flash`）。
   - 边界说明：`drivers/camera/hakios.torch.c` 当前仍限制在 `125 mA` 安全常亮上限（尚未实现带 `FLASH_SAFETY_TIMER0` 硬超时的高电流短脉冲频闪）；且 `t4/t5` 中原厂相机默认为 `ForceFlashOff`，闪光灯状态机尚待手动打开闪光灯实拍复核。
+
+## 11. 2026-12-25 `2.2×` 成片闭环与录像管线定位（`ram-camera-batch-t6`、`ram-camera-video-t7/t8/t9`）
+
+- **`2.2×` 长焦成片 + `0.5×` 复位闭环（`ram-camera-batch-t6`）**：
+  - 修复 `rwtouch drag` 参数后，`2.2×`（`OV08A10`）两连拍产出 `IMG_0001.JPG`（**`1,951,331 B`**，编码 `188 ms`）与 `IMG_0002.JPG`（**`1,696,821 B`**，编码 `129 ms`），均为完整 JFIF JPEG；点按 `0.5×` 干净切回 `OV13B10`（`mode 5` + `camera-ov13b10.isp`）；`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错。
+  - 修复切换模式后原厂 `CAMZoomButton` 偶尔重新覆盖 `1` 的问题（`selectSensor:` 内再次调用 `hakios_hide_stock_zoom()`）。
+  - 闪光灯 UI 仍未在该脚本坐标点开（`ForceFlashOff`），待后续手动验收。
+- **原厂 `视频` 模式全链路诊断（`ram-camera-video-t7`、`t8`、`t9`）**：
+  - `t7`（`CAMUserPreferenceCaptureEncodingBehavior = 1`，请求 H.264 `'avc1'`）：成功进入 `视频` 模式并显示 `00:00:00` 与红色录制按钮，点击后切换到 `format 1` 并触发 `VideoRecordingInProgress -> true` 与开始提示音，但未产出 `.MOV`。离线检查确认 `/System/Library/VideoCodecs/H264SW.videocodec` 的 `_VCPAVCRegisterEncoder` 为空 `ret` 桩（无原生软 H.264 编码器）。
+  - `t8`（隔离包改 `CAMUserPreferenceCaptureEncodingBehavior = 0`，请求 HEVC `'hvc1'`）：同样停在 `00:00:00`。
+  - `t9`（`vdiag` 节点追踪）：证实 `BWAudioSourceNode`（1,400+ 样本）与 `MovieSink`（4,320+ 样本）均正常运转，`BWVideoCompressorNode` 成功收到第 1 帧并输出（`Compressor input #1` → `emitted sample #1`），随后 **卡在第 2 帧输入（`Compressor input #2`）后再无输出**，导致未写入 `.MOV`。同时当前 `t88` 内核未编入 `hakios.mic.c`（`/dev/hakios-mic` 不存在）。
+  - 结论：录像阻塞点已精确收窄至 **`BWVideoCompressorNode` 视频编码器**（需接入轻量软 MJPEG / OpenH264 编码器或进一步排查 `VCPHEVC` 第 2 帧卡住原因）。

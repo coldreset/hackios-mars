@@ -824,6 +824,11 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		s->ev_bias = (float)ev;
 		return 0;
 	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool on = value != NULL && value == kCFBooleanTrue;
+		say("stream: VideoRecordingInProgress -> %s", on ? "true" : "false");
+		return 0;
+	}
 	if (key_is(key, "FlashMode")) {
 		int mode = 0;
 		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
