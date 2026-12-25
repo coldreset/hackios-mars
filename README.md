@@ -30,7 +30,7 @@
 | Wi-Fi | 🟡 部分可用 | 关联、DHCP、DNS、TCP 与信号防抖可用 |
 | 蓝牙 | 🟡 部分可用 | 固件与地址回读可用，音频与配对界面未完成 |
 | 音频 | 🟡 部分可用 | 原厂语音备忘录录音/回放/重启保留已通 |
-| 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 真实流量，关机自动清理 |
+| 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
 | VoLTE / IMS | 🟡 反向通道已通 | `IMS`/`IMSA` 绑定、`770` 反向 `0x33` 已通；`IMS PDN` 在部分时段回 `9/1`，未发 `0x20` |
 | 通话与短信 | 🟡 只读已通 | `WMS 0x31`（GW `NV`/`UIM`）、`0x34` 与 `VOICE 0x41` 均回 `error=0`，业务未接通 |
@@ -136,7 +136,7 @@ SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
 ## 已知限制
 
 - **不是完整原生手机系统**：VoLTE 语音、短彩信、蓝牙音频、相机录像与长时稳定性仍有实质缺口。
-- **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：`v0.10` 在 RAM 试验中已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ，以及 `mux=2` 专用 `IMS PDN`（真实 IPv6 + 双 P-CSCF + `MTU=1432`）。**尚待解决**：`CommCenter` 原生激活 `fPdpId=0`（T103–T106 确认每 12 秒 `QMI_DMS_SET_OPERATING_MODE(RESET=4)` 循环触发 `Radio Reset` 清空 `kDataContextBB`，返回 `QMI_ERR_NO_EFFECT` 亦未终止；`AttachAPN` 停在 `Pushing` 且 `State://` 缺 `com.apple.CommCenter`）、`IMSA` SIP 注册（T107–T109 已在 `r0=8 srad=8` LTE、`VoPS` 未掉落、`IMS/IMSA` 绑定与服务 `770` 同时在线条件下实测 `profile_index=2`、`APN=IMS`、`APN=ims`，均仍回 `9/1` → `2/211` 且未发 `0x20 PDP_ACTIVATE`）、语音通话、短信与 eSIM；仅在电信 `46011` 单卡实测。
+- **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：`v0.10` 在 RAM 试验中已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ，以及 `mux=2` 专用 `IMS PDN`（真实 IPv6 + 双 P-CSCF + `MTU=1432`）。**尚待解决**：`CommCenter` 原生激活 `fPdpId=0`（T103–T106 确认每 12 秒 `QMI_DMS_SET_OPERATING_MODE(RESET=4)` 循环触发 `Radio Reset` 清空 `kDataContextBB`，返回 `QMI_ERR_NO_EFFECT` 亦未终止；`AttachAPN` 停在 `Pushing`；`pdp_netd` 在 Trial 110 补齐 `State:/`/`Setup:/` 键后 `State://` 缺键报错已归零）、`IMSA` SIP 注册（T107–T109 已在 `r0=8 srad=8` LTE、`VoPS` 未掉落、`IMS/IMSA` 绑定与服务 `770` 同时在线条件下实测 `profile_index=2`、`APN=IMS`、`APN=ims`，均仍回 `9/1` → `2/211` 且未发 `0x20 PDP_ACTIVATE`）、语音通话、短信与 eSIM；仅在电信 `46011` 单卡实测。
 - **不是通用刷机包或安装器**：请优先使用纯内存（RAM）模式启动测试；任何刷写前务必备份原厂 `boot_a` / `boot_b`。
 - **发热与卡顿未解决**：CPU 调频与 TSENS 读数可用，但尚无成熟的整机调度与热管理。
 - **相机仍未完整**：主摄默认 JPEG 拍照约 111 ms 已通、手电筒 `PM8350C` 全链路已通；软件 HEVC 编码仍约 10–15 秒，超广角/长焦 UI 切换、录像、夜景与人像模式未完成。

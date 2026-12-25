@@ -176,6 +176,33 @@ publish_sc(const char *ip_s, const char *gw_s, const char *dns_s)
 		} mutableCopy];
 		Boolean ok = SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/hakios-pdp0/IPv4"), (__bridge CFDictionaryRef)ipv4);
 		(void)SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/pdp_ip0/Link"), (__bridge CFDictionaryRef)@{ @"Active": @YES });
+		NSDictionary *cc = @{ @"Active": @YES, @"InterfaceName": @"pdp_ip0", @"PDP": @0 };
+		(void)SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/hakios-pdp0/com.apple.CommCenter"), (__bridge CFDictionaryRef)cc);
+		NSDictionary *iface = @{
+			@"DeviceName": @"pdp_ip0",
+			@"Hardware": @"com.apple.CommCenter",
+			@"Type": @"com.apple.CommCenter",
+			@"SubType": @"com.apple.CommCenter",
+		};
+		(void)SCDynamicStoreSetValue(store, CFSTR("Setup:/Network/Service/hakios-pdp0/Interface"), (__bridge CFDictionaryRef)iface);
+		CFPropertyListRef scur = SCDynamicStoreCopyValue(store, CFSTR("Setup:/Network/Global/IPv4"));
+		NSMutableDictionary *sg4 = [NSMutableDictionary dictionary];
+		NSMutableArray *order = [NSMutableArray array];
+		if (scur != NULL) {
+			if (CFGetTypeID(scur) == CFDictionaryGetTypeID()) {
+				NSDictionary *sd = (__bridge NSDictionary *)scur;
+				[sg4 addEntriesFromDictionary:sd];
+				if ([sd[@"ServiceOrder"] isKindOfClass:[NSArray class]]) {
+					[order addObjectsFromArray:sd[@"ServiceOrder"]];
+				}
+			}
+			CFRelease(scur);
+		}
+		if (![order containsObject:@"hakios-pdp0"]) {
+			[order addObject:@"hakios-pdp0"];
+			sg4[@"ServiceOrder"] = order;
+			(void)SCDynamicStoreSetValue(store, CFSTR("Setup:/Network/Global/IPv4"), (__bridge CFDictionaryRef)sg4);
+		}
 
 		if (dns_s[0] != 0) {
 			NSArray *parts = [[NSString stringWithUTF8String:dns_s] componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -221,7 +248,22 @@ clear_sc(void)
 	if (store == NULL) return;
 	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Service/hakios-pdp0/IPv4"));
 	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Service/hakios-pdp0/DNS"));
+	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Service/hakios-pdp0/com.apple.CommCenter"));
 	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Interface/pdp_ip0/Link"));
+	(void)SCDynamicStoreRemoveValue(store, CFSTR("Setup:/Network/Service/hakios-pdp0/Interface"));
+	@autoreleasepool {
+		CFPropertyListRef scur = SCDynamicStoreCopyValue(store, CFSTR("Setup:/Network/Global/IPv4"));
+		if (scur != NULL && CFGetTypeID(scur) == CFDictionaryGetTypeID()) {
+			NSMutableDictionary *sg4 = [(__bridge NSDictionary *)scur mutableCopy];
+			if ([sg4[@"ServiceOrder"] isKindOfClass:[NSArray class]]) {
+				NSMutableArray *order = [sg4[@"ServiceOrder"] mutableCopy];
+				[order removeObject:@"hakios-pdp0"];
+				sg4[@"ServiceOrder"] = order;
+				(void)SCDynamicStoreSetValue(store, CFSTR("Setup:/Network/Global/IPv4"), (__bridge CFDictionaryRef)sg4);
+			}
+		}
+		if (scur != NULL) CFRelease(scur);
+	}
 	CFRelease(store);
 }
 
@@ -246,7 +288,7 @@ main(void)
 					printf("pdp_netd: default route rc=%d\n", rrc);
 					strlcpy(last_ip, ip, sizeof(last_ip));
 					applied = true;
-					printf("pdp_netd: configured pdp_ip0 (mtu=%d)\n", mtu);
+					printf("pdp_netd: configured pdp_ip0 (mtu=%d, cc-state=1)\n", mtu);
 					fflush(stdout);
 				}
 			}

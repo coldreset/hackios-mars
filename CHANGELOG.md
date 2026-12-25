@@ -18,6 +18,9 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- userland/cellular (`pdp_netd.m`, Trial 110, pure RAM, `XL_SECS=160`, `cmdline: 599/607`, `wrapper_exit=0`, 0 SMMU faults):
+  - Publish and cleanly remove `State:/Network/Service/hakios-pdp0/com.apple.CommCenter`, `Setup:/Network/Service/hakios-pdp0/Interface`, and `Setup:/Network/Global/IPv4` `ServiceOrder` (preserving `en0`) in `userland/src/pdp_netd.m`. Verified `pdp_netd: configured pdp_ip0 (mtu=1492, cc-state=1)`, `default route rc=0`, clean teardown, and `dictionary com.apple.CommCenter in State:// is not present` dropped to `0`.
+  - Android sanity check right before Trial 110 confirmed the carrier/tower itself had live `rmnet_data2` (`UP,LOWER_UP`, `MTU 1432`, global IPv6); in XNU, `mux=1` (`ctnet`) came up at `t=130/140s` (`s=e0 gs=e0`), while `mux=2` `IMS PDN` (`p2`/`IMS`/`ims`) still returned `9/1` -> `9/1` -> `2/211` — narrowing the regression squarely to the XNU/QMI side vs Trial 100/102.
 - cellular diagnostics (Trial 109, pure RAM, `cmdline: 599/607`, `wrapper_exit=0`, 0 SMMU faults): tested a 3-way `IMS PDN` discriminator on confirmed LTE (`r0=8 srad=8`, `VoPS->false=0`) with `IMS/IMSA` bound (`imsc=e0`, `imsa b=e0 ind=e0 n=2 r=e0 st=0 s=e0`) and `QMI_IMS_DCM` service `770` live (`0x33 -> 0`). All three variants failed cleanly: `profile_index=2` (`TLV 0x31=2`) -> `ee 9/1`, uppercase `APN="IMS"` -> `ee 9/1`, lowercase `APN="ims"` -> `ee 2/211`; no `0x20 PDP_ACTIVATE` arrived. Also confirmed `mux=1` (`ctnet`) does not start until `t=120/130s`, independent of the `t=60s` `IMS PDN` attempt.
 - modem (gated `modem_ims_pdn=1`, default off; Trials 107–108, pure RAM, `wrapper_exit=0`, 0 SMMU faults):
   - Added `IMS (0x12/0x98)` and `IMSA (0x21/0x33 TLV 0x10, 0x22, 0x20, 0x21)` bind/status sequence and `WDS 0x20` `rsn/vt/vc` call-end decoding into `drivers/modem/hakios.mars_qbb_reference.cpp`.
