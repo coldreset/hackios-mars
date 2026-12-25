@@ -8,13 +8,13 @@
 
 <p align="center">
   在小米 11 Pro 上运行 XNU 与 Darwin / iOS 16.5 用户态的研究向移植<br>
-  当前预览标签：<b>v0.7-mars-preview</b><br>
+  当前预览标签：<b>v0.9-mars-preview</b><br>
   由 <a href="https://github.com/coldreset">coldreset</a> 维护 · 基于 <a href="https://github.com/oosexgang/hakios-xnu-kernel">HakiOS 上游</a>
 </p>
 
 > **预览状态与边界**
 >
-> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.7 合并了音频/平台/Wi-Fi/相机修复、脱敏清理以及隔离 RAM 试验中打通公网 4G LTE 数据（`pdp_ip0`）的原生 QBB/IPA v4.9 源码；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
+> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.9 合并了 `dsp_ask_to_stop(2000)` 关机修复、真实信号格桥接、`pdp_netd` 自动配网与清理、提前临时 LTE-only 偏好（使 `CommCenter` 原生识别 4G/LTE 与 `460-11`）、`PM8350C` 手电筒（`CONFIG_HAKIOS_TORCH=y`）、`IMS (0x12)`/`IMSA (0x21)` 服务发现与 Carrier Bundles 目录 `chown(501, 501)` 修复；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
 >
 > 本项目与 Apple、小米、高通没有关联，也不提供绕过激活、DRM 或设备锁的工具。
 
@@ -28,10 +28,10 @@
 | CPU | 部分可用 | 八核上线与频率切换有实机记录；完整负载调度、发热与功耗管理未完成 |
 | 电池与温度 | 遥测有记录，管理未完成 | 电池电压、电流、温度或充电状态有实机读数记录；TSENS 温度读数不等于整机热管理。续航、充电控制、持续降频和发热治理不属于本预览承诺 |
 | Wi-Fi | 部分可用 | QCA6490 的关联、DHCP、DNS 与 TCP 有历史验证；`80ea797a` 合入静态 PCIe 锁、ioctl 383、RSSI sysctl 与状态栏信号防抖；稳定性与长期使用未完成验收 |
-| 蜂窝与电话 | RAM 试验已打通 4G LTE 上网（`pdp_ip0`）；日常通话/短信未完成 | 隔离 RAM 试验（Trial 52–81）中，原厂 `CommCenter` 经原生 QBB 桥完成 DMS `ONLINE`、NAS `REGISTERED`/`PS_ATTACHED`/LTE、`WDS` IPv4/网关/主副 DNS/MTU 分配，并经 SM8350 IPA v4.9（`TX=2, RX=20`, `modem_ipa_ul_fallback=1`）在 `pdp_ip0` 上实测 **27.6 MB**（发 3,111 / 收 20,527 包、0 丢包、0 校验错），`example.com` DNS 解析成功、TCP `HTTP/1.1 200 OK`，`geod`/`WeatherWidget`/`trustd` 均 `ESTABLISHED`（RTT 33–47 ms）。测试根挂载全部 4 家国内官方运营商（5 个 bundle 目录）与 12 条 `460*` 符号链接；**仅在电信 `46011` 单卡完成端到端验证**，其余 3 家为多运营商包就绪、未实卡测试。**尚未完成**：`CommCenter` 自身接管自动拨号、稳定信号格显示、VoLTE/IMS、通话、短信、eSIM。早期补丁归档见 [`patches/cellular-trial50/`](patches/cellular-trial50/README.md) |
+| 蜂窝与电话 | 4G/LTE 原生识别与数据上网已通；`IMS` PDN 已拨通；通话/短信未完成 | 隔离 RAM 试验（Trial 52–100）中：`pdp_netd` 自动读取 `kern.hakios.cellular_*` 配置 `pdp_ip0`、默认路由与 `SCDynamicStore`（含 `Link` 状态）并实测 **27.18–27.6 MB** 真实系统流量（`geod`/`WeatherWidget`），关机前 `WDS 0x21` 自动清理；`dsp_ask_to_stop(2000)` 修复关机卡死（连续 `wrapper_exit=0`、`0` 次 IPA SMMU 报错）；`modem_nas_lte_only=1` 提前下发临时 `mode_pref=0x10`（`TLV 0x17=0`，不影响 Android NV）后，原厂 `CommCenter` 自主识别 `4G`、`kRatLTE`/`kLTE`、`460-11`、`attached=1`、`kNotRoaming`、`inHomeCountry=True` 与 NITZ 授时；`init.c` 补齐 `chown(501, 501)` 后 `Operator1Bundle.bundle` 正常指向 `46011`（`error=5` 归零）；QMI `WMS (0x05)`、`VOICE (0x09)`、`IMS (0x12)`（VoLTE/SMS-over-IMS/VT/UT=1）与 `IMSA (0x21)`（`TLV 0x10` 绑定）均返回 `error=0`，且 `mux=2` 专用 `IMS` PDN（`APN=ims`）成功拿到真实 IPv6、双 P-CSCF 与 `MTU=1432`（`WDS 0x21` 干净释放）。保留全部 4 家国内官方运营商（5 个 bundle 目录）与 12 条 `460*` 符号链接，**仅在电信 `46011` 单卡实测**。**尚未完成**：`CommCenter` 原生激活 `fPdpId=0`（仍报 `context is not assigned`）、`IMSA` SIP 注册（`st=0`）、VoLTE 通话、短信与 eSIM |
 | 蓝牙 | 部分可用 | 有固件下载、冷启动、复位与地址回读记录；完整蓝牙音频、配对与系统界面未完成 |
 | 音频 | 原厂语音备忘录有实机记录，整体音频未完成 | 在已安装的 Mars 候选上，用户从原厂入口录得 35 秒、回放为刚录的声音，正常重启后仍可取回；`e7073faf` 合入 CS35L41 升压控制修复（`0x21`）与电源/音量寄存器日志，`3a818d80` 补齐铃声与日常服务列表。仍不代表专业保真、长时间稳定性或全部媒体、通话音频已完成 |
-| 相机 | 部分可用，JPEG 拍照已达瞬时速度 | 纯 RAM 试验（`ram-camera-jpeg-t1`）验证：通过 `com.apple.camera.plist` 默认启用 `CAMUserPreferenceCaptureEncodingBehavior = 1`（兼容性最佳 JPEG）后，`4032×3024` 编码耗时从软件 HEVC 中位数 **10,622 ms** 降至 **111 ms**（72–134 ms，约 **96×** 提速），渲染中位数 **546 ms**；AK7314 广角对焦已实测激活并完成 2 轮 sweep（位置 372/348），IFE/DSP SMMU 0 报错；后续纯 RAM 复测（`ram-camera-jpeg-verify-t2`）已只读确认 `DCIM/100APPLE/` 写入 2 张真实 JFIF JPEG（`IMG_0001.JPG` `1,073,120 B`、`IMG_0002.JPG` `1,074,975 B`，头 `ffd8ffe0...`）。HEVC 编码仍约 10–15 秒；超广角/长焦（代码已默认关闭门控预留）、闪光灯、录像和慢动作未完成 |
+| 相机与手电筒 | JPEG 拍照瞬时完成；手电筒全链路已通 | 主摄 `com.apple.camera.plist` 默认启用 JPEG（`4032×3024` 编码从 **10,622 ms** 降至 **111 ms**，约 **96×** 提速，渲染中位数 **546 ms**，AK7314 广角对焦已激活，已验证 `DCIM/100APPLE/` 写入真实 JFIF JPEG）；副摄 `OV13B10` 超广角（`1600×1200` ~33 fps）与 `OV08A10` 长焦（`3264×1836` ~33 fps）独立硬件抓帧已通，多摄注册已默认关闭门控预留；**手电筒（`PM8350C`，`CONFIG_HAKIOS_TORCH=y`）**：`torch=1` 只读探测、`torch=2` 125 mA 实机点亮 2 秒（物理确认）、`torch=3` `/dev/hakios-torch` 全链路 `torch_test`（`AVFlashlight → FigFlashlight → mediaserverd`：`100% → 25% → 0%`）全部通过。HEVC 编码仍约 10–15 秒；录像、慢动作与多摄 UI 切换未完成 |
 | 存储 | 部分可用 | 用户态与数据卷涉及多个实验阶段；RAM 启动和写入分区是不同模式，不能把预览附件当作不会写入 `boot` 的镜像 |
 | 按键与振动 | 部分可用 | `3a818d80` 合入音量/电源键与 PMIC 真关机修复（连同 UFS/`var_store` 偏移保护及 `xnuloader`/`select-system` 更新）；振动马达未作为本预览功能启用 |
 | 传感器、GPS、NFC | 未完成 | 无本预览可用的完整实现 |
