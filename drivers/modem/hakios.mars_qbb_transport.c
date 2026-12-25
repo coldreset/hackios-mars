@@ -283,6 +283,8 @@ const uint32_t mars_qbb_coachz_services[MARS_QBB_COACHZ_SERVICE_COUNT] = {
 	0x0bu, /* UIM: SIM identity and card status. */
 	0x0cu, /* PBM: phonebook manager. */
 	0x10u, /* LOC: location. */
+	0x12u, /* IMS: IMS service configuration. */
+	0x21u, /* IMSA: IMS application registration and VoLTE status. */
 	0x1au, /* WDA: data aggregation and format negotiation. */
 	0x22u, /* COEX: coexistence. */
 	0x2au, /* DSD: data system determination. */

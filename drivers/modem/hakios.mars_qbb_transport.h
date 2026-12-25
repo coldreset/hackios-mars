@@ -136,7 +136,7 @@ void mars_qbb_bridge_del_client(uint32_t local_port);
 
 /* Initial list covering the service handlers visible in the imported bridge. */
 extern const uint32_t mars_qbb_coachz_services[];
-#define MARS_QBB_COACHZ_SERVICE_COUNT 15u
+#define MARS_QBB_COACHZ_SERVICE_COUNT 17u
 
 #ifdef __cplusplus
 }
