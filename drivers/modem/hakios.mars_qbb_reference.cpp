@@ -267,6 +267,15 @@ static int bb_wi_step;
 static uint32_t bb_wi_hdl;
 static int bb_wi_bind_e = -1, bb_wi_fam_e = -1, bb_wi_start_e = -1, bb_wi_set_e = -1, bb_wi_stop_e = -1;
 static int bb_wi_ip4, bb_wi_ip6, bb_wi_pcscf, bb_wi_mtu;
+static int bb_wi_rsn = -1, bb_wi_vty = -1, bb_wi_vcd = 0;
+#define BB_IMSA_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 4u)
+#define BB_IMSC_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 7u)
+static volatile uint32_t bb_ia_cmd; /* 1=bind(0x33), 2=ind_reg(0x22), 3=get_reg(0x20), 4=get_svc(0x21) */
+static volatile uint32_t bb_ic_cmd; /* 1=bind(0x98) */
+static int bb_ia_step, bb_ic_step;
+static int bb_ic_b = -1, bb_ia_b = -1, bb_ia_ind_e = -1, bb_ia_r_e = -1, bb_ia_r_st = -1, bb_ia_s_e = -1;
+static uint32_t bb_ia_s16, bb_ia_s17, bb_ia_ind_n, bb_ia_ind_m;
+static uint32_t bb_ia_tx, bb_ia_rx, bb_ic_rx;
 #define BB_NAS_PROBE_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 2u)
 static int bb_early_lte_sent = 0;
 static volatile uint32_t bb_nas_cmd; /* 1=get1, 2=set(0x001c,dur=0), 3=get2, 4=set(0x0010,dur=0), 5=get3 */
@@ -1470,6 +1479,43 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
 {
   if (dst_port < CBQ_PORT_BASE || dst_port >= CBQ_PORT_BASE + CBQ_MAX_CLIENTS) return 0;
   if (!bb_lock) return 1;
+  if (dst_port == BB_IMSC_PORT) {
+    const uint8_t *sdu = static_cast<const uint8_t *>(body);
+    if (size >= 7u) {
+      uint32_t type = sdu[0], msg = cbd_rd16(sdu + 3);
+      uint32_t err = (type == 2u && cbd_sdu_ok(sdu, size)) ? cbd_error(sdu, size) : 0xfffeu;
+      bb_ic_rx++;
+      if (type == 2u && msg == 0x98u) bb_ic_b = (int)err;
+    }
+    return 1;
+  }
+  if (dst_port == BB_IMSA_PORT) {
+    const uint8_t *sdu = static_cast<const uint8_t *>(body);
+    if (size >= 7u) {
+      uint32_t type = sdu[0], msg = cbd_rd16(sdu + 3);
+      uint32_t err = (type == 2u && cbd_sdu_ok(sdu, size)) ? cbd_error(sdu, size) : 0xfffeu;
+      const uint8_t *v = nullptr; uint16_t vl = 0;
+      bb_ia_rx++;
+      if (type == 4u) {
+        bb_ia_ind_n++;
+        bb_ia_ind_m = msg;
+        if (msg == 0x24u && bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 1u) bb_ia_r_st = (int)v[0];
+        if (msg == 0x24u && bb_qmi_tlv(sdu, size, 0x12u, &v, &vl) && vl >= 4u) bb_ia_r_st = (int)cbd_rd32(v);
+      } else if (type == 2u && msg == 0x33u) {
+        bb_ia_b = (int)err;
+      } else if (type == 2u && msg == 0x22u) {
+        bb_ia_ind_e = (int)err;
+      } else if (type == 2u && msg == 0x20u) {
+        bb_ia_r_e = (int)err;
+        if (bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 1u) bb_ia_r_st = (int)v[0];
+      } else if (type == 2u && msg == 0x21u) {
+        bb_ia_s_e = (int)err;
+        if (bb_qmi_tlv(sdu, size, 0x16u, &v, &vl) && vl >= 4u) bb_ia_s16 = cbd_rd32(v);
+        if (bb_qmi_tlv(sdu, size, 0x17u, &v, &vl) && vl >= 4u) bb_ia_s17 = cbd_rd32(v);
+      }
+    }
+    return 1;
+  }
   if (dst_port == BB_WDS_IMS_PORT) {
     const uint8_t *sdu = static_cast<const uint8_t *>(body);
     if (size >= 7u) {
@@ -1484,6 +1530,11 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
         bb_wi_start_e = (int)err;
         if (err == 0u && bb_qmi_tlv(sdu, size, 0x01u, &v, &vl) && vl >= 4u)
           bb_wi_hdl = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+        if (bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 2u) bb_wi_rsn = (int)cbd_rd16(v);
+        if (bb_qmi_tlv(sdu, size, 0x11u, &v, &vl) && vl >= 4u) {
+          bb_wi_vty = (int)cbd_rd16(v);
+          bb_wi_vcd = (int)(int16_t)cbd_rd16(v + 2);
+        }
       } else if (type == 2u && msg == 0x2du) {
         bb_wi_set_e = (int)err;
         if (bb_qmi_tlv(sdu, size, 0x1eu, &v, &vl) && vl >= 4u) bb_wi_ip4 = 1;
@@ -1625,6 +1676,18 @@ extern "C" void coachz_baseband_poll(void)
     bb_tx_count--;
   }
   while (r < 16 && (port = cbq_next_release(&bb_qmux))) released[r++] = port;
+  uint32_t iccmd = __atomic_exchange_n(&bb_ic_cmd, 0u, __ATOMIC_ACQ_REL);
+  uint32_t icnode = 0, icport = 0;
+  if (iccmd) {
+    const struct cbq_server *ics = cbq_server_find(&bb_qmux, 0x12u);
+    if (ics) { icnode = ics->node; icport = ics->port; } else { iccmd = 0; }
+  }
+  uint32_t iacmd = __atomic_exchange_n(&bb_ia_cmd, 0u, __ATOMIC_ACQ_REL);
+  uint32_t ianode = 0, iaport = 0;
+  if (iacmd) {
+    const struct cbq_server *ias = cbq_server_find(&bb_qmux, 0x21u);
+    if (ias) { ianode = ias->node; iaport = ias->port; } else { iacmd = 0; }
+  }
   uint32_t wicmd = __atomic_exchange_n(&bb_wi_cmd, 0u, __ATOMIC_ACQ_REL);
   uint32_t winode = 0, wiport = 0, wihdl = bb_wi_hdl;
   if (wicmd) {
@@ -1650,6 +1713,35 @@ extern "C" void coachz_baseband_poll(void)
     if (ws) { wnode = ws->node; wport = ws->port; } else { wcmd = 0; }
   }
   IOLockUnlock(bb_lock);
+  if (iccmd == 1u) {
+    /* QMI_IMS_BIND_SUBSCRIPTION (0x12/0x98): TLV 0x01=0 (primary sub) */
+    uint8_t req[14] = { 0x00, 0x01, 0x00, 0x98, 0x00, 0x07, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    bb_send(BB_IMSC_PORT, icnode, icport, req, sizeof req);
+  }
+  if (iacmd == 1u) {
+    /* QMI_IMSA_BIND_SUBSCRIPTION (0x21/0x33): TLV 0x10=0 (primary sub) */
+    uint8_t req[14] = { 0x00, 0x01, 0x00, 0x33, 0x00, 0x07, 0x00, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    bb_ia_tx++;
+    bb_send(BB_IMSA_PORT, ianode, iaport, req, sizeof req);
+  } else if (iacmd == 2u) {
+    /* QMI_IMSA_IND_REG (0x21/0x22): reg/svc/rat handover=1 */
+    uint8_t req[19] = {
+      0x00, 0x02, 0x00, 0x22, 0x00, 0x0c, 0x00,
+      0x10, 0x01, 0x00, 0x01,
+      0x11, 0x01, 0x00, 0x01,
+      0x12, 0x01, 0x00, 0x01
+    };
+    bb_ia_tx++;
+    bb_send(BB_IMSA_PORT, ianode, iaport, req, sizeof req);
+  } else if (iacmd == 3u) {
+    uint8_t req[7] = { 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x00 };
+    bb_ia_tx++;
+    bb_send(BB_IMSA_PORT, ianode, iaport, req, sizeof req);
+  } else if (iacmd == 4u) {
+    uint8_t req[7] = { 0x00, 0x04, 0x00, 0x21, 0x00, 0x00, 0x00 };
+    bb_ia_tx++;
+    bb_send(BB_IMSA_PORT, ianode, iaport, req, sizeof req);
+  }
   if (wicmd == 1u) {
     uint8_t req[22] = {
       0x00, 0x01, 0x00, 0xa2, 0x00, 0x0f, 0x00,
@@ -1811,14 +1903,26 @@ extern "C" void coachz_baseband_report(unsigned second)
     uint32_t ims_pdn = 0;
     PE_parse_boot_argn("modem_ims_pdn", &ims_pdn, sizeof(ims_pdn));
     if (ims_pdn != 0 && bb_ns_reg == 1) {
+      if (second == 30u && bb_ic_step == 0) { bb_ic_step = 1; __atomic_store_n(&bb_ic_cmd, 1u, __ATOMIC_RELEASE); }
+      if (second == 40u && bb_ia_step == 0) { bb_ia_step = 1; __atomic_store_n(&bb_ia_cmd, 1u, __ATOMIC_RELEASE); }
+      else if (second == 50u && bb_ia_step == 1) { bb_ia_step = 2; __atomic_store_n(&bb_ia_cmd, 2u, __ATOMIC_RELEASE); }
+      else if (second == 60u && bb_ia_step == 2) { bb_ia_step = 3; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 80u && bb_ia_step == 3) { bb_ia_step = 4; __atomic_store_n(&bb_ia_cmd, 4u, __ATOMIC_RELEASE); }
+      else if (second == 100u && bb_ia_step == 4) { bb_ia_step = 5; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 120u && bb_ia_step == 5) { bb_ia_step = 6; __atomic_store_n(&bb_ia_cmd, 4u, __ATOMIC_RELEASE); }
       if (second == 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
       else if (second == 50u && bb_wi_step == 1) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
       else if (second == 60u && bb_wi_step == 2) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
-      else if (second == 80u && bb_wi_step == 3) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
+      else if (second == 80u && bb_wi_step == 3 && bb_wi_hdl != 0u) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
       else if (second >= 170u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
-      if (second == 70u || second == 90u || second == 120u || second == 180u) {
-        bb_ring("[wds-ims] t=%u b=e%x f=e%x s=e%x h=%x gs=e%x ip4=%d ip6=%d pc=%d mtu=%d st=e%x\n",
+      if (second == 70u || second == 90u || second == 110u || second == 120u || second == 130u) {
+        bb_ring("[ims-p] t=%u tx=%u rx=(c%u/a%u) imsc=e%x imsa=(b=e%x ind=e%x n=%u m=0x%x r=e%x st=%d s=e%x 16=%u 17=%u)\n",
+                second, bb_ia_tx, bb_ic_rx, bb_ia_rx, bb_ic_b,
+                bb_ia_b, bb_ia_ind_e, bb_ia_ind_n, bb_ia_ind_m,
+                bb_ia_r_e, bb_ia_r_st, bb_ia_s_e, bb_ia_s16, bb_ia_s17);
+        bb_ring("[wds-ims] t=%u b=e%x f=e%x s=e%x h=%x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d st=e%x\n",
                 second, bb_wi_bind_e, bb_wi_fam_e, bb_wi_start_e, bb_wi_hdl,
+                bb_wi_rsn, bb_wi_vty, bb_wi_vcd,
                 bb_wi_set_e, bb_wi_ip4, bb_wi_ip6, bb_wi_pcscf, bb_wi_mtu, bb_wi_stop_e);
       }
     }
