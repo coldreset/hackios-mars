@@ -5987,7 +5987,6 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	uint8_t answer[96];
 	uint16_t transaction, message_id;
 	size_t shown;
-	size_t body_length;
 	size_t reply_size;
 
 	(void)context;
@@ -6021,28 +6020,14 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	answer[11] = 0;
 	answer[12] = 0;
 	answer[13] = 0;
-	if (message_id == 0x2e || message_id == 0x23 || message_id == 0x34 || message_id == 0x33) {
-		/*
-		 * These are the exact bodies the vendor's stripped lib-imscommon.so
-		 * handlers hand to qmi_csi_send_resp on Android:
-		 *   0x23 LINK_ADDR:            8 zero bytes  (0x79b80..0x79b90)
-		 *   0x2e REGISTER_APP_STATE:  16 zero bytes  (0x79f2c..0x79f40)
-		 *   0x34 SERVICE_ENABLE:       8 zero bytes  (0x7a514..0x7a528)
-		 *   0x33 SUB_DESTROY_INSTANCE: 8 zero bytes  (0x7a37c..0x7a390)
-		 * The previous seven-byte TLV2 result was not the vendor's reply.
-		 */
-		body_length = message_id == 0x2e ? 16 : 8;
-		answer[5] = (uint8_t)body_length;
-		answer[6] = (uint8_t)(body_length >> 8);
-		memset(answer + 7, 0, body_length);
-		reply_size = 7 + body_length;
-		tell("mpss: imsd: vendor-exact response message=%#x bytes=%zu zeros=%zu\n",
-		    message_id, reply_size, body_length);
-	} else {
-		reply_size = 14;
-		tell("mpss: imsd: fallback TLV2 acknowledgement message=%#x bytes=%zu\n",
-		    message_id, reply_size);
-	}
+	/*
+	 * qmi_csi_send_resp() IDL-encodes the C struct (8B qmi_response_type_v01
+	 * for 0x23/0x33/0x34, 16B for 0x2e) into the standard 7B QMI wire TLV 0x02
+	 * (02 04 00 00 00 00 00), giving a 14-byte QMI response.
+	 */
+	reply_size = 14;
+	tell("mpss: imsd: TLV2 response message=%#x bytes=%zu\n",
+	    message_id, reply_size);
 	tell("mpss: imsd: acknowledgement of message %#x -> %d\n", message_id,
 	    qrtr_send(imsd_test_port, node, port, answer, reply_size));
 }
