@@ -8590,10 +8590,32 @@ imsd_dcm_notify_ready(void)
 	n = at - 7;
 	indication[5] = (uint8_t)n;
 	indication[6] = (uint8_t)(n >> 8);
-	tell("mpss: imsd: DCM PDP_ACTIVATE_IND attempt=%u pdp=%u seq=%u inst=%u family=IPv6 address=%s\n",
-	    imsd_dcm_indications, (unsigned)pdp_id, cookie, instance, address);
+	tell("mpss: imsd: DCM PDP_ACTIVATE_IND attempt=%u pdp=%u seq=%u inst=%u family=IPv6 iplen=%zu\n",
+	    imsd_dcm_indications, (unsigned)pdp_id, cookie, instance, iplen);
 	sent = qrtr_send(imsd_test_port, node, port, indication, at);
 	tell("mpss: imsd: DCM PDP_ACTIVATE_IND bytes=%zu -> %d\n", at, sent);
+}
+
+void hakios_imsd_dcm_set_bearer_ipv6(const uint8_t ipv6[16]);
+void
+hakios_imsd_dcm_set_bearer_ipv6(const uint8_t ipv6[16])
+{
+	bool active, notified;
+	size_t iplen;
+
+	lck_mtx_lock(&ims_lock);
+	hakios_ims_ip6_string(ims_ip_string, sizeof(ims_ip_string), ipv6);
+	iplen = strlen(ims_ip_string);
+	ims_ipv6 = true;
+	ims_ready = (iplen != 0);
+	active = imsd_dcm_active;
+	notified = imsd_dcm_notified;
+	lck_mtx_unlock(&ims_lock);
+	tell("mpss: imsd: native mux2 bearer IPv6 ready iplen=%zu active=%d notified=%d\n",
+	    iplen, active ? 1 : 0, notified ? 1 : 0);
+	if (iplen != 0) {
+		imsd_dcm_notify_ready();
+	}
 }
 
 static void

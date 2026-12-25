@@ -268,6 +268,9 @@ static uint32_t bb_wi_hdl;
 static int bb_wi_bind_e = -1, bb_wi_fam_e = -1, bb_wi_start_e = -1, bb_wi_set_e = -1, bb_wi_stop_e = -1;
 static int bb_wi_ip4, bb_wi_ip6, bb_wi_pcscf, bb_wi_mtu;
 static int bb_wi_rsn = -1, bb_wi_vty = -1, bb_wi_vcd = 0;
+static uint8_t bb_wi_ip6_addr[16];
+static volatile uint32_t bb_wi_ip6_notify;
+extern "C" void hakios_imsd_dcm_set_bearer_ipv6(const uint8_t ipv6[16]);
 #define BB_IMSA_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 4u)
 #define BB_IMSC_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 7u)
 static volatile uint32_t bb_ia_cmd; /* 1=bind(0x33), 2=ind_reg(0x22), 3=get_reg(0x20), 4=get_svc(0x21) */
@@ -1538,7 +1541,11 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
       } else if (type == 2u && msg == 0x2du) {
         bb_wi_set_e = (int)err;
         if (bb_qmi_tlv(sdu, size, 0x1eu, &v, &vl) && vl >= 4u) bb_wi_ip4 = 1;
-        if (bb_qmi_tlv(sdu, size, 0x25u, &v, &vl) && vl >= 17u) bb_wi_ip6 = 1;
+        if (bb_qmi_tlv(sdu, size, 0x25u, &v, &vl) && vl >= 17u) {
+          bb_wi_ip6 = 1;
+          memcpy(bb_wi_ip6_addr, v, 16);
+          __atomic_store_n(&bb_wi_ip6_notify, 1u, __ATOMIC_RELEASE);
+        }
         if (bb_qmi_tlv(sdu, size, 0x2bu, &v, &vl) && vl >= 1u) bb_wi_pcscf |= 1;
         if (bb_qmi_tlv(sdu, size, 0x2cu, &v, &vl) && vl >= 1u) bb_wi_pcscf |= 2;
         if (bb_qmi_tlv(sdu, size, 0x29u, &v, &vl) && vl >= 4u) bb_wi_mtu = (int)cbd_rd16(v);
@@ -1712,7 +1719,13 @@ extern "C" void coachz_baseband_poll(void)
     const struct cbq_server *ws = cbq_server_find(&bb_qmux, 1u);
     if (ws) { wnode = ws->node; wport = ws->port; } else { wcmd = 0; }
   }
+  uint32_t wi_ip6_go = __atomic_exchange_n(&bb_wi_ip6_notify, 0u, __ATOMIC_ACQ_REL);
+  uint8_t wi_ip6_copy[16];
+  if (wi_ip6_go) memcpy(wi_ip6_copy, bb_wi_ip6_addr, 16);
   IOLockUnlock(bb_lock);
+  if (wi_ip6_go) {
+    hakios_imsd_dcm_set_bearer_ipv6(wi_ip6_copy);
+  }
   if (iccmd == 1u) {
     /* QMI_IMS_BIND_SUBSCRIPTION (0x12/0x98): TLV 0x01=0 (primary sub) */
     uint8_t req[14] = { 0x00, 0x01, 0x00, 0x98, 0x00, 0x07, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -1756,9 +1769,9 @@ extern "C" void coachz_baseband_poll(void)
     };
     bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
   } else if (wicmd == 3u) {
-    uint8_t req[17] = {
-      0x00, 0x03, 0x00, 0x20, 0x00, 0x0a, 0x00,
-      0x14, 0x03, 0x00, 'i', 'm', 's',
+    uint8_t req[23] = {
+      0x00, 0x03, 0x00, 0x20, 0x00, 0x10, 0x00,
+      0x14, 0x09, 0x00, 'l', 'i', 'n', 'k', 'l', 'o', 'c', 'a', 'l',
       0x19, 0x01, 0x00, 0x06
     };
     bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
