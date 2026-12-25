@@ -8,13 +8,13 @@
 
 <p align="center">
   在小米 11 Pro 上运行 XNU 与 Darwin / iOS 16.5 用户态的研究向移植<br>
-  当前预览标签：<b>v0.10-mars-preview</b><br>
+  当前预览标签：<b>v0.11-mars-preview</b><br>
   由 <a href="https://github.com/coldreset">coldreset</a> 维护 · 基于 <a href="https://github.com/oosexgang/hakios-xnu-kernel">HakiOS 上游</a>
 </p>
 
 > **预览状态与边界**
 >
-> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.10 已支持 4G/LTE 原生识别、可选 `IMS PDN`（`mux=2`）、蜂窝上网、`PM8350C` 手电筒与 JPEG 秒拍；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
+> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.11 已支持 4G/LTE 原生识别、蜂窝上网（27 MB+）、`QMI_IMS_DCM 770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA REGISTERING` 状态迁移、`PM8350C` 手电筒与 JPEG 秒拍；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
 >
 > 本项目与 Apple、小米、高通没有关联，也不提供绕过激活、DRM 或设备锁的工具。
 
@@ -92,7 +92,7 @@ flowchart TB
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
 | 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c` | 主摄默认 JPEG 秒拍（~111 ms）与 AK7314 对焦已通；手电筒 `AVFlashlight` 全链路（100%/25%/关）已通；副摄独立抓帧已通，UI 切换、录像与 HEVC 提速未完成，见[相机文档](docs/camera-mars.md) |
-| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 基本可用；蓝牙不完整；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–124a 8/8 吻合 `0x20`/`0x33` 竞态，且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
+| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 基本可用；蓝牙不完整；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–125d 12/12 吻合 `0x20`/`0x33` 竞态（`MCFG` 恒在 `+10,158 ms`，`0x33` 恒在其后 `+890 ms`），且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
 | 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
@@ -106,6 +106,7 @@ flowchart TB
 
 | 版本 | 核心内容 | 发布状态 |
 |---|---|---|
+| **`v0.11-mars-preview`** | `770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA 0x20/0x23 REGISTERING`、`State://` 修复与 `t_ms` 打点（`27.5 MB` 蜂窝流量） | 已发布（预发布） |
 | **`v0.10-mars-preview`** | `IMS`/`IMSA` 服务发现、门控 `modem_ims_pdn=1`（`mux=2`）、`chown(501,501)` 与 `pdp_ip0 Link` | [当前预发行](https://github.com/coldreset/hackios-mars/releases/tag/v0.10-mars-preview) |
 | `v0.9-mars-preview` | 提前临时 LTE-only（`CommCenter` 原生 4G/`460-11`/NITZ）、启用 `PM8350C` 手电筒 | 历史预发行 |
 | `v0.8-mars-preview` | JPEG 拍照提速（~96×）、`dsp_ask_to_stop(2000)` 关机修复、真实 4 格信号桥接 | 历史预发行 |
