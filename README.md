@@ -32,7 +32,7 @@
 | 音频 | 🟡 部分可用 | 原厂语音备忘录录音/回放/重启保留已通 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
-| VoLTE / IMS | 🟡 已进 `REGISTERING` | `PDP_ACTIVATE_IND` 后基带立即上报 `IMSA 0x23` `REGISTERING`（无报错）；未到 `REGISTERED` |
+| VoLTE / IMS | 🟡 `0x20`/`0x23` 均 `REGISTERING` | `IMSA 0x20` 已从 `12=0`（带错误 TLV）变为 `12=1`（清错）；未到 `REGISTERED` |
 | 通话与短信 | 🟡 只读已通 | `WMS 0x31`（GW `NV`/`UIM`）、`0x34` 与 `VOICE 0x41` 均回 `error=0`，业务未接通 |
 | 相机（主摄） | ✅ JPEG 可用 | `4032×3024` JPEG 编码约 111 ms，对焦正常 |
 | 相机（副摄） | 🟡 仅抓帧 | 超广角/长焦独立抓帧 ~33 fps，UI 切换未接通 |
@@ -92,7 +92,7 @@ flowchart TB
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
 | 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c` | 主摄默认 JPEG 秒拍（~111 ms）与 AK7314 对焦已通；手电筒 `AVFlashlight` 全链路（100%/25%/关）已通；副摄独立抓帧已通，UI 切换、录像与 HEVC 提速未完成，见[相机文档](docs/camera-mars.md) |
-| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 基本可用；蓝牙不完整；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–123 7/7 吻合 `0x20`/`0x33` 竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
+| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 基本可用；蓝牙不完整；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–124a 8/8 吻合 `0x20`/`0x33` 竞态，且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
 | 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 

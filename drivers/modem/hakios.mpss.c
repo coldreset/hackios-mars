@@ -5995,8 +5995,8 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	}
 	transaction = (uint16_t)(message[1] | message[2] << 8);
 	message_id = (uint16_t)(message[3] | message[4] << 8);
-	tell("mpss: imsd: request from node %u port %u flags=%#x transaction=%#x message=%#x bytes=%zu\n", node, port,
-	    message[0], transaction, message_id, length);
+	tell("mpss: imsd: request from node %u port %u flags=%#x transaction=%#x message=%#x bytes=%zu t_ms=%llu mcfg=%d\n", node, port,
+	    message[0], transaction, message_id, length, (unsigned long long)(now_us() / 1000ull), mcfg_seen ? 1 : 0);
 	shown = length < 128 ? length : 128;
 		for (size_t at = 0; at < shown; at++) {
 			tell("%s%02x", at == 0 ? "mpss: imsd: raw " : " ", message[at]);
@@ -6080,7 +6080,8 @@ rmtfs_start(void)
 			our_servers[4].service = 770;
 			our_servers[4].instance = 1;
 			our_servers[4].port = imsd_test_port->number;
-			tell("mpss: imsd: advertising service 770 version 1 instance 0 on QRTR port %u\n", imsd_test_port->number);
+			tell("mpss: imsd: advertising service 770 version 1 instance 0 on QRTR port %u t_ms=%llu\n",
+			    imsd_test_port->number, (unsigned long long)(now_us() / 1000ull));
 		}
 	}
 	return true;
@@ -6513,7 +6514,8 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	if (!mcfg_seen && strnstr(name, "mcfg", strlen(name)) != NULL) {
 		mcfg_seen = true;
 		strlcpy(mcfg_name, name, sizeof(mcfg_name));
-		tell("mpss: tftp: MCFG input observed (%s); IMS readiness may proceed after data is stable\n", mcfg_name);
+		tell("mpss: tftp: MCFG input observed (%s) t_ms=%llu; IMS readiness may proceed after data is stable\n",
+		    mcfg_name, (unsigned long long)(now_us() / 1000ull));
 	}
 	{
 		bool borrowed = t->borrowed;

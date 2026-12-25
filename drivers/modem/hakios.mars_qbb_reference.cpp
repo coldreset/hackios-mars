@@ -1537,7 +1537,19 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
         bb_ia_ind_e = (int)err;
       } else if (type == 2u && msg == 0x20u) {
         bb_ia_r_e = (int)err;
-        if (bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 1u) bb_ia_r_st = (int)v[0];
+        int t10 = -1, t11 = -1; uint32_t t12 = 0; char tlvs[48]; int tp = 0; tlvs[0] = 0;
+        uint32_t total = cbd_rd16(sdu + 5);
+        uint32_t end = (7u + total < size) ? (7u + total) : size;
+        for (uint32_t off = 7u; off + 3u <= end && tp < (int)sizeof(tlvs) - 10;) {
+          uint8_t tid = sdu[off]; uint16_t tlen = cbd_rd16(sdu + off + 1);
+          off += 3u; if (off + tlen > end) break;
+          tp += snprintf(tlvs + tp, sizeof(tlvs) - (size_t)tp, "%s%x:%u", tp ? "," : "", tid, (unsigned)tlen);
+          off += tlen;
+        }
+        if (bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 1u) { t10 = (int)v[0]; bb_ia_r_st = t10; }
+        if (bb_qmi_tlv(sdu, size, 0x11u, &v, &vl) && vl >= 2u) t11 = (int)cbd_rd16(v);
+        if (bb_qmi_tlv(sdu, size, 0x12u, &v, &vl) && vl >= 4u) t12 = cbd_rd32(v);
+        bb_ring("[imsa-rsp] m=0x20 e=%x tlv=(%s) 10=%d 11=%d 12=%u\n", err, tlvs, t10, t11, t12);
       } else if (type == 2u && msg == 0x21u) {
         bb_ia_s_e = (int)err;
         if (bb_qmi_tlv(sdu, size, 0x16u, &v, &vl) && vl >= 4u) bb_ia_s16 = cbd_rd32(v);
@@ -1943,19 +1955,23 @@ extern "C" void coachz_baseband_report(unsigned second)
     uint32_t ims_pdn = 0;
     PE_parse_boot_argn("modem_ims_pdn", &ims_pdn, sizeof(ims_pdn));
     if (ims_pdn != 0 && bb_ns_reg == 1) {
-      if (second == 30u && bb_ic_step == 0) { bb_ic_step = 1; __atomic_store_n(&bb_ic_cmd, 1u, __ATOMIC_RELEASE); }
+      if (second >= 20u && bb_ic_step == 0) { bb_ic_step = 1; __atomic_store_n(&bb_ic_cmd, 1u, __ATOMIC_RELEASE); }
       if (second == 40u && bb_ia_step == 0) { bb_ia_step = 1; __atomic_store_n(&bb_ia_cmd, 1u, __ATOMIC_RELEASE); }
       else if (second == 50u && bb_ia_step == 1) { bb_ia_step = 2; __atomic_store_n(&bb_ia_cmd, 2u, __ATOMIC_RELEASE); }
       else if (second == 60u && bb_ia_step == 2) { bb_ia_step = 3; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       else if (second == 80u && bb_ia_step == 3) { bb_ia_step = 4; __atomic_store_n(&bb_ia_cmd, 4u, __ATOMIC_RELEASE); }
       else if (second == 100u && bb_ia_step == 4) { bb_ia_step = 5; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       else if (second == 120u && bb_ia_step == 5) { bb_ia_step = 6; __atomic_store_n(&bb_ia_cmd, 4u, __ATOMIC_RELEASE); }
+      else if (second == 140u && bb_ia_step == 6) { bb_ia_step = 7; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 160u && bb_ia_step == 7) { bb_ia_step = 8; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 180u && bb_ia_step == 8) { bb_ia_step = 9; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 200u && bb_ia_step == 9) { bb_ia_step = 10; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       if (second >= 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
       else if (second >= 50u && bb_wi_step == 1) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
-      else if (second >= 60u && bb_wi_step == 2 && bb_ns_r0 == 8 && bb_ia_b == 0) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (bb_wi_step == 2 && bb_ns_r0 == 8 && bb_ia_b == 0) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
       else if (bb_wi_step == 3 && bb_wi_hdl != 0u) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
-      else if (second >= 170u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
-      if (second == 70u || second == 90u || second == 110u || second == 120u || second == 130u || second == 140u || second == 150u) {
+      else if (second >= 210u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
+      if (second == 70u || second == 90u || second == 110u || second == 130u || second == 150u || second == 170u || second == 190u || second == 205u) {
         bb_ring("[ims-p] t=%u tx=%u rx=(c%u/a%u) imsc=e%x imsa=(b=e%x ind=e%x n=%u m=0x%x r=e%x st=%d s=e%x 16=%u 17=%u)\n",
                 second, bb_ia_tx, bb_ic_rx, bb_ia_rx, bb_ic_b,
                 bb_ia_b, bb_ia_ind_e, bb_ia_ind_n, bb_ia_ind_m,
