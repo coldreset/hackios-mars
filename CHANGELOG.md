@@ -18,6 +18,7 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- modem (gated `modem_ims_pdn=1`, default off): add `mux=2` `APN=ims` IPv6 PDN helper in `drivers/modem/hakios.mars_qbb_reference.cpp` (dials at `t=60s` once LTE settles, logs `ip4/ip6/pcscf/mtu` flags only, clean `WDS 0x21` release at `t>=170s`). Verified Trial 100 (`s=e0`, `gs=e0`, `ip6=1`, `pc=3`, `mtu=1432`, `st=e0`) and Trial 101 (`IMSA_INDICATION_REGISTER 0x0022` = `e0`, unsolicited `m=0x24` indications received, `0x21` `16:4=2 17:4=1`; confirmed `t=40s` `radio=12` returns `s=ee vt=9 vc=1` so waiting for `t=60s` LTE settlement is required)
 - docs/branches: remove fully merged stale remote branches (`fix/mars-voicememos-audio`, `release`), keeping single `main` branch plus release tags
 - userland (`ffaa1fa8`, verified in Trial 99): `chown(501, 501)` on writable Carrier Bundles directories in `userland/src/init.c` (`Operator1Bundle.bundle` symlink now resolves to `46011`, `domain=1 error=5` gone) and publish/clear `State:/Network/Interface/pdp_ip0/Link` in `userland/src/pdp_netd.m`
 - modem (`142a056d`, verified in Trials 98–100): register QMI `IMS (0x12)` and `IMSA (0x21)` in `mars_qbb_coachz_services` (`15 -> 17`); read-only probes returned `error=0` for `WMS 0x34`, `VOICE 0x41`, `IMS 0x98/0x90`, and `IMSA 0x33 (TLV 0x10)/0x20/0x21`, and a `mux=2` `APN=ims` PDN test obtained real IPv6, both P-CSCF TLVs, and `MTU=1432` with clean `WDS 0x21` teardown

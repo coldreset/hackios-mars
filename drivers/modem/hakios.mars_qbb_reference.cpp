@@ -260,6 +260,13 @@ static int bb_send_udp_dns(uint32_t src_ip, uint32_t dst_ip)
 static uint32_t bb_wp_ind_n;
 
 
+/* Optional gated IMS PDN bring-up (modem_ims_pdn=1): mux=2, APN="ims", IPv6; default off. */
+#define BB_WDS_IMS_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 8u)
+static volatile uint32_t bb_wi_cmd; /* 1=bind_mux2, 2=set_fam6, 3=start_ims, 4=get_set, 5=stop_ims */
+static int bb_wi_step;
+static uint32_t bb_wi_hdl;
+static int bb_wi_bind_e = -1, bb_wi_fam_e = -1, bb_wi_start_e = -1, bb_wi_set_e = -1, bb_wi_stop_e = -1;
+static int bb_wi_ip4, bb_wi_ip6, bb_wi_pcscf, bb_wi_mtu;
 #define BB_NAS_PROBE_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 2u)
 static int bb_early_lte_sent = 0;
 static volatile uint32_t bb_nas_cmd; /* 1=get1, 2=set(0x001c,dur=0), 3=get2, 4=set(0x0010,dur=0), 5=get3 */
@@ -1463,6 +1470,33 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
 {
   if (dst_port < CBQ_PORT_BASE || dst_port >= CBQ_PORT_BASE + CBQ_MAX_CLIENTS) return 0;
   if (!bb_lock) return 1;
+  if (dst_port == BB_WDS_IMS_PORT) {
+    const uint8_t *sdu = static_cast<const uint8_t *>(body);
+    if (size >= 7u) {
+      uint32_t type = sdu[0], msg = cbd_rd16(sdu + 3);
+      uint32_t err = (type == 2u && cbd_sdu_ok(sdu, size)) ? cbd_error(sdu, size) : 0xfffeu;
+      const uint8_t *v = nullptr; uint16_t vl = 0;
+      if (type == 2u && msg == 0xa2u) {
+        bb_wi_bind_e = (int)err;
+      } else if (type == 2u && msg == 0x4du) {
+        bb_wi_fam_e = (int)err;
+      } else if (type == 2u && msg == 0x20u) {
+        bb_wi_start_e = (int)err;
+        if (err == 0u && bb_qmi_tlv(sdu, size, 0x01u, &v, &vl) && vl >= 4u)
+          bb_wi_hdl = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+      } else if (type == 2u && msg == 0x2du) {
+        bb_wi_set_e = (int)err;
+        if (bb_qmi_tlv(sdu, size, 0x1eu, &v, &vl) && vl >= 4u) bb_wi_ip4 = 1;
+        if (bb_qmi_tlv(sdu, size, 0x25u, &v, &vl) && vl >= 17u) bb_wi_ip6 = 1;
+        if (bb_qmi_tlv(sdu, size, 0x2bu, &v, &vl) && vl >= 1u) bb_wi_pcscf |= 1;
+        if (bb_qmi_tlv(sdu, size, 0x2cu, &v, &vl) && vl >= 1u) bb_wi_pcscf |= 2;
+        if (bb_qmi_tlv(sdu, size, 0x29u, &v, &vl) && vl >= 4u) bb_wi_mtu = (int)cbd_rd16(v);
+      } else if (type == 2u && msg == 0x21u) {
+        bb_wi_stop_e = (int)err;
+      }
+    }
+    return 1;
+  }
   if (dst_port == BB_NAS_PROBE_PORT) {
     const uint8_t *sdu = static_cast<const uint8_t *>(body);
     if (size >= 7u) {
@@ -1591,6 +1625,12 @@ extern "C" void coachz_baseband_poll(void)
     bb_tx_count--;
   }
   while (r < 16 && (port = cbq_next_release(&bb_qmux))) released[r++] = port;
+  uint32_t wicmd = __atomic_exchange_n(&bb_wi_cmd, 0u, __ATOMIC_ACQ_REL);
+  uint32_t winode = 0, wiport = 0, wihdl = bb_wi_hdl;
+  if (wicmd) {
+    const struct cbq_server *ws2 = cbq_server_find(&bb_qmux, 1u);
+    if (ws2) { winode = ws2->node; wiport = ws2->port; } else { wicmd = 0; }
+  }
   uint32_t ncmd = __atomic_exchange_n(&bb_nas_cmd, 0u, __ATOMIC_ACQ_REL);
   uint32_t nnode = 0, nport = 0;
   if (ncmd) {
@@ -1610,6 +1650,41 @@ extern "C" void coachz_baseband_poll(void)
     if (ws) { wnode = ws->node; wport = ws->port; } else { wcmd = 0; }
   }
   IOLockUnlock(bb_lock);
+  if (wicmd == 1u) {
+    uint8_t req[22] = {
+      0x00, 0x01, 0x00, 0xa2, 0x00, 0x0f, 0x00,
+      0x10, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+      0x11, 0x01, 0x00, 0x02
+    };
+    bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
+  } else if (wicmd == 2u) {
+    uint8_t req[11] = {
+      0x00, 0x02, 0x00, 0x4d, 0x00, 0x04, 0x00,
+      0x01, 0x01, 0x00, 0x06
+    };
+    bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
+  } else if (wicmd == 3u) {
+    uint8_t req[17] = {
+      0x00, 0x03, 0x00, 0x20, 0x00, 0x0a, 0x00,
+      0x14, 0x03, 0x00, 'i', 'm', 's',
+      0x19, 0x01, 0x00, 0x06
+    };
+    bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
+  } else if (wicmd == 4u) {
+    uint8_t req[14] = {
+      0x00, 0x04, 0x00, 0x2d, 0x00, 0x07, 0x00,
+      0x10, 0x04, 0x00, 0xff, 0xff, 0x03, 0x00
+    };
+    bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
+  } else if (wicmd == 5u && wihdl != 0u && wihdl != 0xffffffffu) {
+    uint8_t req[14] = {
+      0x00, 0x05, 0x00, 0x21, 0x00, 0x07, 0x00,
+      0x01, 0x04, 0x00,
+      (uint8_t)(wihdl & 0xffu), (uint8_t)((wihdl >> 8) & 0xffu),
+      (uint8_t)((wihdl >> 16) & 0xffu), (uint8_t)((wihdl >> 24) & 0xffu)
+    };
+    bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
+  }
   if (ncmd == 1u || ncmd == 3u || ncmd == 5u) {
     uint8_t req[7] = { 0x00, (uint8_t)ncmd, 0x00, 0x34, 0x00, 0x00, 0x00 };
     bb_send(BB_NAS_PROBE_PORT, nnode, nport, req, sizeof req);
@@ -1732,6 +1807,22 @@ extern "C" void coachz_baseband_report(unsigned second)
   bb_ring("[dms-st] t=%u rx=%u g1=%d(e%x) rsn=0x%x hw=%d s0a=e%x g2=%d s1=e%x s0b=e%x g3=%d gf=%d\n",
           second, bb_dms_probe_rx_n, bb_dp_g1_m, bb_dp_g1_e, bb_dp_reason, bb_dp_hw,
           bb_dp_s0a_e, bb_dp_g2_m, bb_dp_s1_e, bb_dp_s0b_e, bb_dp_g3_m, bb_dp_gf_m);
+  {
+    uint32_t ims_pdn = 0;
+    PE_parse_boot_argn("modem_ims_pdn", &ims_pdn, sizeof(ims_pdn));
+    if (ims_pdn != 0 && bb_ns_reg == 1) {
+      if (second == 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
+      else if (second == 50u && bb_wi_step == 1) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
+      else if (second == 60u && bb_wi_step == 2) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 80u && bb_wi_step == 3) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
+      else if (second >= 170u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
+      if (second == 70u || second == 90u || second == 120u || second == 180u) {
+        bb_ring("[wds-ims] t=%u b=e%x f=e%x s=e%x h=%x gs=e%x ip4=%d ip6=%d pc=%d mtu=%d st=e%x\n",
+                second, bb_wi_bind_e, bb_wi_fam_e, bb_wi_start_e, bb_wi_hdl,
+                bb_wi_set_e, bb_wi_ip4, bb_wi_ip6, bb_wi_pcscf, bb_wi_mtu, bb_wi_stop_e);
+      }
+    }
+  }
   if (second == 10u && bb_np_step_sent == 0) { bb_np_step_sent = 1; __atomic_store_n(&bb_nas_cmd, 1u, __ATOMIC_RELEASE); }
   else if (second == 20u && bb_np_step_sent == 1) {
     if (bb_early_lte_sent || (bb_ns_reg == 1 && bb_ns_r0 == 8)) {
