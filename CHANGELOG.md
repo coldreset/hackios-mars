@@ -18,6 +18,7 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- cellular diagnostics (Trial 123, same `5141c192` kernel, pure RAM, `XL_SECS=220`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=968/989`): **7-for-7 correlation confirmed** — modem `770` skipped `0x20` before `MCFG` (`+10s`) and sent `txn=0x6 = 0x33` at `+11s`, yielding `WDS 0x20` `s=ee 9/1`, `[imsa-rsp] m=0x20 e=0 10=0 12=0`, and `[imsa-ind] m=0x24 tlv=(16:4)`. Cellular data stayed intact (**27.7 MB**).
 - cellular diagnostics (Android `/proc/net/dev` proof + Trial 122, pure RAM, `XL_SECS=220`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=977/1000`):
   - **Android AP `IPA` proof**: after a real VoLTE call on `mars`, `/proc/net/dev` showed `rmnet_data0` (`linklocal`) at 13 RX / 15 TX and `rmnet_data1` (`IMS PDN`) at only **6 RX / 12 TX** (vs `rmnet_data2` `CTNET` 429 RX / 538 TX), confirming SIP registration, call signaling, and RTP stay inside MPSS and bypass AP `IPA` `mux=2`.
   - **Trial 122** (6-for-6 correlation with T117–T121): modem `770` hit `txn=0x6 = 0x33`, yielding `WDS 0x20` `s=ee 9/1`, `[imsa-rsp] m=0x20 e=0 tlv=(2:4,10:1,11:2,12:4,14:4) 10=0 12=0`, and `[imsa-ind] m=0x24 tlv=(16:4)`. Cellular data stayed intact (**27.6 MB**).
