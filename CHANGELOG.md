@@ -18,6 +18,10 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- modem (`IMSA` indication decoder & `9/1` correlation, Trial 120, pure RAM, `XL_SECS=170`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=767/788`):
+  - Verified `QMI_IMS_DCM 0x20 IND` (`m[2]`) and `0x23/0x33/0x34` RSP IDL bytecode directly from vendor `lib-imscommon.so`: IPv6 `family=1`, 1 B `ipaddr_len`, matching `hakios.mpss.c` byte-for-byte.
+  - Added `[imsa-ind]` TLV decoding for `IMSA 0x23/0x24` in `drivers/modem/hakios.mars_qbb_reference.cpp` (Trial 120 captured `m=0x24 tlv=(16:4)`).
+  - **4-trial correlation (Trials 117–120)**: `WDS 0x20` (`mux=2`) succeeded (`s=e0 ip6=1 pc=3 mtu=1432`) in **both** runs where modem `770` sent `txn=0x6 = 0x20 PDP_ACTIVATE` (T118, T119, `IMSA n=0` at `t=70s`), and returned `s=ee 9/1` in **both** runs where modem sent `txn=0x6 = 0x33 SUB_DESTROY_INSTANCE` instead (T117, T120, `IMSA n=2 m=0x24` at `t=70s`) — pinpointing the `t~4s` boot race as the cause of `9/1` vs `s=e0`. Cellular data stayed intact (**27.4 MB**).
 - modem (`QMI_IMS_DCM` `PDP_ACTIVATE_IND` bridge, Trial 119, pure RAM, `XL_SECS=170`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=782/803`):
   - Export `hakios_imsd_dcm_set_bearer_ipv6()` from `drivers/modem/hakios.mpss.c` (logs `iplen` only, redacted) and invoke it outside `bb_lock` from `drivers/modem/hakios.mars_qbb_reference.cpp` when gated `mux=2` `WDS 0x2d` receives `TLV 0x25`; switched default-off `modem_ims_pdn=1` `WDS 0x20` APN to `"linklocal"` (2-for-2 `s=e0 gs=e0 ip6=1 pc=3 mtu=1432` across Trials 118–119).
   - Verified on `mars`: modem sent `0x20 PDP_ACTIVATE` (`txn=0x6`, `cookie=100`, `inst=1`) -> host replied `PDP_ID=21` -> `mux=2` got real IPv6 (`iplen=38`, matching Android) -> `DCM PDP_ACTIVATE_IND bytes=78 -> 0` fired cleanly; `IMSA` then received unsolicited `m=0x23` (`n=1`, vs `n=0` in T118) while `0x20` status remained `st=0`. Cellular data stayed intact (**27.6 MB** via `pdp_netd`).

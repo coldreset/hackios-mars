@@ -1502,6 +1502,33 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
       if (type == 4u) {
         bb_ia_ind_n++;
         bb_ia_ind_m = msg;
+        char tlvs[64]; int tp = 0; tlvs[0] = 0;
+        uint32_t total = cbd_rd16(sdu + 5);
+        uint32_t end = (7u + total < size) ? (7u + total) : size;
+        for (uint32_t off = 7u; off + 3u <= end && tp < (int)sizeof(tlvs) - 10;) {
+          uint8_t tid = sdu[off]; uint16_t tlen = cbd_rd16(sdu + off + 1);
+          off += 3u; if (off + tlen > end) break;
+          tp += snprintf(tlvs + tp, sizeof(tlvs) - (size_t)tp, "%s%x:%u", tp ? "," : "", tid, (unsigned)tlen);
+          off += tlen;
+        }
+        int r01 = -1, e10 = -1; uint32_t s11 = 0, n13 = 0; char s12[48]; s12[0] = 0;
+        if (bb_qmi_tlv(sdu, size, 0x01u, &v, &vl) && vl >= 1u) r01 = (int)v[0];
+        if (bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 2u) e10 = (int)cbd_rd16(v);
+        if (bb_qmi_tlv(sdu, size, 0x11u, &v, &vl) && vl >= 4u) s11 = cbd_rd32(v);
+        if (bb_qmi_tlv(sdu, size, 0x13u, &v, &vl) && vl >= 4u) n13 = cbd_rd32(v);
+        if (msg == 0x23u && bb_qmi_tlv(sdu, size, 0x12u, &v, &vl) && vl >= 2u) {
+          uint16_t sl = cbd_rd16(v);
+          if (sl > (uint16_t)(vl - 2u)) sl = (uint16_t)(vl - 2u);
+          if (sl > sizeof(s12) - 1u) sl = sizeof(s12) - 1u;
+          for (uint16_t k = 0; k < sl; k++) {
+            uint8_t ch = v[2 + k];
+            s12[k] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '.';
+          }
+          s12[sl] = 0;
+        }
+        bb_ring("[imsa-ind] n=%u m=0x%x tlv=(%s) 01=%d 10=%d 11=%u 13=%u s12=[%s]\n",
+                bb_ia_ind_n, msg, tlvs, r01, e10, s11, n13, s12);
+        if (msg == 0x23u && r01 >= 0) bb_ia_r_st = r01;
         if (msg == 0x24u && bb_qmi_tlv(sdu, size, 0x10u, &v, &vl) && vl >= 1u) bb_ia_r_st = (int)v[0];
         if (msg == 0x24u && bb_qmi_tlv(sdu, size, 0x12u, &v, &vl) && vl >= 4u) bb_ia_r_st = (int)cbd_rd32(v);
       } else if (type == 2u && msg == 0x33u) {
