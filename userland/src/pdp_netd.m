@@ -175,6 +175,7 @@ publish_sc(const char *ip_s, const char *gw_s, const char *dns_s)
 			@"InterfaceName": @"pdp_ip0",
 		} mutableCopy];
 		Boolean ok = SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/hakios-pdp0/IPv4"), (__bridge CFDictionaryRef)ipv4);
+		(void)SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/pdp_ip0/Link"), (__bridge CFDictionaryRef)@{ @"Active": @YES });
 
 		if (dns_s[0] != 0) {
 			NSArray *parts = [[NSString stringWithUTF8String:dns_s] componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -220,6 +221,7 @@ clear_sc(void)
 	if (store == NULL) return;
 	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Service/hakios-pdp0/IPv4"));
 	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Service/hakios-pdp0/DNS"));
+	(void)SCDynamicStoreRemoveValue(store, CFSTR("State:/Network/Interface/pdp_ip0/Link"));
 	CFRelease(store);
 }
 

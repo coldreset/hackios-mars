@@ -1119,6 +1119,11 @@ mount_carrier_bundles(void)
 	(void)chmod("/private/var/mobile/Library/Carrier Bundles/Overlay", 0777);
 	(void)chmod("/private/var/mobile/Library/Carrier Bundles/BundleLinks", 0777);
 	(void)chmod("/private/var/mobile/Library/Carrier Bundles/Library/Preferences", 0777);
+	(void)chown("/private/var/mobile/Library/Carrier Bundles", 501, 501);
+	(void)chown("/private/var/mobile/Library/Carrier Bundles/Overlay", 501, 501);
+	(void)chown("/private/var/mobile/Library/Carrier Bundles/BundleLinks", 501, 501);
+	(void)chown("/private/var/mobile/Library/Carrier Bundles/Library", 501, 501);
+	(void)chown("/private/var/mobile/Library/Carrier Bundles/Library/Preferences", 501, 501);
 	(void)unlink("/private/var/wireless/Library/Preferences/com.apple.commcenter.attach_apn.plist");
 	for (int i = 0; i < 6; i++) {
 		static const char base[] = "/private/var/mobile/Library/Carrier Bundles/BundleLinks/";
