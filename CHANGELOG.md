@@ -18,6 +18,7 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- cellular diagnostics (Trial 109, pure RAM, `cmdline: 599/607`, `wrapper_exit=0`, 0 SMMU faults): tested a 3-way `IMS PDN` discriminator on confirmed LTE (`r0=8 srad=8`, `VoPS->false=0`) with `IMS/IMSA` bound (`imsc=e0`, `imsa b=e0 ind=e0 n=2 r=e0 st=0 s=e0`) and `QMI_IMS_DCM` service `770` live (`0x33 -> 0`). All three variants failed cleanly: `profile_index=2` (`TLV 0x31=2`) -> `ee 9/1`, uppercase `APN="IMS"` -> `ee 9/1`, lowercase `APN="ims"` -> `ee 2/211`; no `0x20 PDP_ACTIVATE` arrived. Also confirmed `mux=1` (`ctnet`) does not start until `t=120/130s`, independent of the `t=60s` `IMS PDN` attempt.
 - modem (gated `modem_ims_pdn=1`, default off; Trials 107–108, pure RAM, `wrapper_exit=0`, 0 SMMU faults):
   - Added `IMS (0x12/0x98)` and `IMSA (0x21/0x33 TLV 0x10, 0x22, 0x20, 0x21)` bind/status sequence and `WDS 0x20` `rsn/vt/vc` call-end decoding into `drivers/modem/hakios.mars_qbb_reference.cpp`.
   - Trial 107 (`modem_ims_pdn=1`, `cmdline: 581/607`) and Trial 108 (`+ modem_imsd_test=1`, `cmdline: 599/607`, non-truncated): both returned `imsc=e0 imsa=(b=e0 ind=e0 n=2 m=0x24 r=e0 st=0 s=e0 16=2 17=1)`; Trial 108 confirmed `QMI_IMS_DCM` service `770` (`0x33 -> 0`) online alongside `IMS/IMSA` bind and `LTE` (`nas-sys radio=8`, `CommCenter kLTE=68`), yet the modem still did not emit `0x20 PDP_ACTIVATE` and `WDS 0x20` still returned `rsn=1 vt=9 vc=1` (`IPv6 prefix unavailable`), ruling out missing `IMS/IMSA` bind as the sole cause of `9/1`.
