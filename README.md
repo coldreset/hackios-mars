@@ -8,13 +8,13 @@
 
 <p align="center">
   在小米 11 Pro 上运行 XNU 与 Darwin / iOS 16.5 用户态的研究向移植<br>
-  当前预览标签：<b>v0.9-mars-preview</b><br>
+  当前预览标签：<b>v0.10-mars-preview</b><br>
   由 <a href="https://github.com/coldreset">coldreset</a> 维护 · 基于 <a href="https://github.com/oosexgang/hakios-xnu-kernel">HakiOS 上游</a>
 </p>
 
 > **预览状态与边界**
 >
-> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.9 已支持 4G/LTE 原生识别、蜂窝上网、`PM8350C` 手电筒与 JPEG 秒拍；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
+> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.10 已支持 4G/LTE 原生识别、可选 `IMS PDN`（`mux=2`）、蜂窝上网、`PM8350C` 手电筒与 JPEG 秒拍；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
 >
 > 本项目与 Apple、小米、高通没有关联，也不提供绕过激活、DRM 或设备锁的工具。
 
