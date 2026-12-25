@@ -153,7 +153,8 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
-/redwood/lib/libhakios.tweaks.dylib Preferences"}
+/redwood/lib/libhakios.tweaks.dylib Preferences
+/redwood/lib/libhakios.camera-ui.dylib Camera"}
 if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.bt.trace.dylib bluetoothd BlueTool"
@@ -285,6 +286,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
+		$DYN -O2 -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.camera-ui.dylib \
+			-framework Foundation -framework UIKit -framework QuartzCore -lobjc \
+			-o obj/libhakios.camera-ui.dylib src/camera_lens_ui.m
 		if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then
 			$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.bt.trace.dylib -lobjc \
 				-o obj/libhakios.bt.trace.dylib src/hakios_bt_trace.c
@@ -401,6 +405,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
+	[ -f obj/libhakios.camera-ui.dylib ] && cp obj/libhakios.camera-ui.dylib root/lib/
 	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then cp obj/libhakios.bt.trace.dylib root/lib/; fi
 	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTCOMPAT}" ]; then cp obj/libhakios.bt.compat.dylib root/lib/; fi
 	if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTBOOTSTRAP}" ]; then cp obj/hakios-bt-bootstrap root/bin/; fi

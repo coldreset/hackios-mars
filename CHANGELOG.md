@@ -18,6 +18,7 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- camera: add live rear-lens switching (`0.5×` OV13B10 mode 5, `1×` S5KGN2, `2×` OV08A10 mode 1) over Darwin notifications with a floating `Camera.app` pill (`libhakios.camera-ui.dylib`), verified in pure RAM (`ram-camera-triple-t1`, `4032×3024` telephoto encode `103 ms`, 0 SMMU faults); document why `D22` dual-camera `SupportedSynchronizedStreamsGroups` stalled (`ram-camera-dualcam-t1`)
 - release **`v0.11-mars-preview`**: packages `QMI_IMS_DCM` (`770`) `TLV 0x02` wire-format fix, native `mux=2` (`linklocal`) IPv6 -> `PDP_ACTIVATE_IND` bridge, `IMSA 0x20/0x23` decoding (`REGISTERING` transition verified in Trial 124a), `pdp_netd` `State://`/`ServiceOrder` publishing, and `t_ms`/`mcfg` timing diagnostics (clean pure-RAM acceptance: **27.5 MB** cellular data, 0 SMMU faults).
 - cellular diagnostics (Trials 125a–125d, `ac72e7b5` kernel, `cmdline_len=454`, early-abort smart retry): exact millisecond `t_ms` logging pinpointed `MCFG` at **+10,158 ms** (±1 ms across all 4 runs) and `0x33 SUB_DESTROY_INSTANCE` at **+890 ms** after `MCFG` (`+11,050 ms` ±6 ms after `770` advertisement). All 4 attempts landed on the `0x33` branch (12/12 consistent with the `MCFG`-gated timing split); smart retry safely restored Android after each early abort.
 - modem (`IMSA 0x20` status transition confirmed + `t_ms`/`mcfg` diagnostics, Trial 124a, pure RAM, `XL_SECS=220`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=982/1005`):

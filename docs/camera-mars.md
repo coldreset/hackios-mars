@@ -94,3 +94,15 @@
 ## 7. 2026-12-25 多摄四流注册复测（`ram-camera-multilens-t1`）
 
 在隔离纯 RAM 叠加包中放入 `hakios_multilens` 标记并加载新编译的 `libhakios.media.dylib`（`cameras[4]` 默认关闭门控），实测原厂 `Camera.app` 成功注册全部 4 路流：`the device made: 4 streams (wide+front+multilens)`（含 `OV13B10` 超广角与 `OV08A10` 长焦；日志确认长焦流切换为前摄时安全停止）。广角回归正常：AK7314 对焦 `348`（锐度 `0.025`），`4032×3024` 渲染 `723 ms`、编码 `147 ms`，产出 `IMG_0001.JPG`（`1,074,633 B`，JFIF JPEG），IFE/DSP SMMU 均为 0 报错，`wrapper_exit=0`、`android_restore=1`。超广角与长焦自身的独立取景/成像切换仍待后续实测。
+
+## 8. 2026-12-25 三摄 `0.5× / 1× / 2×` 实时切换实测（`ram-camera-multilens-t2`、`ram-camera-dualcam-t1`、`ram-camera-triple-t1`）
+
+1. **基线排查与 `D22` 配置文件约束**：
+   - `ram-camera-multilens-t2`（纯 RAM，`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错）：启用 `hakios_multilens` 后原厂 `Camera.app` 底部仅显示单颗 `1x` 按钮。
+   - 只读检查 `CMCapture.framework/D22/AVCaptureSession.plist` 确认当前 iOS 16.5 用户态仅有 `D22` / `D221`（iPhone X）双摄配置（`built-in_video:0` 广角、`built-in_video:1` 前摄、`built-in_video:2` 长焦、`built-in_video:3` 双摄），**不包含超广角（`0.5x`）条目**；且原 `cameras[4]` 中超广角与长焦的 `uniqueID` 与 `D22` 错位。
+2. **`D22` 原生双摄同步流试验（`ram-camera-dualcam-t1`）**：
+   - 对齐 `uniqueID` 并实现最小 `FigCaptureSynchronizedStreamsGroup`（`SupportedSynchronizedStreamsGroups`）后，同步流对象成功创建且无缺失属性或崩溃；但单传感器内核无法同时喂满双路流，`streams given back` 循环触发 **20,000+ 次**（对照 `ram-camera-multilens-t2` 为 1 次），预览停留在黑屏 `1x`。因此不采用双流伪同步方案。
+3. **单流实时切真镜头 + `Camera.app` 悬浮胶囊按钮（`ram-camera-triple-t1`）**：
+   - 在 [camera_device.c](../userland/src/camera_device.c) 中回退实验性 `sync_group`，改为在主摄流上监听 Darwin 通知 `com.hakios.camera.lens.{0,2,3}`（沙盒直通），实时下发 `HAKIOS_CAMERA_SENSOR` 并显式使用已验证硬件模式：`0.5×` → `OV13B10`（sensor `2`, `mode 5`: `1600×1200`）、`1×` → `S5KGN2`（sensor `0`, 默认 `2048×1536`）、`2×` → `OV08A10`（sensor `3`, `mode 1`: `3264×1836`）；切换时自动重分配帧缓冲、重载对应 `.isp` 调色文件，并仅在 `sensor == 0` 运行 `AK7314` 对焦。
+   - 新增 [camera_lens_ui.m](../userland/src/camera_lens_ui.m)（编译为 `libhakios.camera-ui.dylib`，经 `inject.conf` 仅注入 `Camera`），在原 `1x` 位置覆盖 `0.5× | 1× | 2×` 半透明切换胶囊。
+   - 纯 RAM 实测（`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错、`streams given back` 仅 1 次）：三张实机截图确认 `1×`（`S5KGN2` 广角）、`0.5×`（`OV13B10` 明显更宽视角）与 `2×`（`OV08A10` 长焦 `3264×1836` + `camera-ov08a10.isp`）全部切换生效；在 `2×` 长焦下触发快门实测 `StillImage: 4032x3024 made of every pixel in 916 ms`、`encoded in 103 ms`。

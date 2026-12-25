@@ -36,6 +36,8 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <notify.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
@@ -1377,6 +1379,40 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
+static _Atomic uint32_t desired_back_sensor = 0;  /* 0=wide(S5KGN2), 2=ultra-wide(OV13B10), 3=tele(OV08A10) */
+
+static uint32_t
+back_sensor_mode(uint32_t sensor)
+{
+	/* Explicit verified hardware modes for mars secondary sensors; ~0u picks wide default. */
+	if (sensor == 2) return 5u;  /* OV13B10 mode 5: 1600x1200 */
+	if (sensor == 3) return 1u;  /* OV08A10 mode 1: 3264x1836 */
+	return ~0u;
+}
+
+static void
+register_back_lens_notifications(void)
+{
+	static bool registered;
+	static const uint32_t sensors[3] = { 0, 2, 3 };
+	dispatch_queue_t q;
+
+	if (registered) return;
+	registered = true;
+	q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+	for (int i = 0; i < 3; i++) {
+		uint32_t target = sensors[i];
+		char name[64];
+		int token = 0;
+		snprintf(name, sizeof(name), "com.hakios.camera.lens.%u", target);
+		notify_register_dispatch(name, &token, q, ^(int t) {
+			(void)t;
+			atomic_store(&desired_back_sensor, target);
+			say("back lens notify: target sensor -> %u (mode %u)", target, back_sensor_mode(target));
+		});
+	}
+}
+
 static void *
 worker(void *context)
 {
@@ -1388,6 +1424,7 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
+	uint32_t last_target = s->camera->sensor == 0 ? atomic_load(&desired_back_sensor) : s->camera->sensor;
 	bool switched = false;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -1403,6 +1440,27 @@ worker(void *context)
 	camera_3a_reset(&three_a);
 	while (s->running && failures < 5) {
 		ssize_t n;
+		uint32_t target = s->camera->sensor == 0 ? atomic_load(&desired_back_sensor) : s->camera->sensor;
+
+		if (target != last_target) {
+			last_target = target;
+			switched = false;
+			tuned_for = ~0u;
+			lux = -1;
+			cct = -1;
+			free(buffer);
+			buffer = NULL;
+			bytes = 0;
+			isp_init(&isp);
+			camera_3a_reset(&three_a);
+			memset(&af, 0, sizeof(af));
+			{
+				struct hakios_camera_command sw = { .command = HAKIOS_CAMERA_SENSOR, .a = target, .b = back_sensor_mode(target) };
+				switched = true;
+				say("back lens switch: requesting sensor %u (mode %u)", target, sw.b);
+				(void)write(device, &sw, sizeof(sw));
+			}
+		}
 
 		if (buffer == NULL) {
 			n = read(device, &head, sizeof(head));
@@ -1414,20 +1472,20 @@ worker(void *context)
 				}
 				continue;
 			}
-			if (head.sensor != s->camera->sensor) {
+			if (head.sensor != target) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = s->camera->sensor, .b = ~0u };
+					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = target, .b = back_sensor_mode(target) };
 
 					switched = true;
-					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, s->camera->sensor, s->camera->name);
+					say("the kernel's frames are camera %u's: to %u (mode %u)", head.sensor, target, c.b);
 					(void)write(device, &c, sizeof(c));
 				}
 				continue;
 			}
 			bytes = sizeof(head) + (size_t)head.stride * head.height;
 			buffer = malloc(bytes);
-			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
+			say("frames of %ux%u from the kernel (sensor %u, %s)", head.width, head.height, head.sensor, s->camera->name);
 			continue;
 		}
 		n = read(device, buffer, bytes);
@@ -1437,6 +1495,9 @@ worker(void *context)
 				break;
 			}
 			failures += n < 0 && errno == EAGAIN ? 0 : 1;
+			continue;
+		}
+		if (((const struct hakios_camera_frame *)buffer)->sensor != target) {
 			continue;
 		}
 		failures = 0;
@@ -1475,7 +1536,9 @@ worker(void *context)
 			af.now = true;
 			af.sweep = true;
 		}
-		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		if (f->sensor == 0) {
+			af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		}
 		three_a.af_searching = camera_af_searching(af.state);
 		/*
 		 * AFLocked reports a requested lock only once the actuator is no longer in a search and the
@@ -1921,6 +1984,7 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	for (CFIndex i = 0; i < nstreams; i++) CFRelease(stream[i]);
 	*out = device;
+	register_back_lens_notifications();
 	say("the device made: %ld streams (wide+front%s)", (long)nstreams, nstreams > 2 ? "+multilens" : "");
 	return 0;
 }
