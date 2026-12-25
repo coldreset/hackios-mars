@@ -18,6 +18,9 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- cellular diagnostics (Android `/proc/net/dev` proof + Trial 122, pure RAM, `XL_SECS=220`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=977/1000`):
+  - **Android AP `IPA` proof**: after a real VoLTE call on `mars`, `/proc/net/dev` showed `rmnet_data0` (`linklocal`) at 13 RX / 15 TX and `rmnet_data1` (`IMS PDN`) at only **6 RX / 12 TX** (vs `rmnet_data2` `CTNET` 429 RX / 538 TX), confirming SIP registration, call signaling, and RTP stay inside MPSS and bypass AP `IPA` `mux=2`.
+  - **Trial 122** (6-for-6 correlation with T117–T121): modem `770` hit `txn=0x6 = 0x33`, yielding `WDS 0x20` `s=ee 9/1`, `[imsa-rsp] m=0x20 e=0 tlv=(2:4,10:1,11:2,12:4,14:4) 10=0 12=0`, and `[imsa-ind] m=0x24 tlv=(16:4)`. Cellular data stayed intact (**27.6 MB**).
 - cellular milestone (Trial 121, same `dd5e1b61` kernel as T120, pure RAM, `XL_SECS=170`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=771/792`):
   - **5-for-5 correlation confirmed**: modem `770` sent `txn=0x6 = 0x20 PDP_ACTIVATE` -> `WDS 0x20` (`mux=2`, `"linklocal"`) returned `s=e0 ip6=1 pc=3 mtu=1432` -> `DCM PDP_ACTIVATE_IND bytes=78 -> 0` (`iplen=38`).
   - **First decoded `IMSA 0x23` (`QMI_IMSA_REGISTRATION_STATUS_IND`)** arrived in the same poll immediately after `PDP_ACTIVATE_IND`: `tlv=(1:1,11:4,13:4) 01=0 10=-1 11=1 13=1 s12=[]`. Verified `qcril_qmi_ims_map_qmi_ims_reg_state_to_ims_reg_state` in vendor `libqcrilNr.so`: `0=NOT_REGISTERED`, **`1=REGISTERING`**, `2=REGISTERED` — confirming the modem entered **`IMS REGISTERING` on WWAN/LTE (`13=1`) with no error code or SIP error string** (`10=-1`, `s12=[]`), and remained in `REGISTERING` through `t=140s`.
