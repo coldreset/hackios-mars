@@ -106,3 +106,13 @@
    - 在 [camera_device.c](../userland/src/camera_device.c) 中回退实验性 `sync_group`，改为在主摄流上监听 Darwin 通知 `com.hakios.camera.lens.{0,2,3}`（沙盒直通），实时下发 `HAKIOS_CAMERA_SENSOR` 并显式使用已验证硬件模式：`0.5×` → `OV13B10`（sensor `2`, `mode 5`: `1600×1200`）、`1×` → `S5KGN2`（sensor `0`, 默认 `2048×1536`）、`2×` → `OV08A10`（sensor `3`, `mode 1`: `3264×1836`）；切换时自动重分配帧缓冲、重载对应 `.isp` 调色文件，并仅在 `sensor == 0` 运行 `AK7314` 对焦。
    - 新增 [camera_lens_ui.m](../userland/src/camera_lens_ui.m)（编译为 `libhakios.camera-ui.dylib`，经 `inject.conf` 仅注入 `Camera`），在原 `1x` 位置覆盖 `0.5× | 1× | 2×` 半透明切换胶囊。
    - 纯 RAM 实测（`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错、`streams given back` 仅 1 次）：三张实机截图确认 `1×`（`S5KGN2` 广角）、`0.5×`（`OV13B10` 明显更宽视角）与 `2×`（`OV08A10` 长焦 `3264×1836` + `camera-ov08a10.isp`）全部切换生效；在 `2×` 长焦下触发快门实测 `StillImage: 4032x3024 made of every pixel in 916 ms`、`encoded in 103 ms`。
+
+## 9. 2026-12-25 前摄自动隐藏、超广角实拍与长按无极变焦刻度盘（`ram-camera-triple-t2`、`ram-camera-triple-t3z`）
+
+- **前摄自动隐藏 + 超广角出片（`ram-camera-triple-t2`）**：
+  - `camera_device.c` 仅在采集图真正启动流（`graph == true`）时发出 `com.hakios.camera.facing.back` / `front` 通知，`camera_lens_ui.m` 监听后淡出隐藏或恢复胶囊（保持原选定镜头）。
+  - 纯 RAM 实测（`wrapper_exit=0`、`android_restore=1`、IFE/DSP SMMU 均为 0 报错）：`0.5×`（`OV13B10` `mode 5: 1600×1200` + `camera-ov13b10.isp`）渲染 `4032×3024` 耗时 `569 ms`，`DCIM/100APPLE/IMG_0001.JPG` 实得 **`1,389,634 B`**（完整 JFIF JPEG 头）；翻转至 `S5K3T2` 前摄后胶囊自动隐藏，左下角缩略图显示刚拍的 `0.5×` 成片；翻回后摄后胶囊自动恢复在 `0.5×`。
+- **长按滑动无极变焦刻度盘 `0.5×–10×`（`ram-camera-triple-t3z`）**：
+  - 在 `camera_lens_ui.m` 新增 `HakiosZoomDial`（对数刻度 `0.5 / 1 / 2 / 5 / 10`、黄色中心指针与数字读数、关键刻度触感反馈），短按保持秒切，长按 ≥ 0.22 s 并左右拖动即可连续变焦，通过 Darwin `notify_set_state`（`(sensor << 32) | crop_x100`）通知 `camera_device.c` 原子更新目标物理镜头与 ISP 实时裁剪 `isp.zoom`。
+  - 纯 RAM 实测（`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错）：`rwtouch drag` 长按 `1×` 并左滑后，实测日志确认 `back zoom notify: sensor 0 -> 3 (mode 1), crop 1.13x`，`OV08A10`（`3264×1836` + `camera-ov08a10.isp`）接管，收起后胶囊显示黄色 `2.3×`；点按 `0.5×` 后 干净复位回 `OV13B10` `0.5×`。
+  - 待补齐原厂细节：双指捏合变焦（Pinch）、`ExposureBias` 小太阳曝光补偿、`FlashMode` 拍照闪光灯联动、按活动传感器切换 EXIF 焦距/光圈/像元尺寸。

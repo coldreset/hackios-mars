@@ -287,7 +287,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
 		$DYN -O2 -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.camera-ui.dylib \
-			-framework Foundation -framework UIKit -framework QuartzCore -lobjc \
+			-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
 			-o obj/libhakios.camera-ui.dylib src/camera_lens_ui.m
 		if [ "${BTNATIVE-0}" != 0 ] && [ -n "${BTTRACE}" ]; then
 			$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.bt.trace.dylib -lobjc \

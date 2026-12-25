@@ -1380,6 +1380,7 @@ load_tuning(struct isp *isp, uint32_t sensor)
 }
 
 static _Atomic uint32_t desired_back_sensor = 0;  /* 0=wide(S5KGN2), 2=ultra-wide(OV13B10), 3=tele(OV08A10) */
+static _Atomic uint32_t desired_back_zoom_x100 = 100;  /* digital crop zoom * 100 on active rear sensor */
 
 static uint32_t
 back_sensor_mode(uint32_t sensor)
@@ -1407,8 +1408,29 @@ register_back_lens_notifications(void)
 		snprintf(name, sizeof(name), "com.hakios.camera.lens.%u", target);
 		notify_register_dispatch(name, &token, q, ^(int t) {
 			(void)t;
+			atomic_store(&desired_back_zoom_x100, 100u);
 			atomic_store(&desired_back_sensor, target);
-			say("back lens notify: target sensor -> %u (mode %u)", target, back_sensor_mode(target));
+			say("back lens notify: target sensor -> %u (mode %u, zoom 1.00x)", target, back_sensor_mode(target));
+		});
+	}
+	{
+		int ztok = 0;
+		notify_register_dispatch("com.hakios.camera.zoom", &ztok, q, ^(int t) {
+			uint64_t packed = 0;
+			uint32_t target, crop_x100;
+			if (notify_get_state(t, &packed) != NOTIFY_STATUS_OK) return;
+			target = (uint32_t)(packed >> 32);
+			crop_x100 = (uint32_t)(packed & 0xffffffffu);
+			if (crop_x100 < 100u) crop_x100 = 100u;
+			if (crop_x100 > 1600u) crop_x100 = 1600u;
+			atomic_store(&desired_back_zoom_x100, crop_x100);
+			if (target == 0u || target == 2u || target == 3u) {
+				uint32_t prev = atomic_exchange(&desired_back_sensor, target);
+				if (prev != target) {
+					say("back zoom notify: sensor %u -> %u (mode %u), crop %.2fx",
+					    prev, target, back_sensor_mode(target), crop_x100 / 100.0);
+				}
+			}
 		});
 	}
 }
@@ -1521,7 +1543,10 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		{
+			float dz = s->camera->sensor == 0 ? (float)atomic_load(&desired_back_zoom_x100) / 100.0f : 1.0f;
+			isp.zoom = dz > s->zoom ? dz : s->zoom;
+		}
 		isp.turned = s->camera->turned;
 		bool ae_command = isp_ae(&isp, f, &st, &c);
 		if (ae_command) {
@@ -1621,7 +1646,12 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		pthread_mutex_lock(&s->lock);
 		s->graph_running = true;
 		pthread_mutex_unlock(&s->lock);
-		say("stream: the graph starts the stream (format %d)", s->format_index);
+		if (s->camera->sensor == 0) {
+			notify_post("com.hakios.camera.facing.back");
+		} else if (s->camera->sensor == 1) {
+			notify_post("com.hakios.camera.facing.front");
+		}
+		say("stream: the graph starts the stream (format %d, sensor %u)", s->format_index, s->camera->sensor);
 	}
 	if (s->running) {
 		return 0;
