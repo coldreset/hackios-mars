@@ -18,6 +18,10 @@ changes to it; the scripts named fetch the release and put the changes on.
 
 ## 2026-12-25
 
+- cellular diagnostics (Trial 118, pure RAM, `XL_SECS=170`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=752/776`):
+  - **First `QMI_IMS_DCM 0x20 PDP_ACTIVATE` received on `mars`**: modem (`node 0 port 70`) sent `txn=0x6` (`apn=IMS`, `apn_type=0`, `rat=2`, `family=1`, `DS Profile=0xFFFF0002`, `cookie=100`, `slot=1`, `instance=1`) ~4 s after `770` was advertised (before `WDS 0x20` fired); host replied `PDP_ID=21 seq=100 inst=1 -> 0`. `PDP_ACTIVATE_IND` was not yet sent because `hakios.mpss.c`'s `imsd_dcm_notify_ready()` is not yet wired to the native `mux=2` bearer in `hakios.mars_qbb_reference.cpp`.
+  - Single-variable `WDS 0x20` test with `APN="linklocal"` (IPv6) on `mux=2` (`r0=8 srad=8`) succeeded: `s=e0 h=e7e1410 gs=e0 ip4=0 ip6=1 pc=3 mtu=1432` (real IPv6 + both P-CSCF TLVs + `MTU=1432`).
+- cellular diagnostics (Trial 117, pure RAM, `5cb77b92` kernel, `XL_SECS=170`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=784/808`): captured the full early `QMI_IMS_DCM` (`770`) reverse sequence matching Android byte-for-byte — `0x23 LINK_ADDR` (port `9099` + link-local IPv6) -> `0x34` -> `0x23` -> `0x2e` -> `0x34` -> `0x33`, all answered with valid 14 B `TLV 0x02` (`-> 0`). `WDS 0x20` (`APN="ims"`) after `r0=8` still returned `rsn=1 vt=9 vc=1`.
 - modem (`QMI_IMS_DCM` service `770`, Trial 116, pure RAM, `XL_SECS=140`, `cmdline_len=454`, `wrapper_exit=0`, `tail_ok=649/673`):
   - Fix confirmed wire-format bug in `drivers/modem/hakios.mpss.c`: `qmi_csi_send_resp()` IDL-encodes the 8 B/16 B C response structs (`qmi_response_type_v01`) into the standard 7 B QMI wire `TLV 0x02` (`02 04 00 00 00 00 00`, 14 B total); removed the raw-zero override for `0x23`/`0x2e`/`0x33`/`0x34`. Verified `imsdcm_get_service_object_internal_v01` (`lib_ver=6, idl_ver=1, svc_id=770`).
   - On-device verification: modem sent `0x33` (`SUB_DESTROY_INSTANCE`, `t=10s`), received valid 14 B `TLV 0x02` (`-> 0`), and still did not emit `0x23`/`0x34`/`0x2e`/`0x20` (`r0` stayed `12` until `t=130s`, cutting off `WDS 0x20` before reply).
