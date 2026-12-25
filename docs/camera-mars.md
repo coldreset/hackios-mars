@@ -116,3 +116,17 @@
   - 在 `camera_lens_ui.m` 新增 `HakiosZoomDial`（对数刻度 `0.5 / 1 / 2 / 5 / 10`、黄色中心指针与数字读数、关键刻度触感反馈），短按保持秒切，长按 ≥ 0.22 s 并左右拖动即可连续变焦，通过 Darwin `notify_set_state`（`(sensor << 32) | crop_x100`）通知 `camera_device.c` 原子更新目标物理镜头与 ISP 实时裁剪 `isp.zoom`。
   - 纯 RAM 实测（`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错）：`rwtouch drag` 长按 `1×` 并左滑后，实测日志确认 `back zoom notify: sensor 0 -> 3 (mode 1), crop 1.13x`，`OV08A10`（`3264×1836` + `camera-ov08a10.isp`）接管，收起后胶囊显示黄色 `2.3×`；点按 `0.5×` 后 干净复位回 `OV13B10` `0.5×`。
   - 待补齐原厂细节：双指捏合变焦（Pinch）、`ExposureBias` 小太阳曝光补偿、`FlashMode` 拍照闪光灯联动、按活动传感器切换 EXIF 焦距/光圈/像元尺寸。
+
+## 10. 2026-12-25 原厂弧形变焦转盘、双指捏合、EV 补偿与独立闪光灯状态机（`ram-camera-batch-t4`、`ram-camera-batch-t5`）
+
+- **原厂弧形变焦转盘 + 直接横滑 + 双指捏合（`camera_lens_ui.m`）**：
+  - 将直条标尺升级为 **半圆弧形旋转刻度盘**（`HakiosArcZoomDial`，`0.5 / 1 / 2 / 5 / 10` 对数刻度 + 固定黄色指针 + 黄色数字读数胶囊），自动隐藏原厂 `CAMZoom*` 视图避免旧 `1x` 圆钮透出。
+  - 支持 **直接按住横滑**（`UIPanGestureRecognizer`，无需先干等长按）、`0.15 s` 快按展开与 **取景器任意处双指捏合**（`UIPinchGestureRecognizer`）；拖动经过 `0.90/0.98` 与 `1.85/1.98` 时带滞回与 `180 ms` 冷却 **实时切换物理传感器**。
+  - `ram-camera-batch-t5` 纯 RAM 实测（`wrapper_exit=0`、`android_restore=1`、`torch=3`、0 SMMU 报错）：弧形转盘无遮挡展开并实时切换至 `OV08A10`（`back zoom notify: sensor 0 -> 3 (mode 1), crop 1.00x`、`camera-ov08a10.isp`），显示黄色 **`2.2×`**；收拢后胶囊精确显示 **`0.5 | 1 | 2.2×`**。（测试脚本多传了 `rwtouch drag` 的第 7 个参数 `0` 导致快门与复位点击未继续执行，属测试脚本语法问题。）
+- **`ExposureBias` 曝光补偿（`camera_isp.h` / `camera_isp.c` / `camera_device.c`）**：
+  - 解析 Q8 / 浮点 EV 偏移（`-2.0 .. +2.0 EV`）并乘入 AE 目标亮度 `0.15 * WHITE * 2^EV`（安全限幅 `0.03..0.48`）；真机日志已确认收到 `stream: ExposureBias -> +1.00 EV`。
+- **按当前活动物理镜头动态更新属性（`FocalLength` / `LensFNumber` / `PixelSize`）**：
+  - `effective_camera()` 随 `desired_back_sensor` 返回 `S5KGN2`（`4.0 / 1.8 / 1.22`）、`OV13B10`（`1.8 / 2.2 / 1.12`）或 `OV08A10`（`9.0 / 2.2 / 1.0`）。
+- **独立拍照闪光灯状态机（区别于持续手电筒 `TorchLevel`）**：
+  - `camera_device.c` 严格分离 `user_torch_milli`（手电筒持续亮度）与 `FlashMode`（`Off / On / Auto`）：后摄 `On`（或 `Auto` 且 `lux > 420`）执行 **预闪（`400/1000` 两帧稳 AE/AWB）→ 主闪（`1000/1000`）→ 读完立即灭灯并恢复 `user_torch_milli`**，带 `1.5 s` 硬超时兜底；前摄触发 **Retina 屏幕暖白瞬闪**（`com.hakios.camera.retina_flash`）。
+  - 边界说明：`drivers/camera/hakios.torch.c` 当前仍限制在 `125 mA` 安全常亮上限（尚未实现带 `FLASH_SAFETY_TIMER0` 硬超时的高电流短脉冲频闪）；且 `t4/t5` 中原厂相机默认为 `ForceFlashOff`，闪光灯状态机尚待手动打开闪光灯实拍复核。

@@ -1,14 +1,8 @@
 /*
- * camera_lens_ui.m: floating lens selector pill (0.5x / 1x / 2x) with stock
- * iOS Camera-style long-press-and-slide continuous zoom dial (0.5x -> 10x),
- * injected into stock Camera.app (libhakios.camera-ui.dylib).
- *
- * - Short tap on 0.5x / 1x / 2x switches the physical rear sensor (OV13B10 /
- *   S5KGN2 / OV08A10) cleanly via Darwin notification com.hakios.camera.lens.*.
- * - Long-press (>= 0.22 s) and drag horizontally expands a logarithmic ruler
- *   dial (0.5x - 10x) with live yellow readout and haptic ticks, sending packed
- *   (sensor << 32) | crop_x100 over com.hakios.camera.zoom (notify_set_state).
- * - Automatically hides while Front Camera is active.
+ * camera_lens_ui.m: stock iOS Camera-style rear lens selector (0.5 / 1 / 2)
+ * with curved semi-circular arc zoom dial (0.5x -> 10x), direct slide,
+ * pinch-to-zoom, live optical sensor crossover with hysteresis, front-camera
+ * auto-hide, and Retina Flash white-screen pulse (libhakios.camera-ui.dylib).
  */
 #import <UIKit/UIKit.h>
 #include <dispatch/dispatch.h>
@@ -25,126 +19,25 @@ hakios_zoom_base(int sensor)
 	return 1.0;
 }
 
+/* Hysteresis prevents bouncing back and forth right on 1.0x or 2.0x while dragging. */
 static inline int
-hakios_zoom_sensor(double total_zoom)
+hakios_zoom_sensor_hysteresis(double z, int current)
 {
-	if (total_zoom < 0.995) return 2;   /* OV13B10 0.5x - 0.99x */
-	if (total_zoom < 1.995) return 0;   /* S5KGN2  1.0x - 1.99x */
-	return 3;                           /* OV08A10 2.0x - 10.0x */
-}
-
-@interface HakiosZoomDial : UIView
-@property (nonatomic, assign) double zoom;
-@property (nonatomic, strong) UILabel *readout;
-@end
-
-@implementation HakiosZoomDial
-
-- (instancetype)initWithFrame:(CGRect)frame {
-	self = [super initWithFrame:frame];
-	if (self) {
-		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
-		self.layer.cornerRadius = 16.0;
-		self.layer.borderWidth = 0.75;
-		self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-		self.clipsToBounds = YES;
-		self.userInteractionEnabled = NO;
-		self.alpha = 0.0;
-		self.hidden = YES;
-
-		_zoom = 1.0;
-		_readout = [[UILabel alloc] initWithFrame:CGRectMake(0, 6, frame.size.width, 22)];
-		_readout.textAlignment = NSTextAlignmentCenter;
-		_readout.font = [UIFont monospacedDigitSystemFontOfSize:15.0 weight:UIFontWeightBold];
-		_readout.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0];
-		_readout.text = @"1.0×";
-		[self addSubview:_readout];
+	if (current == 2) {
+		if (z >= 1.98) return 3;
+		if (z >= 0.98) return 0;
+		return 2;
 	}
-	return self;
-}
-
-- (void)setZoom:(double)z {
-	if (z < 0.5) z = 0.5;
-	if (z > 10.0) z = 10.0;
-	_zoom = z;
-	if (fabs(z - round(z)) < 0.03 && z >= 1.0) {
-		self.readout.text = [NSString stringWithFormat:@"%.0f×", round(z)];
-	} else {
-		self.readout.text = [NSString stringWithFormat:@"%.1f×", z];
+	if (current == 0) {
+		if (z <= 0.90) return 2;
+		if (z >= 1.98) return 3;
+		return 0;
 	}
-	[self setNeedsDisplay];
+	/* current == 3 */
+	if (z <= 0.90) return 2;
+	if (z <= 1.85) return 0;
+	return 3;
 }
-
-- (void)drawRect:(CGRect)rect {
-	CGContextRef ctx = UIGraphicsGetCurrentContext();
-	if (!ctx) return;
-	CGFloat w = rect.size.width;
-	CGFloat h = rect.size.height;
-	CGFloat cx = w * 0.5;
-	CGFloat baseY = h - 18.0;
-	const double pxPerLog = 125.0;
-	double logCur = log(_zoom);
-
-	/* Fine tick marks along log scale from 0.5x to 10.0x */
-	const int totalSteps = 60;
-	double logMin = log(0.5), logMax = log(10.0);
-	NSDictionary *majorAttrs = @{
-		NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightSemibold],
-		NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85],
-	};
-
-	for (int i = 0; i <= totalSteps; i++) {
-		double lv = logMin + (logMax - logMin) * ((double)i / totalSteps);
-		double dx = (lv - logCur) * pxPerLog;
-		CGFloat x = cx + (CGFloat)dx;
-		if (x < 12.0 || x > w - 12.0) continue;
-		BOOL isMajor = (i % 10 == 0);
-		CGFloat th = isMajor ? 16.0 : 9.0;
-		CGFloat alpha = isMajor ? 0.90 : 0.42;
-		CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, alpha);
-		CGContextSetLineWidth(ctx, isMajor ? 1.5 : 1.0);
-		CGContextMoveToPoint(ctx, x, baseY);
-		CGContextAddLineToPoint(ctx, x, baseY - th);
-		CGContextStrokePath(ctx);
-	}
-
-	/* Major numeric labels (0.5, 1, 2, 5, 10) */
-	const double majors[5] = { 0.5, 1.0, 2.0, 5.0, 10.0 };
-	NSArray<NSString *> *labels = @[ @"0.5", @"1", @"2", @"5", @"10" ];
-	for (int i = 0; i < 5; i++) {
-		double dx = (log(majors[i]) - logCur) * pxPerLog;
-		CGFloat x = cx + (CGFloat)dx;
-		if (x < 18.0 || x > w - 18.0) continue;
-		NSString *t = labels[i];
-		CGSize sz = [t sizeWithAttributes:majorAttrs];
-		[t drawAtPoint:CGPointMake(x - sz.width * 0.5, baseY + 2.0) withAttributes:majorAttrs];
-	}
-
-	/* Fixed yellow center needle */
-	CGContextSetRGBStrokeColor(ctx, 1.0, 0.84, 0.04, 1.0);
-	CGContextSetLineWidth(ctx, 2.2);
-	CGContextMoveToPoint(ctx, cx, baseY + 1.0);
-	CGContextAddLineToPoint(ctx, cx, baseY - 20.0);
-	CGContextStrokePath(ctx);
-}
-
-@end
-
-@interface HakiosLensPill : UIView
-@property (nonatomic, strong) NSArray<UIButton *> *buttons;
-@property (nonatomic, assign) NSInteger selectedSensor;
-@property (nonatomic, assign) double currentZoom;
-@property (nonatomic, assign) double dragStartZoom;
-@property (nonatomic, assign) CGFloat dragStartX;
-@property (nonatomic, assign) int lastHapticStep;
-@property (nonatomic, assign) int lastSentSensor;
-@property (nonatomic, assign) uint64_t lastSendMs;
-@property (nonatomic, assign) int zoomNotifyToken;
-@property (nonatomic, strong) HakiosZoomDial *dial;
-@property (nonatomic, strong) UISelectionFeedbackGenerator *haptic;
-- (void)selectSensor:(NSInteger)sensor notify:(BOOL)send;
-- (void)applyZoom:(double)totalZoom allowSensorSwitch:(BOOL)switchSensor;
-@end
 
 static uint64_t
 now_ms(void)
@@ -160,15 +53,159 @@ zoom_haptic_step(double z)
 	return 1 + (int)floor(z);
 }
 
+static NSString *
+format_zoom_label(double z)
+{
+	if (fabs(z - round(z)) < 0.03 && z >= 1.0) {
+		return [NSString stringWithFormat:@"%.0f×", round(z)];
+	}
+	return [NSString stringWithFormat:@"%.1f×", z];
+}
+
+/* Curved semi-circular arc zoom dial matching stock iOS 16.5 Camera layout. */
+@interface HakiosArcZoomDial : UIView
+@property (nonatomic, assign) double zoom;
+@property (nonatomic, strong) UILabel *readout;
+@end
+
+static void hakios_hide_stock_zoom(UIView *v);
+
+@implementation HakiosArcZoomDial
+
+- (instancetype)initWithFrame:(CGRect)frame {
+	self = [super initWithFrame:frame];
+	if (self) {
+		self.backgroundColor = [UIColor clearColor];
+		self.opaque = NO;
+		self.userInteractionEnabled = NO;
+		self.alpha = 0.0;
+		self.hidden = YES;
+
+		_zoom = 1.0;
+		_readout = [[UILabel alloc] initWithFrame:CGRectMake((frame.size.width - 76.0) * 0.5, 4.0, 76.0, 26.0)];
+		_readout.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+		_readout.layer.cornerRadius = 13.0;
+		_readout.layer.masksToBounds = YES;
+		_readout.textAlignment = NSTextAlignmentCenter;
+		_readout.font = [UIFont monospacedDigitSystemFontOfSize:14.0 weight:UIFontWeightBold];
+		_readout.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0];
+		_readout.text = @"1×";
+		[self addSubview:_readout];
+	}
+	return self;
+}
+
+- (void)setZoom:(double)z {
+	if (z < 0.5) z = 0.5;
+	if (z > 10.0) z = 10.0;
+	_zoom = z;
+	self.readout.text = format_zoom_label(z);
+	[self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+	CGContextRef ctx = UIGraphicsGetCurrentContext();
+	if (!ctx) return;
+
+	CGFloat w = rect.size.width;
+	CGFloat h = rect.size.height;
+	CGFloat cx = w * 0.5;
+	/* Place the arc center below the shutter bar so only the gentle top curve shows. */
+	CGFloat radius = w * 0.62;
+	CGFloat cy = h + radius - 58.0;
+	const double radPerLog = 0.58;
+	double logCur = log(_zoom);
+	double logMin = log(0.5), logMax = log(10.0);
+
+	/* Solid-soft dark arc band behind the ticks */
+	CGContextSaveGState(ctx);
+	CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.62);
+	CGContextSetLineWidth(ctx, 58.0);
+	CGContextAddArc(ctx, cx, cy, radius - 22.0, -M_PI_2 - 0.62, -M_PI_2 + 0.62, 0);
+	CGContextStrokePath(ctx);
+	CGContextRestoreGState(ctx);
+
+	/* Fine rotating tick marks */
+	const int totalSteps = 56;
+	for (int i = 0; i <= totalSteps; i++) {
+		double lv = logMin + (logMax - logMin) * ((double)i / totalSteps);
+		double ang = -M_PI_2 + (lv - logCur) * radPerLog;
+		if (fabs(ang + M_PI_2) > 0.56) continue;
+		BOOL isMajor = (i % 7 == 0);
+		CGFloat rOuter = radius - 2.0;
+		CGFloat rInner = rOuter - (isMajor ? 15.0 : 8.5);
+		CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, isMajor ? 0.92 : 0.45);
+		CGContextSetLineWidth(ctx, isMajor ? 1.5 : 1.0);
+		CGContextMoveToPoint(ctx, cx + rInner * cos(ang), cy + rInner * sin(ang));
+		CGContextAddLineToPoint(ctx, cx + rOuter * cos(ang), cy + rOuter * sin(ang));
+		CGContextStrokePath(ctx);
+	}
+
+	/* Curved major labels (0.5, 1, 2, 5, 10) */
+	const double majors[5] = { 0.5, 1.0, 2.0, 5.0, 10.0 };
+	NSArray<NSString *> *labels = @[ @"0.5", @"1", @"2", @"5", @"10" ];
+	NSDictionary *attrs = @{
+		NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold],
+		NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.90],
+	};
+	for (int i = 0; i < 5; i++) {
+		double ang = -M_PI_2 + (log(majors[i]) - logCur) * radPerLog;
+		if (fabs(ang + M_PI_2) > 0.50) continue;
+		CGFloat rText = radius - 31.0;
+		CGFloat tx = cx + rText * cos(ang);
+		CGFloat ty = cy + rText * sin(ang);
+		NSString *t = labels[i];
+		CGSize sz = [t sizeWithAttributes:attrs];
+		CGContextSaveGState(ctx);
+		CGContextTranslateCTM(ctx, tx, ty);
+		CGContextRotateCTM(ctx, ang + M_PI_2);
+		[t drawAtPoint:CGPointMake(-sz.width * 0.5, -sz.height * 0.5) withAttributes:attrs];
+		CGContextRestoreGState(ctx);
+	}
+
+	/* Fixed yellow center needle */
+	CGFloat rTip = radius + 4.0;
+	CGFloat rBase = radius - 22.0;
+	CGContextSetRGBStrokeColor(ctx, 1.0, 0.84, 0.04, 1.0);
+	CGContextSetLineWidth(ctx, 2.4);
+	CGContextMoveToPoint(ctx, cx, cy - rBase);
+	CGContextAddLineToPoint(ctx, cx, cy - rTip);
+	CGContextStrokePath(ctx);
+}
+
+@end
+
+@interface HakiosLensPill : UIView <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) NSArray<UIButton *> *buttons;
+@property (nonatomic, assign) NSInteger selectedSensor;
+@property (nonatomic, assign) double currentZoom;
+@property (nonatomic, assign) double dragStartZoom;
+@property (nonatomic, assign) CGFloat dragStartX;
+@property (nonatomic, assign) int lastHapticStep;
+@property (nonatomic, assign) int lastSentSensor;
+@property (nonatomic, assign) uint64_t lastSendMs;
+@property (nonatomic, assign) uint64_t lastSwitchMs;
+@property (nonatomic, assign) int zoomNotifyToken;
+@property (nonatomic, assign) BOOL dialActive;
+@property (nonatomic, assign) BOOL isFrontCamera;
+@property (nonatomic, assign) NSUInteger collapseGen;
+@property (nonatomic, strong) HakiosArcZoomDial *dial;
+@property (nonatomic, strong) UISelectionFeedbackGenerator *haptic;
+- (void)selectSensor:(NSInteger)sensor notify:(BOOL)send;
+- (void)showDial;
+- (void)scheduleCollapse:(double)delaySec;
+- (void)applyZoom:(double)totalZoom allowSensorSwitch:(BOOL)switchSensor;
+@end
+
 @implementation HakiosLensPill
 
 - (instancetype)initWithFrame:(CGRect)frame {
 	self = [super initWithFrame:frame];
 	if (self) {
-		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.65];
+		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
 		self.layer.cornerRadius = frame.size.height * 0.5;
 		self.layer.borderWidth = 0.75;
-		self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+		self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
 		self.clipsToBounds = YES;
 		self.userInteractionEnabled = YES;
 
@@ -178,13 +215,13 @@ zoom_haptic_step(double z)
 		_lastSentSensor = 0;
 		_haptic = [[UISelectionFeedbackGenerator alloc] init];
 
-		NSArray<NSString *> *titles = @[ @"0.5×", @"1×", @"2×" ];
+		NSArray<NSString *> *titles = @[ @"0.5", @"1×", @"2" ];
 		NSArray<NSNumber *> *sensors = @[ @2, @0, @3 ];
 		NSMutableArray<UIButton *> *btns = [NSMutableArray array];
 		CGFloat w = frame.size.width / 3.0;
 		for (NSUInteger i = 0; i < 3; i++) {
 			UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-			b.frame = CGRectMake(w * i, 0, w, frame.size.height);
+			b.frame = CGRectMake(w * i + 2.0, 2.0, w - 4.0, frame.size.height - 4.0);
 			b.tag = sensors[i].integerValue;
 			[b setTitle:titles[i] forState:UIControlStateNormal];
 			b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
@@ -195,14 +232,28 @@ zoom_haptic_step(double z)
 		self.buttons = btns;
 		[self selectSensor:0 notify:NO];
 
+		/* Direct horizontal slide opens the arc dial immediately (stock iOS Camera feel). */
+		UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+		    initWithTarget:self action:@selector(handlePan:)];
+		pan.delegate = self;
+		pan.cancelsTouchesInView = YES;
+		[self addGestureRecognizer:pan];
+
+		/* Quick long-press (0.15 s) also opens the arc dial even before sliding. */
 		UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
 		    initWithTarget:self action:@selector(handleLongPress:)];
-		lp.minimumPressDuration = 0.22;
+		lp.minimumPressDuration = 0.15;
 		lp.allowableMovement = 1000.0;
+		lp.delegate = self;
 		lp.cancelsTouchesInView = YES;
 		[self addGestureRecognizer:lp];
 	}
 	return self;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+	(void)a; (void)b;
+	return NO;
 }
 
 - (void)lensTapped:(UIButton *)sender {
@@ -210,23 +261,20 @@ zoom_haptic_step(double z)
 }
 
 - (void)updateLabelsForSensor:(NSInteger)sensor zoom:(double)z {
-	NSArray<NSString *> *defaults = @[ @"0.5×", @"1×", @"2×" ];
+	NSArray<NSString *> *inactive = @[ @"0.5", @"1", @"2" ];
+	NSArray<NSString *> *activeDef = @[ @"0.5×", @"1×", @"2×" ];
 	const int order[3] = { 2, 0, 3 };
 	for (NSUInteger i = 0; i < 3; i++) {
 		UIButton *b = self.buttons[i];
 		BOOL active = (order[i] == sensor);
-		NSString *label = defaults[i];
+		NSString *label = active ? activeDef[i] : inactive[i];
 		if (active && fabs(z - hakios_zoom_base((int)sensor)) >= 0.06) {
-			if (fabs(z - round(z)) < 0.03 && z >= 1.0) {
-				label = [NSString stringWithFormat:@"%.0f×", round(z)];
-			} else {
-				label = [NSString stringWithFormat:@"%.1f×", z];
-			}
+			label = format_zoom_label(z);
 		}
 		[b setTitle:label forState:UIControlStateNormal];
 		if (active) {
-			b.backgroundColor = [UIColor colorWithWhite:0.25 alpha:0.85];
-			b.layer.cornerRadius = self.frame.size.height * 0.42;
+			b.backgroundColor = [UIColor colorWithWhite:0.25 alpha:0.88];
+			b.layer.cornerRadius = b.bounds.size.height * 0.5;
 			[b setTitleColor:[UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0] forState:UIControlStateNormal];
 		} else {
 			b.backgroundColor = [UIColor clearColor];
@@ -247,6 +295,37 @@ zoom_haptic_step(double z)
 	}
 }
 
+- (void)showDial {
+	UIView *host = self.superview;
+	if (host == nil || self.dial == nil || self.isFrontCamera) return;
+	self.collapseGen++;
+	self.dialActive = YES;
+	self.dial.zoom = self.currentZoom;
+	self.dial.hidden = NO;
+	hakios_hide_stock_zoom(host);
+	[host bringSubviewToFront:self.dial];
+	[UIView animateWithDuration:0.15 animations:^{
+		self.dial.alpha = 1.0;
+		self.alpha = 0.0;
+	}];
+}
+
+- (void)scheduleCollapse:(double)delaySec {
+	NSUInteger gen = ++self.collapseGen;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+	    dispatch_get_main_queue(), ^{
+		if (self.collapseGen != gen || self.isFrontCamera) return;
+		self.dialActive = NO;
+		[UIView animateWithDuration:0.20 animations:^{
+			self.dial.alpha = 0.0;
+			self.alpha = 1.0;
+		} completion:^(BOOL done) {
+			(void)done;
+			if (!self.dialActive && self.dial.alpha < 0.05) self.dial.hidden = YES;
+		}];
+	});
+}
+
 - (void)sendPackedZoom:(double)totalZoom sensor:(int)sensor {
 	double base = hakios_zoom_base(sensor);
 	double crop = totalZoom / base;
@@ -258,6 +337,9 @@ zoom_haptic_step(double z)
 		notify_set_state(self.zoomNotifyToken, packed);
 	}
 	notify_post("com.hakios.camera.zoom");
+	if (sensor != self.lastSentSensor) {
+		self.lastSwitchMs = now_ms();
+	}
 	self.lastSentSensor = sensor;
 	self.lastSendMs = now_ms();
 }
@@ -274,57 +356,111 @@ zoom_haptic_step(double z)
 		self.lastHapticStep = step;
 		[self.haptic selectionChanged];
 	}
-	int targetSensor = switchSensor ? hakios_zoom_sensor(totalZoom) : self.lastSentSensor;
+	uint64_t t = now_ms();
+	int targetSensor = self.lastSentSensor;
+	if (switchSensor) {
+		int candidate = hakios_zoom_sensor_hysteresis(totalZoom, self.lastSentSensor);
+		if (candidate != self.lastSentSensor && (t - self.lastSwitchMs >= 180)) {
+			targetSensor = candidate;
+		}
+	}
 	self.selectedSensor = targetSensor;
 	[self updateLabelsForSensor:targetSensor zoom:totalZoom];
-	uint64_t t = now_ms();
-	if (t - self.lastSendMs >= 50 || (switchSensor && targetSensor != self.lastSentSensor)) {
+	if (t - self.lastSendMs >= 50 || targetSensor != self.lastSentSensor) {
 		[self sendPackedZoom:totalZoom sensor:targetSensor];
 	}
 }
 
-- (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+- (void)handlePan:(UIPanGestureRecognizer *)gr {
 	UIView *host = self.superview;
-	if (host == nil || self.dial == nil) return;
+	if (host == nil) return;
 	CGPoint pt = [gr locationInView:host];
 	if (gr.state == UIGestureRecognizerStateBegan) {
 		self.dragStartX = pt.x;
 		self.dragStartZoom = self.currentZoom;
 		self.lastHapticStep = zoom_haptic_step(self.currentZoom);
 		[self.haptic prepare];
-		self.dial.zoom = self.currentZoom;
-		self.dial.hidden = NO;
-		[host bringSubviewToFront:self.dial];
-		[UIView animateWithDuration:0.16 animations:^{
-			self.dial.alpha = 1.0;
-			self.alpha = 0.0;
-		}];
+		[self showDial];
 	} else if (gr.state == UIGestureRecognizerStateChanged) {
-		/* Dragging left zooms in, dragging right zooms out (matches stock iOS Camera). */
 		CGFloat dx = pt.x - self.dragStartX;
-		double z = self.dragStartZoom * exp(-(double)dx / 115.0);
-		[self applyZoom:z allowSensorSwitch:NO];
+		double z = self.dragStartZoom * exp(-(double)dx / 120.0);
+		[self applyZoom:z allowSensorSwitch:YES];
 	} else if (gr.state == UIGestureRecognizerStateEnded ||
 	    gr.state == UIGestureRecognizerStateCancelled ||
 	    gr.state == UIGestureRecognizerStateFailed) {
-		int finalSensor = hakios_zoom_sensor(self.currentZoom);
+		int finalSensor = hakios_zoom_sensor_hysteresis(self.currentZoom, self.lastSentSensor);
 		self.selectedSensor = finalSensor;
 		[self updateLabelsForSensor:finalSensor zoom:self.currentZoom];
 		[self sendPackedZoom:self.currentZoom sensor:finalSensor];
-		[UIView animateWithDuration:0.20 delay:0.55 options:0 animations:^{
-			self.dial.alpha = 0.0;
-			self.alpha = 1.0;
-		} completion:^(BOOL done) {
-			(void)done;
-			if (self.dial.alpha < 0.05) self.dial.hidden = YES;
-		}];
+		[self scheduleCollapse:1.2];
+	}
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+	UIView *host = self.superview;
+	if (host == nil) return;
+	CGPoint pt = [gr locationInView:host];
+	if (gr.state == UIGestureRecognizerStateBegan) {
+		self.dragStartX = pt.x;
+		self.dragStartZoom = self.currentZoom;
+		self.lastHapticStep = zoom_haptic_step(self.currentZoom);
+		[self.haptic prepare];
+		[self showDial];
+	} else if (gr.state == UIGestureRecognizerStateChanged) {
+		CGFloat dx = pt.x - self.dragStartX;
+		double z = self.dragStartZoom * exp(-(double)dx / 120.0);
+		[self applyZoom:z allowSensorSwitch:YES];
+	} else if (gr.state == UIGestureRecognizerStateEnded ||
+	    gr.state == UIGestureRecognizerStateCancelled ||
+	    gr.state == UIGestureRecognizerStateFailed) {
+		int finalSensor = hakios_zoom_sensor_hysteresis(self.currentZoom, self.lastSentSensor);
+		self.selectedSensor = finalSensor;
+		[self updateLabelsForSensor:finalSensor zoom:self.currentZoom];
+		[self sendPackedZoom:self.currentZoom sensor:finalSensor];
+		[self scheduleCollapse:1.2];
 	}
 }
 
 @end
 
+@interface HakiosPinchHandler : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, assign) double startZoom;
+@end
+
 static HakiosLensPill *gPill = nil;
-static HakiosZoomDial *gDial = nil;
+static HakiosArcZoomDial *gDial = nil;
+static HakiosPinchHandler *gPinchHandler = nil;
+static UIView *gRetinaOverlay = nil;
+
+@implementation HakiosPinchHandler
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+	(void)a; (void)b;
+	return YES;
+}
+
+- (void)handlePinch:(UIPinchGestureRecognizer *)gr {
+	if (gPill == nil || gPill.isFrontCamera) return;
+	if (gr.state == UIGestureRecognizerStateBegan) {
+		self.startZoom = gPill.currentZoom;
+		gPill.lastHapticStep = zoom_haptic_step(gPill.currentZoom);
+		[gPill.haptic prepare];
+		[gPill showDial];
+	} else if (gr.state == UIGestureRecognizerStateChanged) {
+		double z = self.startZoom * (double)gr.scale;
+		[gPill applyZoom:z allowSensorSwitch:YES];
+	} else if (gr.state == UIGestureRecognizerStateEnded ||
+	    gr.state == UIGestureRecognizerStateCancelled ||
+	    gr.state == UIGestureRecognizerStateFailed) {
+		int finalSensor = hakios_zoom_sensor_hysteresis(gPill.currentZoom, gPill.lastSentSensor);
+		gPill.selectedSensor = finalSensor;
+		[gPill updateLabelsForSensor:finalSensor zoom:gPill.currentZoom];
+		[gPill sendPackedZoom:gPill.currentZoom sensor:finalSensor];
+		[gPill scheduleCollapse:1.2];
+	}
+}
+
+@end
 
 static UIWindow *
 hakios_find_key_window(void)
@@ -343,6 +479,49 @@ hakios_find_key_window(void)
 }
 
 static void
+hakios_trigger_retina_flash(UIWindow *win)
+{
+	if (win == nil) return;
+	if (gRetinaOverlay == nil) {
+		gRetinaOverlay = [[UIView alloc] initWithFrame:win.bounds];
+		gRetinaOverlay.backgroundColor = [UIColor colorWithRed:1.0 green:0.97 blue:0.93 alpha:1.0];
+		gRetinaOverlay.userInteractionEnabled = NO;
+		gRetinaOverlay.alpha = 0.0;
+		gRetinaOverlay.hidden = YES;
+		gRetinaOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+		[win addSubview:gRetinaOverlay];
+	}
+	[win bringSubviewToFront:gRetinaOverlay];
+	gRetinaOverlay.hidden = NO;
+	[UIView animateWithDuration:0.06 animations:^{
+		gRetinaOverlay.alpha = 1.0;
+	} completion:^(BOOL done) {
+		(void)done;
+		[UIView animateWithDuration:0.18 delay:0.22 options:0 animations:^{
+			gRetinaOverlay.alpha = 0.0;
+		} completion:^(BOOL finished) {
+			(void)finished;
+			gRetinaOverlay.hidden = YES;
+		}];
+	}];
+}
+
+static void
+hakios_hide_stock_zoom(UIView *v)
+{
+	if (v == nil || v == gPill || v == gDial || v == gRetinaOverlay) return;
+	NSString *cls = NSStringFromClass([v class]);
+	if ([cls hasPrefix:@"CAMZoom"]) {
+		v.hidden = YES;
+		v.alpha = 0.0;
+		return;
+	}
+	for (UIView *sub in v.subviews) {
+		hakios_hide_stock_zoom(sub);
+	}
+}
+
+static void
 hakios_install_pill(int tries)
 {
 	UIWindow *win = hakios_find_key_window();
@@ -353,6 +532,7 @@ hakios_install_pill(int tries)
 		}
 		return;
 	}
+	hakios_hide_stock_zoom(win);
 	if (gPill != nil) return;
 	CGFloat pillW = win.bounds.size.width * 0.44;
 	CGFloat pillH = 38.0;
@@ -362,16 +542,25 @@ hakios_install_pill(int tries)
 	gPill.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
 	    UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
 
-	CGFloat dialW = win.bounds.size.width * 0.90;
-	CGFloat dialH = 74.0;
-	gDial = [[HakiosZoomDial alloc] initWithFrame:CGRectMake(cx - dialW * 0.5, cy - dialH * 0.5 - 6.0, dialW, dialH)];
-	gDial.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
-	    UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+	CGFloat dialW = win.bounds.size.width;
+	CGFloat dialH = 128.0;
+	gDial = [[HakiosArcZoomDial alloc] initWithFrame:CGRectMake(0.0, cy - dialH * 0.5 - 12.0, dialW, dialH)];
+	gDial.clipsToBounds = YES;
+	gDial.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin |
+	    UIViewAutoresizingFlexibleBottomMargin;
 	gPill.dial = gDial;
 
 	[win addSubview:gPill];
 	[win addSubview:gDial];
 	[win bringSubviewToFront:gPill];
+
+	/* Pinch-to-zoom anywhere on the Camera window opens the same curved arc dial. */
+	gPinchHandler = [[HakiosPinchHandler alloc] init];
+	UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc]
+	    initWithTarget:gPinchHandler action:@selector(handlePinch:)];
+	pinch.delegate = gPinchHandler;
+	pinch.cancelsTouchesInView = NO;
+	[win addGestureRecognizer:pinch];
 
 	int tok = 0;
 	const int sensors[3] = { 0, 2, 3 };
@@ -386,10 +575,13 @@ hakios_install_pill(int tries)
 			}
 		});
 	}
-	int tok_front = 0, tok_back = 0;
+	int tok_front = 0, tok_back = 0, tok_rf = 0;
 	notify_register_dispatch("com.hakios.camera.facing.front", &tok_front, dispatch_get_main_queue(), ^(int t) {
 		(void)t;
 		if (gPill == nil) return;
+		gPill.isFrontCamera = YES;
+		gPill.dialActive = NO;
+		gPill.collapseGen++;
 		[UIView animateWithDuration:0.15 animations:^{
 			gPill.alpha = 0.0;
 			gDial.alpha = 0.0;
@@ -402,8 +594,13 @@ hakios_install_pill(int tries)
 	notify_register_dispatch("com.hakios.camera.facing.back", &tok_back, dispatch_get_main_queue(), ^(int t) {
 		(void)t;
 		if (gPill == nil) return;
+		gPill.isFrontCamera = NO;
 		gPill.hidden = NO;
 		[UIView animateWithDuration:0.15 animations:^{ gPill.alpha = 1.0; }];
+	});
+	notify_register_dispatch("com.hakios.camera.retina_flash", &tok_rf, dispatch_get_main_queue(), ^(int t) {
+		(void)t;
+		hakios_trigger_retina_flash(hakios_find_key_window());
 	});
 }
 

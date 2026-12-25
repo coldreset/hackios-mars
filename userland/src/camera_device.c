@@ -475,6 +475,13 @@ struct stream {
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	bool            worker_started;
 	int             torch;
+	uint32_t        user_torch_milli;       /* continuous TorchLevel requested by user (separate from flash) */
+	int             flash_mode;             /* 0=Off, 1=On, 2=Auto (photo flash FSM, NOT continuous torch) */
+	int             flash_phase;            /* 0=idle, 1=pre-flash, 2=main-flash */
+	int             flash_frames;
+	uint64_t        flash_start_ms;
+	float           ev_bias;                /* ExposureBias in EV (-2.0 .. +2.0) */
+	float           last_lux;
 	uint64_t        frames, stills_given;
 };
 
@@ -493,6 +500,18 @@ output_index(CFStringRef name)
 		}
 	}
 	return -1;
+}
+
+static _Atomic uint32_t desired_back_sensor;
+
+static const struct camera *
+effective_camera(const struct stream *s)
+{
+	if (s->camera->sensor == 0) {
+		uint32_t idx = atomic_load(&desired_back_sensor);
+		if (idx < 4) return &cameras[idx];
+	}
+	return s->camera;
 }
 
 static OSStatus
@@ -520,8 +539,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_f(s->max_fps);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
-	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
-		value = number_f(0);
+	} else if (key_is(key, "TorchLevel")) {
+		value = number_f(s->user_torch_milli / 1000.0);
+	} else if (key_is(key, "ExposureBias")) {
+		value = number_i((int64_t)llround(s->ev_bias * 256.0f));
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
 		 * ReadWrite, but the capture-graph builder READS these back while it builds the graph
@@ -563,18 +584,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
 	} else if (key_is(key, "FocalLength")) {
-		value = number_f(s->camera->focal_length);     /* (the iPhone X's cameras', in millimetres) */
+		value = number_f(effective_camera(s)->focal_length);
 	} else if (key_is(key, "LensFNumber")) {
-		value = number_f(s->camera->f_number);
+		value = number_f(effective_camera(s)->f_number);
 	} else if (key_is(key, "PixelSize")) {
-		/*
-		 * The capture-graph builder REQUIRES this of the stream: -[BWFigVideoCaptureStream
-		 * initWithCaptureStream:...] does a getProperty: (not IfSupported:) for it, and without it the
-		 * init fails, so FigVideoCaptureSourcesActivateAndCreateDevices errors and the graph is never
-		 * built. The sensor's pixel pitch in micrometres (the iPhone X cameras'); any value in
-		 * (0, 100) is accepted.
-		 */
-		value = number_f(s->camera->pixel_size);
+		value = number_f(effective_camera(s)->pixel_size);
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
@@ -584,8 +598,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
 		value = number_i(0);
+	} else if (key_is(key, "FlashMode")) {
+		value = number_i(s->flash_mode);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "DeferAdditionOfAttachments")) {
 		value = CFRetain(kCFBooleanFalse);
@@ -598,6 +614,8 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 }
 
 static void torch_set(struct stream *s, CFTypeRef value);
+static uint64_t camera_now_ms(void);
+static void flash_led_pulse(struct stream *s, uint32_t thousandths);
 
 static double
 dict_number(CFDictionaryRef d, const char *name, double otherwise)
@@ -755,6 +773,19 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * each ask.
 		 */
 		pthread_mutex_lock(&s->lock);
+		{
+			bool want_flash = (s->flash_mode == 1) || (s->flash_mode == 2 && s->last_lux > 420.0f);
+			if (want_flash && s->camera->sensor == 1) {
+				notify_post("com.hakios.camera.retina_flash");
+				say("flash: front Retina Flash triggered (lux %.0f)", s->last_lux);
+			} else if (want_flash && s->camera->sensor == 0 && s->flash_phase == 0) {
+				s->flash_phase = 1;
+				s->flash_frames = 2;
+				s->flash_start_ms = camera_now_ms();
+				flash_led_pulse(s, 400u);   /* pre-flash (~50 mA safe limit) for AE/AWB settle */
+				say("flash: rear pre-flash started (mode %d, lux %.0f, 125mA driver cap)", s->flash_mode, s->last_lux);
+			}
+		}
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
@@ -771,6 +802,45 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "TorchLevel")) {
 		torch_set(s, value);
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		double ev = 0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberType nt = CFNumberGetType(value);
+			if (nt == kCFNumberFloat32Type || nt == kCFNumberFloat64Type || nt == kCFNumberFloatType || nt == kCFNumberDoubleType) {
+				CFNumberGetValue(value, kCFNumberDoubleType, &ev);
+			} else {
+				int64_t q8 = 0;
+				CFNumberGetValue(value, kCFNumberSInt64Type, &q8);
+				ev = (double)q8 / 256.0;
+			}
+		}
+		if (ev < -2.0) ev = -2.0;
+		if (ev > 2.0) ev = 2.0;
+		if (fabs(ev - s->ev_bias) >= 0.05) {
+			say("stream: ExposureBias -> %+.2f EV", ev);
+		}
+		s->ev_bias = (float)ev;
+		return 0;
+	}
+	if (key_is(key, "FlashMode")) {
+		int mode = 0;
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			char buf[64] = "";
+			CFStringGetCString(value, buf, sizeof(buf), kCFStringEncodingUTF8);
+			if (strstr(buf, "Auto") != NULL) mode = 2;
+			else if (strstr(buf, "On") != NULL) mode = 1;
+			else mode = 0;
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			CFNumberGetValue(value, kCFNumberSInt64Type, &n);
+			mode = (n == 1) ? 1 : (n == 2) ? 2 : 0;
+		}
+		if (mode != s->flash_mode) {
+			say("stream: FlashMode -> %s (%d)", mode == 1 ? "On" : mode == 2 ? "Auto" : "Off", mode);
+		}
+		s->flash_mode = mode;
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
@@ -813,6 +883,7 @@ torch_set(struct stream *s, CFTypeRef value)
 	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5f);
+	s->user_torch_milli = thousandths;
 	if (s->torch < 0) {
 		s->torch = open("/dev/hakios-torch", O_WRONLY);
 	}
@@ -820,6 +891,25 @@ torch_set(struct stream *s, CFTypeRef value)
 		say("the flashlight at %u of 1000 NOT TAKEN (no /dev/hakios-torch)", thousandths);
 	} else {
 		say("the flashlight at %u of 1000", thousandths);
+	}
+}
+
+static uint64_t
+camera_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000u);
+}
+
+static void
+flash_led_pulse(struct stream *s, uint32_t thousandths)
+{
+	if (s->torch < 0) {
+		s->torch = open("/dev/hakios-torch", O_WRONLY);
+	}
+	if (s->torch >= 0) {
+		(void)write(s->torch, &thousandths, sizeof(thousandths));
 	}
 }
 
@@ -1379,7 +1469,7 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
-static _Atomic uint32_t desired_back_sensor = 0;  /* 0=wide(S5KGN2), 2=ultra-wide(OV13B10), 3=tele(OV08A10) */
+/* desired_back_sensor declared above stream_copy_property for dynamic EXIF metadata */
 static _Atomic uint32_t desired_back_zoom_x100 = 100;  /* digital crop zoom * 100 on active rear sensor */
 
 static uint32_t
@@ -1543,6 +1633,8 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
+		s->last_lux = lux;
+		isp.ev_bias = s->ev_bias;
 		{
 			float dz = s->camera->sensor == 0 ? (float)atomic_load(&desired_back_zoom_x100) / 100.0f : 1.0f;
 			isp.zoom = dz > s->zoom ? dz : s->zoom;
@@ -1606,11 +1698,30 @@ worker(void *context)
 			if (still && s->stills_wanted == 0) {
 				continue;
 			}
+			if (still && s->flash_phase == 1) {
+				if (s->flash_frames > 0 && camera_now_ms() - s->flash_start_ms < 1000u) {
+					s->flash_frames--;
+					continue;  /* let AE/AWB settle under pre-flash before exposing main frame */
+				}
+				s->flash_phase = 2;
+				flash_led_pulse(s, 1000u);  /* main flash (clamped to 125 mA in kernel torch driver) */
+				say("flash: main pulse engaged");
+			}
 			deliver(s, out, &isp, f, raw, metadata);
 			if (still) {
 				s->stills_wanted--;
+				if (s->flash_phase != 0) {
+					flash_led_pulse(s, s->user_torch_milli);
+					s->flash_phase = 0;
+					say("flash: off (restored torch=%u)", s->user_torch_milli);
+				}
 				say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
 			}
+		}
+		if (s->flash_phase != 0 && camera_now_ms() - s->flash_start_ms >= 1500u) {
+			flash_led_pulse(s, s->user_torch_milli);
+			s->flash_phase = 0;
+			say("flash: failsafe timeout -> off");
 		}
 		pthread_mutex_unlock(&s->lock);
 		if (metadata != NULL) {
@@ -1667,7 +1778,11 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	s->frames = 0;
 	say("stream: frames begin (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
-		s->running = false;
+		if (s->flash_phase != 0) {
+		flash_led_pulse(s, s->user_torch_milli);
+		s->flash_phase = 0;
+	}
+	s->running = false;
 		return ERR_UNSUPPORTED;
 	}
 	s->worker_started = true;
