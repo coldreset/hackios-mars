@@ -35,6 +35,7 @@ This supersedes the summary in `NOTICE`, which stays as the short, canonical lis
 | ath11k (Wi-Fi driver) | `tools/mk-ath11k.sh` | Linux | BSD-3-Clause-Clear |
 | Mesa (GL=1 images) | `tools/mk-mesa.sh` | Mesa project | MIT and others |
 | Procursus / Sileo packages | `tools/mk-jb.sh` | Procursus team | their own licenses |
+| OpenH264 v2.5.0 (optional software H.264 encoder for video recording) | build env `OPENH264_INC` / `OPENH264_LIB` | Cisco Systems (github.com/cisco/openh264) | BSD-2-Clause |
 | Phone firmware (GPU, Wi-Fi, DSP, modem, haptics, cameras) | `devices/redwood/pull-firmware.sh` | Qualcomm / Xiaomi | vendor's — user's own device |
 
 ## How to rebuild the inventory

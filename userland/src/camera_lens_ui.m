@@ -5,6 +5,7 @@
  * auto-hide, and Retina Flash white-screen pulse (libhakios.camera-ui.dylib).
  */
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <notify.h>
@@ -508,6 +509,37 @@ hakios_trigger_retina_flash(UIWindow *win)
 }
 
 static void
+hakios_force_hide_view_class(const char *cname)
+{
+	Class cls = objc_getClass(cname);
+	if (cls == Nil) return;
+	SEL sHidden = @selector(setHidden:);
+	Method mHidden = class_getInstanceMethod(cls, sHidden);
+	if (mHidden != NULL) {
+		IMP orig = method_getImplementation(mHidden);
+		IMP wrap = imp_implementationWithBlock(^(id selfObj, BOOL h) {
+			(void)h;
+			((void (*)(id, SEL, BOOL))orig)(selfObj, sHidden, YES);
+		});
+		if (!class_addMethod(cls, sHidden, wrap, method_getTypeEncoding(mHidden))) {
+			method_setImplementation(mHidden, wrap);
+		}
+	}
+	SEL sAlpha = @selector(setAlpha:);
+	Method mAlpha = class_getInstanceMethod(cls, sAlpha);
+	if (mAlpha != NULL) {
+		IMP orig = method_getImplementation(mAlpha);
+		IMP wrap = imp_implementationWithBlock(^(id selfObj, CGFloat a) {
+			(void)a;
+			((void (*)(id, SEL, CGFloat))orig)(selfObj, sAlpha, 0.0);
+		});
+		if (!class_addMethod(cls, sAlpha, wrap, method_getTypeEncoding(mAlpha))) {
+			method_setImplementation(mAlpha, wrap);
+		}
+	}
+}
+
+static void
 hakios_hide_stock_zoom(UIView *v)
 {
 	if (v == nil || v == gPill || v == gDial || v == gRetinaOverlay) return;
@@ -532,6 +564,17 @@ hakios_install_pill(int tries)
 			    dispatch_get_main_queue(), ^{ hakios_install_pill(tries + 1); });
 		}
 		return;
+	}
+	static bool zoom_swizzled;
+	if (!zoom_swizzled) {
+		zoom_swizzled = true;
+		const char *zclasses[] = {
+			"CAMZoomControl", "CAMZoomButton", "CAMZoomFactorLabel",
+			"CAMZoomButtonPlatter", "CAMZoomSlider", "CAMZoomDial", NULL
+		};
+		for (int i = 0; zclasses[i] != NULL; i++) {
+			hakios_force_hide_view_class(zclasses[i]);
+		}
 	}
 	hakios_hide_stock_zoom(win);
 	if (gPill != nil) return;

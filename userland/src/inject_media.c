@@ -48,6 +48,8 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <mach/mach_time.h>
+#include <math.h>
 #include <unistd.h>
 
 static void
@@ -69,6 +71,20 @@ say(const char *format, ...)
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
+
+static int g_has_mic = -1;
+static uint64_t g_last_aemit_ns;
+static unsigned g_aemit_dropped;
+
+static uint64_t
+hakios_now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return mach_absolute_time() * tb.numer / tb.denom;
+}
 
 static uintptr_t slide;
 
@@ -390,13 +406,89 @@ static void
 emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 {
 	static bool said;
+	CMSampleBufferRef sb = sample_buffer;
 
-	if (sample_buffer == NULL) {
+	if (sb == NULL) {
 		if (!said) {
 			said = true;
 			say("hakios: mediaserverd: a node's output was given no sample buffer (the silent audio source's): not passed on\n");
 		}
 		return;
+	}
+	/*
+	 * When /dev/hakios-mic is absent, BWAudioSourceNode falls back to a silence timer that
+	 * emits two normal 940-sample buffers and then jumps to negative PTS with ~20.67M-sample
+	 * (~41 MB, ~469 s) silent LPCM buffers. Feeding those straight into BWAudioConverterNode
+	 * floods MovieSink with tens of thousands of AAC packets and prevents .MOV finalization.
+	 * Replace oversized or out-of-range silent buffers with clean real-time LPCM silence.
+	 */
+	id owner = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+	const char *cname = owner != nil ? class_getName(object_getClass(owner)) : NULL;
+	if (cname != NULL && strstr(cname, "AudioSource") != NULL) {
+		if (g_has_mic < 0) {
+			g_has_mic = (access("/dev/hakios-mic", F_OK) == 0);
+		}
+		if (!g_has_mic) {
+			static CMTime g_synth_pts = { 0, 0, 0, 0 };
+			static unsigned n_synth;
+			CMItemCount ns = CMSampleBufferGetNumSamples(sb);
+			CMTime orig_pt = CMSampleBufferGetPresentationTimeStamp(sb);
+			CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
+			double op = CMTIME_IS_NUMERIC(orig_pt) ? CMTimeGetSeconds(orig_pt) : -999.0;
+			double hn = CMTIME_IS_NUMERIC(host_now) ? CMTimeGetSeconds(host_now) : -1.0;
+			bool bad = (ns <= 0 || ns > 4096 || (hn >= 0.0 && (op < 0.0 || op < hn - 1.0 || op > hn + 1.0)));
+			if (!bad) {
+				CMTime dur = CMSampleBufferGetDuration(sb);
+				if (CMTIME_IS_NUMERIC(orig_pt) && CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.0) {
+					g_synth_pts = CMTimeAdd(orig_pt, dur);
+				}
+				g_last_aemit_ns = hakios_now_ns();
+			} else {
+				uint64_t now = hakios_now_ns();
+				if (g_last_aemit_ns != 0 && now - g_last_aemit_ns < 21000000ULL) {
+					g_aemit_dropped++;
+					return;
+				}
+				g_last_aemit_ns = now;
+				CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+				const AudioStreamBasicDescription *asbd = fd != NULL ? CMAudioFormatDescriptionGetStreamBasicDescription(fd) : NULL;
+				if (fd == NULL || asbd == NULL || asbd->mFormatID != 0x6c70636d || asbd->mBytesPerFrame == 0) {
+					return;
+				}
+				int32_t sr = (asbd->mSampleRate > 1000.0) ? (int32_t)(asbd->mSampleRate + 0.5) : 44100;
+				CMItemCount clean_ns = (sr >= 47000) ? 1024 : 940;
+				size_t bpf = (size_t)asbd->mBytesPerFrame;
+				size_t blen = (size_t)clean_ns * bpf;
+				if (g_synth_pts.timescale == 0 || (hn >= 0.0 && fabs(CMTimeGetSeconds(g_synth_pts) - hn) > 0.5)) {
+					g_synth_pts = host_now;
+				}
+				CMBlockBufferRef bb = NULL;
+				if (CMBlockBufferCreateWithMemoryBlock(NULL, NULL, blen, NULL, NULL, 0, blen,
+				    kCMBlockBufferAssureMemoryNowFlag, &bb) != 0 || bb == NULL) {
+					return;
+				}
+				CMBlockBufferFillDataBytes(0, bb, 0, blen);
+				CMSampleTimingInfo ti = {
+					.duration = CMTimeMake(1, sr),
+					.presentationTimeStamp = g_synth_pts,
+					.decodeTimeStamp = kCMTimeInvalid,
+				};
+				size_t sample_size = bpf;
+				CMSampleBufferRef clean = NULL;
+				if (CMSampleBufferCreate(NULL, bb, true, NULL, NULL, fd,
+				    clean_ns, 1, &ti, 1, &sample_size, &clean) == 0 && clean != NULL) {
+					g_synth_pts = CMTimeAdd(g_synth_pts, CMTimeMake(clean_ns, sr));
+					if (n_synth++ == 0) {
+						say("hakios: mediaserverd: replacing oversized silent audio buffer (ns=%ld) with clean %ld-sample silence\n",
+						    (long)ns, (long)clean_ns);
+					}
+					((void (*)(id, SEL, CMSampleBufferRef))original_emit_sample_buffer)(self, selector, clean);
+					CFRelease(clean);
+				}
+				CFRelease(bb);
+				return;
+			}
+		}
 	}
 	time_photo_encoder(self, sample_buffer);
 	((void (*)(id, SEL, CMSampleBufferRef))original_emit_sample_buffer)(self, selector, sample_buffer);
@@ -555,6 +647,12 @@ hakios_media_init(void)
 	if (camera) {
 		say("hakios: mediaserverd: the kernel has a camera (/dev/hakios-camera)\n");
 		register_hevc_encoder();
+#ifndef HAKIOS_NO_OPENH264
+		{
+			extern void hakios_register_h264_encoder(void);
+			hakios_register_h264_encoder();
+		}
+#endif
 	}
 	_dyld_register_func_for_add_image(image_added);         /* also called for every image already there */
 }

@@ -283,9 +283,17 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c
-		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
-			-framework CoreVideo -framework IOSurface -lobjc \
-			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
+		OPENH264_INC=${OPENH264_INC:-}
+		OPENH264_LIB=${OPENH264_LIB:-}
+		if [ -n "$OPENH264_LIB" ] && [ -f "$OPENH264_LIB" ] && [ -n "$OPENH264_INC" ] && [ -f "$OPENH264_INC/codec_api.h" ]; then
+			$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -I"$OPENH264_INC" \
+				-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -lc++ \
+				-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c src/vt_h264_encoder.c "$OPENH264_LIB"
+		else
+			$DYN -O2 -DHAKIOS_NO_OPENH264 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib \
+				-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
+				-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
+		fi
 		$DYN -O2 -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.camera-ui.dylib \
 			-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
 			-o obj/libhakios.camera-ui.dylib src/camera_lens_ui.m

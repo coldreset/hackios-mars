@@ -12,9 +12,14 @@ changes to it; the scripts named fetch the release and put the changes on.
 - the data volume: Apple's [HFS Plus](https://github.com/apple-oss-distributions/hfs), tag `hfs-627.100.6` -- `xnu/hfs/hfs.sh`, the changes in `xnu/hfs/hfs.patch`
 - the boot: [U-Boot](https://source.denx.de/u-boot/u-boot) `v2026.07` -- `hakios-uefi/u-boot/apply.sh`, the changes in `hakios-uefi/u-boot/hakios.patch` and `files/`; the device's part in `hakios-sm7325/u-boot/`
 - the UEFI (the other way to start): [Project Silicium's Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) at `e51cd877e31c` -- `hakios-uefi/apply.sh`
+- optional software H.264 video encoder: [OpenH264](https://github.com/cisco/openh264) v2.5.0 (BSD-2-Clause, AArch64 NEON) -- supplied at build time via `OPENH264_INC`/`OPENH264_LIB` for `userland/src/vt_h264_encoder.c` (builds cleanly without it via `-DHAKIOS_NO_OPENH264`)
 - the GPU's OpenGL ES: [Mesa](https://archive.mesa3d.org/) 25.0.7, the freedreno driver for the Adreno -- `tools/mk-mesa.sh`, the changes in `tools/mesa/`
 - the build tools: Apple's [libdispatch](https://github.com/apple-oss-distributions/libdispatch), [libpthread](https://github.com/apple-oss-distributions/libpthread) and [AvailabilityVersions](https://github.com/apple-oss-distributions/AvailabilityVersions), [bootstrap_cmds](https://github.com/markmentovai/bootstrap_cmds), [unifdef](https://github.com/fanf2/unifdef), the [macOS 13.3 SDK](https://github.com/joseluisq/macosx-sdks) and the [iPhoneOS 16.5 SDK](https://github.com/theos/sdks) -- `xnu-deps/setup.sh`
 - not fetched by anything here: the Darwin 16.5 user space, which you lay out from your own IPSW (`sysimage/`), and the phone's own firmware, pulled from its Android (`fw-*`)
+
+## 2026-12-27
+
+- camera/video: enable stock `Camera.app` 1080p H.264 (`.MOV`) video recording via optional OpenH264 v2.5.0 (`'avc1'`) `VTVideoEncoder` wrapper (`userland/src/vt_h264_encoder.c`, zero-padded `0x90`-byte `VTEncoderDerivedVTable` matching iOS 16.5 ABI); fix `BWAudioSourceNode`'s no-mic silence-timer bug (buffer #3+ jumped to negative PTS with `~20.67M`-sample / `41 MB` / `468.75 s` LPCM) by synthesizing clean contiguous `940`/`1024`-sample silence in `userland/src/inject_media.c`; keep stock `CAMZoom*` views hidden during video recording in `userland/src/camera_lens_ui.m` (pure-RAM `t22`: `IMG_0001.MOV` `5,703,255 B` `ftypqt  `, `IMG_0001.JPG` `825,947 B`, `IMG_0001.THM` `4,816 B`, `DCIM_APPLE.plist` `301 B`, 89 frames at `avg 70.6 ms`, red `00:00:08` timer, no extra `1×` circle, thumbnail + fullscreen review, 0 SMMU faults, `wrapper_exit=0`, `android_restore=1`)
 
 ## 2026-12-25
 

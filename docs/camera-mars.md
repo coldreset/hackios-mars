@@ -142,3 +142,24 @@
   - `t8`（隔离包改 `CAMUserPreferenceCaptureEncodingBehavior = 0`，请求 HEVC `'hvc1'`）：同样停在 `00:00:00`。
   - `t9`（`vdiag` 节点追踪）：证实 `BWAudioSourceNode`（1,400+ 样本）与 `MovieSink`（4,320+ 样本）均正常运转，`BWVideoCompressorNode` 成功收到第 1 帧并输出（`Compressor input #1` → `emitted sample #1`），随后 **卡在第 2 帧输入（`Compressor input #2`）后再无输出**，导致未写入 `.MOV`。同时当前 `t88` 内核未编入 `hakios.mic.c`（`/dev/hakios-mic` 不存在）。
   - 结论：录像阻塞点已精确收窄至 **`BWVideoCompressorNode` 视频编码器**（需接入轻量软 MJPEG / OpenH264 编码器或进一步排查 `VCPHEVC` 第 2 帧卡住原因）。
+
+## 12. 2026-12-27 原厂 1080p H.264（`.MOV`）录像打通（OpenH264 + 静音缓冲修复）
+
+- **软件 H.264 `'avc1'` VideoToolbox 编码器（`userland/src/vt_h264_encoder.c`）**：
+  - 接入 OpenH264 v2.5.0（BSD-2-Clause，AArch64 NEON，经 `OPENH264_INC` / `OPENH264_LIB` 可选链接；未提供时自动 `-DHAKIOS_NO_OPENH264` 编译）。
+  - 离线反汇编确认 iOS 16.5 `VideoToolbox` `VTVideoEncoder` ABI：工厂签名 `(spec, allocator, out)`；`VTEncoderDerivedVTable` `version=3` 必须零填充至 `0x90` 字节（早期 `0x28` 字节越界读到 OpenH264 虚表导致 `mediaserverd` 在 `begin_session` 后崩溃，补齐后 `t15` 起零崩溃、零 SMMU 报错）。
+  - `1280×720` 单线程自测 `19.8–35.7 ms/帧`；`1920×1080` 原厂实录平均 `70.6–79.9 ms/帧`（约 `12.6–14.2 fps`），输出合规 Baseline L4.0 SPS/PPS。
+- **根因修复：无麦克风时 `BWAudioSourceNode` 41 MB 巨型静音缓冲（`userland/src/inject_media.c`）**：
+  - `t16`–`t20` 逐层定位出 `.MOV` 无法收尾的真正原因：当前 `t88` 内核未编入 `/dev/hakios-mic`，`BWAudioSourceNode` 前两包正常（`940` 采样 / `1,880 B` / `21.32 ms` @ `44.1 kHz`），从第 3 包起跳为负时间戳并吐出 **`20,671,759` 采样 / `41,343,518 B` / `468.75 s`** 的巨型静音 LPCM 缓冲，迫使 `BWAudioConverterNode` 每包编码出 `20,187` 个 AAC 帧（以 `21` 帧 / `0.48762 s` 狂刷 `50,000+` 包）彻底堵死 `MovieSink`。
+  - 修复方案：当 `/dev/hakios-mic` 不存在且 `ns > 4096` 或 PTS 异常时，以 `≥21 ms` 节流替换为干净的全零 `940` 采样（`44.1 kHz`）/`1024` 采样（`48 kHz`）LPCM `CMSampleBuffer`，时间戳严格连续推进；`AudioConv` 恢复标准 `0.02322 s` AAC 包，丢包数归零。
+- **录像期间隐藏多余原生 `1×` 按钮（`userland/src/camera_lens_ui.m`）**：
+  - 通过 `class_addMethod` 仅对 `CAMZoomControl` / `CAMZoomButton` / `CAMZoomFactorLabel` / `CAMZoomButtonPlatter` / `CAMZoomSlider` / `CAMZoomDial` 固定 `setHidden:YES` / `setAlpha:0.0`（不修改 `UIView` 基类），消除录像时原生 `1×` 圆钮重新浮现。
+- **纯 RAM 终验结果（`t21`、`t22`，`wrapper_exit=0`、`android_restore=1`、0 SMMU 报错）**：
+  - `t21`：红底计时 `00:00:10`，88 帧 `1920×1080`（`avg 79.0 ms`），`0` 次 `AudioConv`/`MovieSink` 丢包，左下角出现真实场景视频缩略图并播放原厂停录提示音。
+  - `t22`：红底计时 `00:00:08` 且**多余 `1×` 按钮彻底消失**；89 帧 `1920×1080`（`avg 70.6 ms`）；`find_media` 实测列出完整成片：
+    - `/var/mobile/Media/DCIM/100APPLE/IMG_0001.MOV`：**`5,703,255 B`**（`ftypqt  `：`00000014667479707174202000000000`）
+    - `/var/mobile/Media/PhotoData/Metadata/DCIM/100APPLE/IMG_0001.JPG`：**`825,947 B`**（JFIF）
+    - `/var/mobile/Media/PhotoData/Metadata/DCIM/100APPLE/IMG_0001.THM`：**`4,816 B`**（JFIF）
+    - `/var/mobile/Media/PhotoData/MISC/DCIM_APPLE.plist`：**`301 B`**
+  - 点击左下角缩略图后正常打开原厂全屏视频预览（`t22_review_158s.png`）；播放条截图（`172s`）恰逢 `XL_SECS=205` 到点关机返回 loader，完整播放进度条待下次顺手复核。
+- **后续优化**：OpenH264 多线程/码率调优（压至 ~25–30 fps）、将 `hakios.mic.c` 编入 `t88` 内核以采集真实麦克风音轨、手动复核后摄 `FlashMode=On`。
