@@ -149,6 +149,7 @@ index 44274016a4cf..27cccab98c8e 100644
 +bsd/dev/hakios.socinfo.c                 optional hakios_socinfo
 +bsd/dev/hakios.adreno.c                  optional hakios_adreno
 +bsd/dev/hakios.haptic.c                  optional hakios_haptic
++bsd/dev/hakios.haptic_mars.c             optional hakios_mic
 +bsd/dev/hakios.virtio_input.c            optional hakios_virtio_input
 +bsd/dev/hakios.goodix.c                  optional hakios_goodix
 +bsd/dev/hakios.buttons.c                 optional hakios_buttons

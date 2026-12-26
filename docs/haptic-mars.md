@@ -17,3 +17,11 @@ Read-only hardware probe on Xiaomi 11 Pro (`mars`, SM8350) confirmed the linear 
 ## Porting Notes
 
 Because `AW8697` uses a different register layout and RAM waveform initialization sequence from `AW86927`, `hakios.haptic.c` cannot be enabled directly on `mars` without porting an `AW8697` register backend (reset sequence on `GPIO155`, chip ID check, RAM firmware load from staged vendor file, and short/tick playback ioctl for UI haptics).
+
+## Driver Implementation & Verification (`drivers/haptic/hakios.haptic_mars.c`)
+
+- **Bus & pins**: bit-banged open-drain I2C on `qupv3_se6_i2c` (`GPIO28` SDA / `GPIO29` SCL, addr `0x5a`), reset on `GPIO155`, status polled over I2C (`SYSST=0x01`, `SYSINT=0x02`, `GLB_STATE=0x46`).
+- **Registers**: `CHIPID=0x97`, `SYSCTRL=0x04`, `GO=0x05`, `WAVSEQ1=0x07`, `BASE_ADDRH/L=0x21/0x22`, `DATDBG=0x39` (gain `0x80`), `BSTDBG4=0x3a` (boost `0x10`), `RAMADDRH/L=0x40/0x41`, `RAMDATA=0x42`.
+- **Safety**: `BST_ERR/OV/OCD/OT` (`0xc6`) immediately hold `GPIO155` low; transient `UVLI` (`0x20`) latched during `RAMINIT` is cleared and re-checked once after `2 ms`; playback hard-capped at `1000 ms`.
+- **Pure-RAM verification (`t33`–`t35`)**: `haptic=4` verified `ID=0x97`, loaded `aw8697_haptic.bin` (`3,857 B` at `0x0800`) with byte-for-byte readback, and reported `kern.hakios.haptic_status='played eff=1 gain=0x80 standby=1 ms=27 states=0x81'` (3-for-3 runs, `wrapper_exit=0`, `android_restore=1`).
+- **Pending**: system-wide `haptic=5` (`/dev/hakios-haptic`) integration with `audio_plugin.c` Actuator feedback.

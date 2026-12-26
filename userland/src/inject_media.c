@@ -463,7 +463,70 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 				    kCMBlockBufferAssureMemoryNowFlag, &bb) != 0 || bb == NULL) {
 					return;
 				}
-				CMBlockBufferFillDataBytes(0, bb, 0, blen);
+				{
+					static int g_mictap_fd = -1;
+					static uint64_t g_mictap_last_ns;
+					static unsigned g_mictap_reads, g_mictap_nz;
+					static uint32_t g_mictap_peak;
+					if (g_mictap_fd < 0) {
+						g_mictap_fd = open("/dev/hakios-mic-tap", O_RDONLY | O_NONBLOCK);
+						if (g_mictap_fd < 0) g_mictap_fd = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+						if (g_mictap_fd >= 0) {
+							say("hakios: mediaserverd: video audio reading live mic PCM (fd=%d sr=%d ch=%u bpf=%zu)\n",
+							    g_mictap_fd, sr, (unsigned)asbd->mChannelsPerFrame, bpf);
+						}
+					}
+					g_mictap_last_ns = now;
+					char *dst = NULL;
+					size_t avail = 0;
+					if (CMBlockBufferGetDataPointer(bb, 0, NULL, &avail, &dst) == 0 && dst != NULL && avail >= blen) {
+						memset(dst, 0, blen);
+						if (g_mictap_fd >= 0 && asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) {
+							int16_t raw[2048];
+							/* Read ~clean_ns scaled from 48 kHz mono int16 mic stream. */
+							size_t want_src = (size_t)(((uint64_t)clean_ns * 48000ULL + (uint64_t)sr / 2) / (uint64_t)sr);
+							if (want_src > 2048) want_src = 2048;
+							ssize_t got_b = read(g_mictap_fd, raw, want_src * sizeof(int16_t));
+							size_t got_n = got_b > 0 ? (size_t)got_b / sizeof(int16_t) : 0;
+							if (got_n > 0) {
+								g_mictap_nz++;
+								bool is_float = (asbd->mFormatFlags & 1u) != 0;
+								bool is_be = (asbd->mFormatFlags & 2u) != 0;
+								unsigned ch = (unsigned)asbd->mChannelsPerFrame;
+								if (!is_be && !is_float && asbd->mBitsPerChannel == 16 && bpf == ch * 2) {
+									int16_t *out = (int16_t *)dst;
+									for (CMItemCount i = 0; i < clean_ns; i++) {
+										size_t si = (size_t)(((uint64_t)i * 48000ULL) / (uint64_t)sr);
+										int16_t smp = (si < got_n) ? raw[si] : 0;
+										uint32_t a = (uint32_t)(smp < 0 ? -smp : smp);
+										if (a > g_mictap_peak) g_mictap_peak = a;
+										out[i * ch] = smp;
+										if (ch == 2) out[i * ch + 1] = smp;
+									}
+								} else if (!is_be && is_float && asbd->mBitsPerChannel == 32 && bpf == ch * 4) {
+									float *out = (float *)dst;
+									for (CMItemCount i = 0; i < clean_ns; i++) {
+										size_t si = (size_t)(((uint64_t)i * 48000ULL) / (uint64_t)sr);
+										int16_t smp = (si < got_n) ? raw[si] : 0;
+										uint32_t a = (uint32_t)(smp < 0 ? -smp : smp);
+										if (a > g_mictap_peak) g_mictap_peak = a;
+										float fv = (float)smp / 32768.0f;
+										out[i * ch] = fv;
+										if (ch == 2) out[i * ch + 1] = fv;
+									}
+								}
+							}
+							g_mictap_reads++;
+							if (g_mictap_reads % 100 == 1) {
+								say("hakios: mediaserverd: video mic stats reads=%u nz=%u peak=%u last_bytes=%zd\n",
+								    g_mictap_reads, g_mictap_nz, g_mictap_peak, got_b);
+							}
+						}
+					} else {
+						CMBlockBufferFillDataBytes(0, bb, 0, blen);
+					}
+					(void)g_mictap_last_ns;
+				}
 				CMSampleTimingInfo ti = {
 					.duration = CMTimeMake(1, sr),
 					.presentationTimeStamp = g_synth_pts,

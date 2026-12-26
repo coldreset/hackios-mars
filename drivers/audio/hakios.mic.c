@@ -1473,6 +1473,9 @@ dsp_off(void)
 static int16_t *ring;
 static volatile uint64_t ring_written;          /* frames put into the ring since the device was made */
 static struct hakios_mic_ring_reader ring_reader; /* the one reader: Darwin's audio server */
+static struct hakios_mic_ring_reader ring_tap_reader; /* camera video tap reader */
+static uint32_t mic_open_count;
+static uint32_t mic_tap_open_count;
 static volatile uint32_t darwin_wants;             /* the device is open */
 static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
 
@@ -1488,7 +1491,7 @@ ring_put(const int16_t *samples, uint32_t count)
 }
 
 static int
-mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+mic_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	uint64_t written, want;
 	uint32_t at, count;
@@ -1503,7 +1506,8 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		want = HAKIOS_MIC_RING_MAX_READ;
 	}
 	while (want > 0 && error == 0) {
-		if (!hakios_mic_ring_begin(&ring_reader, written, want, RING_FRAMES, &at, &count)) {
+		struct hakios_mic_ring_reader *cursor = (minor(dev) == 1) ? &ring_tap_reader : &ring_reader;
+		if (!hakios_mic_ring_begin(cursor, written, want, RING_FRAMES, &at, &count)) {
 			break;
 		}
 		error = uiomove((caddr_t)&ring[at], (int)(count * 2), uio);
@@ -1513,17 +1517,32 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 static int
-mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+mic_dev_open(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	darwin_wants = 1;
+	lck_mtx_lock(&mic_lock);
+	if (minor(dev) == 1) {
+		hakios_mic_ring_reset(&ring_tap_reader, __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE));
+		mic_tap_open_count++;
+	} else {
+		mic_open_count++;
+	}
+	darwin_wants = (mic_open_count + mic_tap_open_count) > 0;
+	lck_mtx_unlock(&mic_lock);
 	return 0;
 }
 
 /* (on the last close) */
 static int
-mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+mic_dev_close(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	darwin_wants = 0;
+	lck_mtx_lock(&mic_lock);
+	if (minor(dev) == 1) {
+		if (mic_tap_open_count > 0) mic_tap_open_count--;
+	} else {
+		if (mic_open_count > 0) mic_open_count--;
+	}
+	darwin_wants = (mic_open_count + mic_tap_open_count) > 0;
+	lck_mtx_unlock(&mic_lock);
 	return 0;
 }
 
@@ -1764,7 +1783,8 @@ for_darwin(void)
 
 	ring = kalloc_data(RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	if (ring == NULL || major < 0 ||
-	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL ||
+	    devfs_make_node(makedev(major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic-tap") == NULL) {
 		say("mic: /dev/hakios-mic cannot be made\n");
 		return;
 	}
@@ -1785,6 +1805,7 @@ for_darwin(void)
 		recordings++;
 		quiet = recordings > 1;
 		hakios_mic_ring_reset(&ring_reader, __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE));
+		hakios_mic_ring_reset(&ring_tap_reader, __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE));
 		began = mach_absolute_time();
 		say("mic: Darwin records (%u): the path up%s\n", recordings, quiet ? " (the lines that say all went well are not said again)" :
 		    "");

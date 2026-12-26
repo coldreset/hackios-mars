@@ -28,8 +28,8 @@
 | CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6` `684,664` 次 `0x40000004` 核级断电休眠（`err=0 last=0`）；`cpu7` 枚举与整机热调度待补 |
 | 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
 | Wi-Fi | 🟡 日常 WPA2 可用 | 关联、DHCP、DNS、TCP 与信号防抖可用；已接 STA PS（待连 AP 实测），缺 WPA3/AWDL/热点 |
-| 蓝牙 | 🟡 H4BC/Skywalk 已通 | `bt_h4bc=1` 下原厂 `bluetoothd` 连接 `com.apple.uart.sk.bluetooth` 与 Skywalk 通道完成 `44/44` TX/RX 初始化（`19` 条本地应答、`0` 丢包、常驻 `136 s`）；设置开关、扫描、配对与音频待验 |
-| 音频 | 🟡 播放与录音已通 | 扬声器、语音备忘录与 `mic=4` 连续录音（`33.9 s`、`0` 短读）已通；录像内嵌音轨与通话音频未完成 |
+| 蓝牙 | 🟡 H4BC 已通，设置显示打开 | `bt_h4bc=1` 下原厂 `bluetoothd` 稳定运行（`44–47` TX / `44–62` RX、`0` 丢包），设置页实测显示 `蓝牙 打开`；子页扫描、配对与音频待验 |
+| 音频 | 🟡 播放与录音已通 | 扬声器、语音备忘录与 `mic=4` 连续录音（`120 s`、`0` 错误）已通；已加独立 `/dev/hakios-mic-tap` 录像音轨桥接（`t35` 未落盘，待排查），通话音频未完成 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
 | VoLTE / IMS | 🟡 `0x20`/`0x23` 均 `REGISTERING` | `IMSA 0x20` 已从 `12=0`（带错误 TLV）变为 `12=1`（清错）；未到 `REGISTERED` |
@@ -39,7 +39,7 @@
 | 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | OpenH264 软编关闭去块滤波（`avg 47.0 ms` ≈ **21 fps**）+ 异常巨包静音拦截（兼容 `mic=4`），`IMG_0001.MOV`（`5.70 MB` `ftypqt  `）已落盘预览 |
 | 手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关验证通过 |
 | 存储 | 🟡 部分可用 | 支持 RAM 启动与数据卷测试，刷机需谨慎 |
-| 按键与振动 | 🟡 部分可用 | 电源/音量键与关机修复已合入；已完成 Mars 马达只读探测（`aw8697_haptic@5A`，见 [振动文档](docs/haptic-mars.md)），寄存器驱动待移植 |
+| 按键与振动 | ✅ 按键与 AW8697 短震已通 | 电源/音量键、关机修复与 Mars `AW8697` 驱动（`haptic=4` 实测 `played eff=1 gain=0x80 standby=1 ms=27 states=0x81`，见 [振动文档](docs/haptic-mars.md)）已通；系统触感联动待验 |
 | 传感器 / GPS / NFC | ⚪ 未完成 | 暂无可用实现 |
 | 应用兼容 | ⚪ 受限 | App Store 受 FairPlay 限制，仅限未加密 IPA 调试 |
 
