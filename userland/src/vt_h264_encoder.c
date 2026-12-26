@@ -414,7 +414,7 @@ init_openh264(HakiosH264Encoder *e)
 	p.bEnableAdaptiveQuant = false;
 	p.bEnableBackgroundDetection = false;
 	p.bEnableSceneChangeDetect = false;
-	p.iLoopFilterDisableIdc = 0;
+	p.iLoopFilterDisableIdc = 1;
 	p.iSpatialLayerNum = 1;
 	p.sSpatialLayers[0].iVideoWidth = e->width;
 	p.sSpatialLayers[0].iVideoHeight = e->height;

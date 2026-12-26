@@ -1738,6 +1738,8 @@ static unsigned gmu_block_count;
 static const uint8_t *gmu_firmware;
 static uint64_t gmu_firmware_size;
 static bool gmu_space_is_on, gmu_runs, gmu_talks, core_is_on, rsc_awake, cx_off;
+static bool ifpc_on;                    /* boot-arg adreno_ifpc= (default on): inter-frame power collapse */
+static int gmu_oob_depth;               /* refcount for gmu_oob_gpu_hold/release */
 static void gmu_post_mortem(void);
 
 static bool
@@ -1871,6 +1873,11 @@ step_gmu_firmware(void)
 #define GMU_DCACHE_CONFIG       GMU_WORD(0x4c01)
 #define GMU_SYS_BUS_CONFIG      GMU_WORD(0x4c0f)
 #define GMU_PWR_COL_INTER_FRAME_CTRL GMU_WORD(0x50c0)
+#define GMU_PWR_COL_INTER_FRAME_HYST GMU_WORD(0x50c1)
+#define GMU_PWR_COL_SPTPRAC_HYST GMU_WORD(0x50c2)
+#define GMU_PWR_COL_IFPC_MASK   ((1u << 1) | (1u << 0))
+#define GMU_PWR_COL_SPTP_MASK   ((1u << 2) | (1u << 0))
+#define GMU_PWR_COL_HYST        0x000a1680u    /* 300 us main hysteresis (XO cycles), 0.5 us short */
 #define GMU_RPMH_CTRL           GMU_WORD(0x50e8)
 #define GMU_RPMH_CTRL_ALL       0xf11           /* the RPMh interface, and every vote the firmware may cast */
 #define GMU_CX_FAL_INTF         GMU_WORD(0x50f0)
@@ -1974,7 +1981,26 @@ step_gmu_start(void)
 	put(&gmu, "sys_bus_config", GMU_SYS_BUS_CONFIG, 1);
 	put(&gmu, "icache_config", GMU_ICACHE_CONFIG, 1);
 	put(&gmu, "dcache_config", GMU_DCACHE_CONFIG, 1);
-	put(&gmu, "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400);
+	{
+		/*
+		 * Inter-frame power collapse (IFPC): the 3D core powers down between frames;
+		 * the CP restores the registers from its power-up list (step 20) on exit.
+		 */
+		uint32_t ifpc = 1, ctrl = 0x9c40400;
+
+		PE_parse_boot_argn("adreno_ifpc", &ifpc, sizeof(ifpc));
+		put(&gmu, "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, ctrl);
+		ifpc_on = ifpc != 0;
+		if (ifpc) {
+			put(&gmu, "pwr_col_inter_frame_hyst", GMU_PWR_COL_INTER_FRAME_HYST, GMU_PWR_COL_HYST);
+			ctrl = (ctrl & ~GMU_PWR_COL_IFPC_MASK) | GMU_PWR_COL_IFPC_MASK;
+			put(&gmu, "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, ctrl);
+			put(&gmu, "pwr_col_sptprac_hyst", GMU_PWR_COL_SPTPRAC_HYST, GMU_PWR_COL_HYST);
+			ctrl = (ctrl & ~GMU_PWR_COL_SPTP_MASK) | GMU_PWR_COL_SPTP_MASK;
+			put(&gmu, "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, ctrl);
+			printf("adreno: %u: IFPC on: inter-frame power collapse (ctrl %#x)\n", step, ctrl);
+		}
+	}
 	set(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL, GMU_RPMH_CTRL_ALL);
 	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 0xffffffff);
 
@@ -2414,6 +2440,7 @@ step_core_power(void)
 #define CORE_RING_SIZE          0x8000u         /* Linux's; 8192 words */
 #define CORE_SQE_ADDRESS        0x01100000u
 #define CORE_SCRATCH_ADDRESS    0x01200000u
+#define CORE_PWRUP_ADDRESS      0x01300000u     /* the CP's power-up register list (IFPC) */
 #define CORE_TARGET_ADDRESS     0x10000000u
 #define CORE_NOWHERE            0x7f000000u     /* never given anything */
 
@@ -2486,7 +2513,7 @@ static struct gpu_space second_space = {
 };
 #define SECOND_MATCH            2
 static bool second_space_is_on, second_stream_is_on;
-static struct gpu_block core_ring, core_sqe, core_scratch, core_target;
+static struct gpu_block core_ring, core_sqe, core_scratch, core_pwrup, core_target;
 static bool core_space_is_on, core_runs, zap_is_loaded;
 #define RING_WORDS              (CORE_RING_SIZE / 4)
 static uint32_t ring_at;                /* where the next word goes: the ring goes round */
@@ -2584,7 +2611,8 @@ step_core_space(void)
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, PTE_CORE) ||
 	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
-	    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 4096, PTE_CORE)) {
+	    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 4096, PTE_CORE) ||
+	    !block_new(&core_space, &core_pwrup, CORE_PWRUP_ADDRESS, 4096, PTE_CORE)) {
 		return false;
 	}
 	memcpy((void *)core_sqe.memory, microcode + 4, size - 4);       /* the file's first word is not microcode */
@@ -2710,6 +2738,107 @@ step_zap_load(void)
 
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
+/*
+ * The CP's power-up register list (a6xx_patch_pwrup_reglist): after IFPC exit or
+ * preemption the command processor restores these registers from CORE_PWRUP_ADDRESS.
+ */
+struct core_pwrup_lock {
+	uint32_t flag_ucode, flag_kmd, turn;
+	uint16_t list_length, list_offset;
+};
+static const uint32_t pwrup_ifpc[] = {
+	0x0841, 0x0843, 0x084f,
+	0x0850, 0x0851, 0x0852, 0x0853, 0x0854, 0x0855, 0x0856, 0x0857,
+	0x0858, 0x0859, 0x085a, 0x085b, 0x085c, 0x085d, 0x085e, 0x085f,
+	0x0860, 0x0861, 0x0862, 0x0863, 0x0864, 0x0865, 0x0866, 0x0867,
+	0x0868, 0x0869, 0x086a, 0x086b, 0x086c, 0x086d, 0x086e, 0x086f,
+	0x098d,
+};
+static const uint32_t pwrup_preempt[] = {
+	0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01, 0xb601,
+	0x0e05, 0x0e06, 0x0e09, 0x0e0a, 0x0e07, 0x0e08,
+	0x0e0b, 0x0e0c, 0x0e0d, 0x0e0e,
+	0x0e18, 0x0e17, 0x0e01,
+	0x8e08, 0xb604, 0xae02,
+	0x9e00, 0x8e50,
+};
+static const uint32_t pwrup_a660[] = {
+	0x087f,
+	0xb608, 0xb609, 0xb60a, 0xb60b, 0xb60c,
+	0x0e3c,
+};
+
+static void
+core_pwrup_fill(void)
+{
+	struct core_pwrup_lock *lock = (struct core_pwrup_lock *)core_pwrup.memory;
+	uint32_t *dest = (uint32_t *)(lock + 1), pairs = 0;
+	const uint32_t *lists[] = { pwrup_ifpc, pwrup_preempt, pwrup_a660 };
+	const unsigned counts[] = {
+		sizeof(pwrup_ifpc) / sizeof(pwrup_ifpc[0]),
+		sizeof(pwrup_preempt) / sizeof(pwrup_preempt[0]),
+		sizeof(pwrup_a660) / sizeof(pwrup_a660[0]),
+	};
+
+	for (unsigned l = 0; l < 3; l++) {
+		for (unsigned i = 0; i < counts[l]; i++) {
+			*dest++ = lists[l][i];
+			*dest++ = rd(gpu.base + GPU_WORD(lists[l][i]));
+			pairs++;
+		}
+	}
+	*dest++ = 0x0011;               /* RBBM_GBIF_CLIENT_QOS_CNTL */
+	*dest++ = rd(gpu.base + GPU_WORD(0x0011));
+	pairs++;
+	*dest++ = 0x0500;               /* RBBM_PERFCTR_CNTL */
+	*dest++ = 1;
+	pairs++;
+	lock->flag_ucode = 0;
+	lock->flag_kmd = 0;
+	lock->turn = 0;
+	lock->list_length = (uint16_t)(pairs * 2);
+	lock->list_offset = (uint16_t)(counts[0] * 2);
+	hakios_gpu_to_memory((void *)core_pwrup.memory, core_pwrup.size);
+	printf("adreno: %u: CP power-up list at %#x: %u pairs (offset %u)\n",
+	    step, CORE_PWRUP_ADDRESS, pairs, lock->list_offset);
+}
+
+static bool
+gmu_oob_gpu_hold(void)
+{
+	if (!ifpc_on || gmu.base == 0) {
+		return true;
+	}
+	if (gmu_oob_depth > 0) {
+		gmu_oob_depth++;
+		return true;
+	}
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, GMU_CORE_REQUEST);
+	for (int i = 0; i < 1000; i++) {
+		if (rd(gmu.base + GMU_GMU2HOST_INTR_INFO) & GMU_CORE_GRANTED) {
+			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
+			gmu_oob_depth = 1;
+			return true;
+		}
+		sleep_us(100);
+	}
+	return false;
+}
+
+static void
+gmu_oob_gpu_release(void)
+{
+	if (!ifpc_on || gmu.base == 0) {
+		return;
+	}
+	if (gmu_oob_depth > 1) {
+		gmu_oob_depth--;
+		return;
+	}
+	gmu_oob_depth = 0;
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1u << 31);
+}
+
 static bool
 step_core_start(void)
 {
@@ -2777,6 +2906,9 @@ step_core_start(void)
 	get(&gpu, "cp_rb_cntl", CP_RB_CNTL);
 	get(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL);
 	get(&gpu, "rbbm_status", RBBM_STATUS);
+	if (ifpc_on) {
+		core_pwrup_fill();
+	}
 
 	announce(blind ? "start the 3D core's command processor with its microcode nowhere" :
 	    "start the 3D core's command processor");
@@ -2802,15 +2934,30 @@ step_core_start(void)
 	}
 
 	announce("give the 3D core its first command, \"initialize\"");
-	ring_command(CP_ME_INIT, 8);            /* a6xx_cp_init */
-	ring(0x0000002f);
-	ring(0x00000003);                       /* several hardware contexts */
-	ring(0x20000000);                       /* error detection */
-	ring(0);
-	ring(0);
-	ring(0);
-	ring(0);
-	ring(0);
+	if (ifpc_on) {
+		ring_command(CP_ME_INIT, 11);
+		ring(0x0000016f);
+		ring(0x00000003);
+		ring(0x20000000);
+		ring(0);
+		ring(0);
+		ring(0);
+		ring(0x00000002);
+		ring(CORE_PWRUP_ADDRESS);
+		ring(0);
+		ring(0);
+		ring(0);
+	} else {
+		ring_command(CP_ME_INIT, 8);            /* a6xx_cp_init */
+		ring(0x0000002f);
+		ring(0x00000003);                       /* several hardware contexts */
+		ring(0x20000000);                       /* error detection */
+		ring(0);
+		ring(0);
+		ring(0);
+		ring(0);
+		ring(0);
+	}
 	if (!ring_run("initialize its command processor")) {
 		return false;
 	}
@@ -3056,6 +3203,9 @@ gpu_block_stop(void)
 
 	step = 0;
 	newest_step = ~0u;
+	if (ifpc_on && core_runs && core_is_on && !gmu_oob_gpu_hold()) {
+		printf("adreno: %u: GMU did not grant core power for stop\n", step);
+	}
 	if (core_runs && core_is_on) {
 		/* (what the core looks like when it is given back: a GMU that then does not answer may have its reasons here) */
 		printf("adreno: %u: the 3D core before it is stopped: status %#x, interrupts %#x, ring read up to %u of %u; the GMU "
@@ -3323,6 +3473,10 @@ hakios_gpu_recover(void)
 	}
 	gpu_recoveries++;
 	step = 0;                               /* (the steps are over: no line of theirs waits for the loader any more) */
+	if (ifpc_on && !gmu_oob_gpu_hold()) {
+		printf("adreno: gpu: GMU did not grant core power for recovery\n");
+		return false;
+	}
 
 	wr(gpu.base + CP_SQE_CNTL, 3);
 	wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 1);
@@ -3372,9 +3526,11 @@ hakios_gpu_recover(void)
 		}
 		printf("adreno: gpu: THE 3D CORE DOES NOT TAKE COMMANDS AGAIN after the reset: it is given up for this run\n");
 		wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+		gmu_oob_gpu_release();
 		return false;
 	}
 	wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+	gmu_oob_gpu_release();
 	return true;
 }
 
@@ -3604,6 +3760,9 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 {
 	uint32_t wanted = 26 + 4 * count, room = 0;
 
+	if (ifpc_on && !gmu_oob_gpu_hold()) {
+		return 0;
+	}
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
@@ -3617,6 +3776,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 			gpu_ring_reported = true;
 			hakios_gpu_report("the ring is full and the core is not reading it");
 		}
+		gmu_oob_gpu_release();
 		return 0;
 	}
 	gpu_times();
@@ -3652,6 +3812,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	}
 	ring_time(gpu_fence, 1);                /* after the cache flush: what it costs is part of the submission */
 	ring_send();
+	gmu_oob_gpu_release();
 	return gpu_fence;
 }
 
@@ -3674,6 +3835,7 @@ void
 hakios_gpu_report(const char *why)
 {
 	uint32_t context = smmu_context(&core_space);
+	bool held = ifpc_on ? gmu_oob_gpu_hold() : true;
 
 	printf("HakiosGPU: stuck: %s: submission %u is the last, the core has done %u; ring: read up to %u, written up to %u; status "
 	    "%#x, interrupts %#x; command processor: fault %#x, interrupts %#x, protection %#x\n", why, gpu_fence,
@@ -3688,6 +3850,9 @@ hakios_gpu_report(const char *why)
 	step = 0;
 	if (space_faulted(&core_space)) {
 		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);    /* so that the next one shows */
+	}
+	if (held && ifpc_on) {
+		gmu_oob_gpu_release();
 	}
 }
 
@@ -4016,6 +4181,11 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			gpu_kept = true;
 			quiet = true;
+			if (ifpc_on && core_is_on) {
+				gmu_oob_depth = 1;
+				gmu_oob_gpu_release();
+				printf("adreno: GPU OOB released for IFPC inter-frame GX collapse\n");
+			}
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 			HakiosGPUStart();
 			return;

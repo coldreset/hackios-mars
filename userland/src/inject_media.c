@@ -72,7 +72,6 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
 
-static int g_has_mic = -1;
 static uint64_t g_last_aemit_ns;
 static unsigned g_aemit_dropped;
 
@@ -425,10 +424,7 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 	id owner = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
 	const char *cname = owner != nil ? class_getName(object_getClass(owner)) : NULL;
 	if (cname != NULL && strstr(cname, "AudioSource") != NULL) {
-		if (g_has_mic < 0) {
-			g_has_mic = (access("/dev/hakios-mic", F_OK) == 0);
-		}
-		if (!g_has_mic) {
+		{
 			static CMTime g_synth_pts = { 0, 0, 0, 0 };
 			static unsigned n_synth;
 			CMItemCount ns = CMSampleBufferGetNumSamples(sb);

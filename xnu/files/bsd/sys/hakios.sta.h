@@ -79,6 +79,8 @@ struct hakios_sta_ops {
 	void (*heard)(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context);   /* by the last scan */
 	int (*join)(const struct hakios_sta_join *what);
 	int (*leave)(void);
+	/* station power save (firmware sleeps between beacons when idle): on or off */
+	int (*powersave)(bool on);
 	void (*state)(struct hakios_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct hakios_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	uint8_t address[6];
@@ -106,6 +108,8 @@ int      hakios_sta_ask_join(const struct hakios_sta_join *what);
 /* ... and joined again whenever the radio is turned on, until some other network is asked for */
 int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
 int      hakios_sta_ask_leave(void);
+int      hakios_sta_ask_powersave(bool on);
+bool     hakios_sta_powersave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */

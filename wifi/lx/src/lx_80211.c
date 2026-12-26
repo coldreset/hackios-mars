@@ -1476,6 +1476,17 @@ bss_changed(struct lx_radio *radio, u64 what)
 }
 
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
+static bool power_save = true;
+
+static void
+station_power_save(struct lx_radio *radio, bool on)
+{
+	if (radio->vif != NULL && radio->vif->cfg.ps != on) {
+		radio->vif->cfg.ps = on;
+		bss_changed(radio, BSS_CHANGED_PS);
+	}
+}
+
 static void
 station_leave(struct lx_radio *radio)
 {
@@ -1509,6 +1520,7 @@ station_leave(struct lx_radio *radio)
 	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
 		station_state(radio, state, state - 1);
 	}
+	station_power_save(radio, false);
 	if (vif != NULL && vif->cfg.assoc) {
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
@@ -1865,7 +1877,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
-	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
+	station_power_save(radio, power_save);
+	lx_tell("lx: THE NETWORK IS JOINED: frames can pass (station power save %s)\n", power_save ? "on" : "off");
 	return (0);
 out:
 	station_leave(radio);
@@ -2097,6 +2110,22 @@ boundary_channels(struct hakios_sta_channel *channels, unsigned most)
 	return (count);
 }
 
+static int
+boundary_powersave(bool on)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || radio->vif == NULL) {
+		return (ENXIO);
+	}
+	power_save = on;
+	if (radio->joined) {
+		station_power_save(radio, on);
+	}
+	lx_tell("lx: station power save %s\n", on ? "on" : "off");
+	return (0);
+}
+
 static struct hakios_sta_ops boundary = {
 	.power = boundary_power,
 	.scan = boundary_scan,
@@ -2105,6 +2134,7 @@ static struct hakios_sta_ops boundary = {
 	.leave = boundary_leave,
 	.state = boundary_state,
 	.channels = boundary_channels,
+	.powersave = boundary_powersave,
 };
 
 /*

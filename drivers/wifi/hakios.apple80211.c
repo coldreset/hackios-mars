@@ -386,6 +386,9 @@ get(struct apple80211req *request)
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
+	case 5:                                 /* POWERSAVE */
+		request->req_val = hakios_sta_powersave() ? 1 : 0;
+		return 0;
 	default:
 		break;
 	}
@@ -574,6 +577,8 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	switch (request->req_type) {
 	case 20:
 		return set_join(request, said, said_size);
+	case 5:                                 /* POWERSAVE */
+		return hakios_sta_ask_powersave(request->req_val != 0);
 	case 22:                                /* leave the network */
 		return hakios_sta_ask_leave();
 	case 19: {                              /* the radio's power */

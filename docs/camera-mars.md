@@ -163,3 +163,19 @@
     - `/var/mobile/Media/PhotoData/MISC/DCIM_APPLE.plist`：**`301 B`**
   - 点击左下角缩略图后正常打开原厂全屏视频预览（`t22_review_158s.png`）；播放条截图（`172s`）恰逢 `XL_SECS=205` 到点关机返回 loader，完整播放进度条待下次顺手复核。
 - **后续优化**：OpenH264 多线程/码率调优（压至 ~25–30 fps）、将 `hakios.mic.c` 编入 `t88` 内核以采集真实麦克风音轨、手动复核后摄 `FlashMode=On`。
+
+## 13. 2026-12-27 OpenH264 提速至 21 fps、兼容 `mic=4` 与 Adreno IFPC / Wi-Fi STA PS（`t23`–`t25`）
+
+- **OpenH264 A/B 实测（SM8350 异构核）**：
+  - `t23`（`MT=4` + `SM_FIXEDSLCNUM_SLICE(4)` + 去块开）：`avg 195.6 ms/帧`（约 5.1 fps，受 A55 小核同步自旋拖慢，慢了 `2.8×`）。
+  - `t22`（`MT=1` + `SM_SINGLE_SLICE` + 去块开）：`avg 70.6 ms/帧`（约 14.2 fps）。
+  - `t25`（`MT=1` + `SM_SINGLE_SLICE` + **`iLoopFilterDisableIdc = 1`**）：**`avg 47.0 ms/帧`（约 21.3 fps，最快单帧 `19.8 ms`，95 帧零崩溃）**。
+- **修复 `mic=4` 并存时的录像回归**：
+  - `t23`/`t24` 启用 `hakios.mic.c`（`mic=4`、`IO_MAP_SIZE=64M`）后，麦克风本身稳定（`33.55 s`、`peak 4071`、`0` 短读），但原 `if (!g_has_mic)` 门控跳过了 `BWAudioSourceNode` 异常 `20.67M` 采样静音包拦截，导致录像停在 `Incoming/...MOV` 并出现 `assetsd` `0 length JPG`。
+  - 去掉 `!g_has_mic` 门控（只拦截 `ns <= 0 || ns > 4096` 或坏 PTS，正常麦克风帧原样放行）后，`t25` 同时跑通：
+    - `mic=4`：`34.04 s` 请求、`33.89 s` 实际采样（`peak 5794/32768`、`0` 短读、`0` 错误）；
+    - `inject_media.c` 成功拦掉 `ns=20671759` 巨型静音包，消除 `0 length JPG` 报错；
+    - `t25_review_160s.png`（`3.70 MB`）正常打开清晰的全屏录像预览。
+- **GPU IFPC 与 Wi-Fi STA PS**：
+  - `drivers/gpu/hakios.adreno.c` 接入 IFPC 帧间断电（`adreno_ifpc=1` 默认开启，`=0` 回退），`t23–t25` 连续三轮零卡死、零恢复、零 SMMU 报错，停录后 GPU 温度从 `52.5°C` 回落到 `50.1°C`。
+  - `hakios.sta.h` / `hakios.sta.c` / `hakios.apple80211.c` / `wifi/lx/src/lx_80211.c` 接入 `POWERSAVE` 与 `BSS_CHANGED_PS` 并重链 `ath11k.o`，待后续连 AP 实测吞吐与省电。
