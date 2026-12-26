@@ -94,6 +94,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern bool HakiosBluetoothIdentity(const uint8_t *address, bool ready);
+extern int hakios_bt_h4bc_start(const char *name, const uint8_t address[6]);
+extern void hakios_bt_h4bc_stop(void);
+extern int hakios_bt_h4bc_rx(const uint8_t *packet, size_t size);
+extern int hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size));
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -813,6 +817,7 @@ static LCK_MTX_DECLARE(bt_native_lock, &bt_native_group);
 static kern_ctl_ref bt_native_control;
 static uint32_t bt_native_unit;
 static bool bt_native_enabled, bt_native_online, bt_native_closed, bt_native_fault, bt_native_identity_ok;
+static bool bt_h4bc_enabled;
 static bool bt_native_recovering;
 static volatile bool bt_native_stop_requested;
 static uint8_t bt_native_queue[BT_NATIVE_QUEUE_SIZE];
@@ -1503,6 +1508,9 @@ bt_native_trace_event(const uint8_t *packet, size_t size)
 static int
 bt_native_receive(void *context, const uint8_t *packet, size_t size)
 {
+	if (bt_h4bc_enabled) {
+		return hakios_bt_h4bc_rx(packet, size);
+	}
 	(void)context;
 	uint32_t unit;
 	bool online;
@@ -1556,9 +1564,45 @@ bt_native_transmit(void *context, const uint8_t *packet, size_t size)
 	return bt_hci_send(&hci, packet, (unsigned)size) ? 0 : -1;
 }
 
+static int
+bt_h4bc_tx(const uint8_t *packet, size_t size)
+{
+	return bt_native_transmit(NULL, packet, size);
+}
+
 static bool
 bt_native_run(void)
 {
+	if (bt_h4bc_enabled) {
+		bool ok = true;
+		if (hakios_bt_h4bc_start("qca6490", hci.expected_address) != 0) {
+			bt_hci_quiesce();
+			return false;
+		}
+		lck_mtx_lock(&bt_native_lock);
+		bt_native_online = true;
+		bt_native_fault = false;
+		bt_native_recovering = false;
+		bt_native_stop_requested = false;
+		lck_mtx_unlock(&bt_native_lock);
+		while (!bt_native_stop_requested) {
+			(void)hakios_bt_h4bc_step(bt_h4bc_tx);
+			if (!bt_hci_poll_rx(&hci)) {
+				ok = false;
+				break;
+			}
+			wait_us(500);
+		}
+		lck_mtx_lock(&bt_native_lock);
+		bt_native_online = false;
+		bt_native_fault = !ok;
+		bt_native_stop_requested = true;
+		lck_mtx_unlock(&bt_native_lock);
+		hakios_bt_h4bc_stop();
+		HakiosBluetoothIdentity(NULL, false);
+		bt_hci_quiesce();
+		return ok;
+	}
 	struct kern_ctl_reg registration = { 0 };
 	errno_t error;
 	bool ok = true;
@@ -1672,6 +1716,9 @@ hakios_bt_stop(void)
 	lck_mtx_unlock(&bt_native_lock);
 	say("bt: native: stop hook online=%u unit=%u identity=%u test_result=%d\n",
 	    online, unit, bt_native_identity_ok, bt_native_test_result);
+	if (bt_h4bc_enabled) {
+		hakios_bt_h4bc_stop();
+	}
 	HakiosBluetoothIdentity(NULL, false);
 	bt_hci_quiesce();
 }
@@ -3810,6 +3857,10 @@ bt_init(void)
 	}
 	if (PE_parse_boot_argn("bt_native", &value, sizeof(value))) {
 		bt_native_enabled = value != 0;
+	}
+	if (PE_parse_boot_argn("bt_h4bc", &value, sizeof(value)) && value != 0) {
+		bt_h4bc_enabled = true;
+		bt_native_enabled = true;
 	}
 	if (PE_parse_boot_argn("bt_src", &value, sizeof(value)) && value != 0) {
 		bt_src = value;

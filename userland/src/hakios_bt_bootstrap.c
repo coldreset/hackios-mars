@@ -33,7 +33,9 @@ native_mode(void)
 	size_t size = sizeof(args) - 1;
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0)) return false;
 	const char *mode = strstr(args, "bt_native=1");
-	return mode && (mode == args || mode[-1] == ' ') && (!mode[11] || mode[11] == ' ');
+	if (mode && (mode == args || mode[-1] == ' ') && (!mode[11] || mode[11] == ' ')) return true;
+	mode = strstr(args, "bt_h4bc=1");
+	return mode && (mode == args || mode[-1] == ' ') && (!mode[9] || mode[9] == ' ');
 }
 
 static bool

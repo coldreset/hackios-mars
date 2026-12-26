@@ -52,7 +52,13 @@
 
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
+#define PSCI_VERSION            0x84000000u
+#define PSCI_FEATURES           0x8400000Au
+#define PSCI_CPU_SUSPEND        0xC4000001u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_IDLE_CORE_STATE    0x40000004u
+#define PSCI_IDLE_MIN_RES_C0_US (3934u + 1000u)
+#define PSCI_IDLE_MIN_RES_C1_US (4488u + 1000u)
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -382,6 +388,295 @@ psci_smp_stop_here(void)
 			__builtin_arm_wfi();
 		}
 	}
+}
+
+
+/*
+ * Idle processors: per-core PSCI power collapse (boot-arg psci_idle=1, default 0 WFI).
+ *
+ * SM8350 rail-pc (0x40000004) loses core context and stops the local timer; cores wake
+ * through LowResetVectorBase -> resume_idle_cpu -> arm_init_idle_cpu -> psci_smp_idle_resume().
+ * The boot processor (master_cpu) acts as keeper: it never enters power collapse, keeps its
+ * timer, and wakes sleeping cores with GIC SGI at their deadlines.
+ */
+extern uintptr_t resume_idle_cpu;
+extern bool cpu_interrupt_is_pending(void);
+extern int setPop(uint64_t time);
+extern void ClearIdlePop(boolean_t wfi);
+
+static int64_t
+psci_suspend_call(uint64_t state, uint64_t entry)
+{
+	register uint64_t x0 __asm__("x0") = PSCI_CPU_SUSPEND;
+	register uint64_t x1 __asm__("x1") = 0;
+	register uint64_t x2 __asm__("x2") = state;
+	register uint64_t x3 __asm__("x3") = entry;
+	register uint64_t x4 __asm__("x4") = 0;
+
+	if (psci_smp_hvc) {
+		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4) : :
+		    "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	} else {
+		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4) : :
+		    "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	}
+	return (int64_t)(int32_t)(uint32_t)x0;
+}
+
+static uint32_t psci_idle_init_state; /* 0 = uninit, 1 = initializing, 2 = ready */
+static bool psci_idle_possible;
+static uint32_t psci_idle_depth;
+static uint32_t psci_idle_state = PSCI_IDLE_CORE_STATE;
+static uint64_t psci_idle_min_ticks[2];
+static uint64_t psci_idle_entry;
+static vm_address_t psci_resume_idle_paddr;
+
+struct psci_idle_cpu {
+	volatile uint64_t wake_at;
+	volatile uint64_t start;
+	volatile uint32_t state;
+	volatile uint32_t armed;
+	volatile uint32_t last_ret;
+	uint64_t count, ticks, err_count;
+} __attribute__((aligned(64)));
+static struct psci_idle_cpu psci_idle_cpu[MAX_CPUS];
+static volatile uint32_t psci_idle_asleep;
+
+static unsigned
+psci_idle_cluster(const cpu_data_t *cdp)
+{
+	return ((cdp->cpu_phys_id >> 8) & 0xffu) >= 4u ? 1u : 0u;
+}
+
+static void
+psci_idle_init(void)
+{
+	uint32_t expected = 0;
+	int64_t ver, feat;
+	uint32_t depth = PSCI_DEPTH_WFI;
+
+	if (__atomic_load_n(&psci_idle_init_state, __ATOMIC_ACQUIRE) == 2u) {
+		return;
+	}
+	if (!__atomic_compare_exchange_n(&psci_idle_init_state, &expected, 1u, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (PE_parse_boot_argn("psci_idle", &depth, sizeof(depth))) {
+		if (depth > PSCI_DEPTH_CORE) {
+			depth = PSCI_DEPTH_CORE;
+		}
+		psci_idle_depth = depth;
+	}
+	(void)PE_parse_boot_argn("psci_state", &psci_idle_state, sizeof(psci_idle_state));
+	nanoseconds_to_absolutetime((uint64_t)PSCI_IDLE_MIN_RES_C0_US * NSEC_PER_USEC, &psci_idle_min_ticks[0]);
+	nanoseconds_to_absolutetime((uint64_t)PSCI_IDLE_MIN_RES_C1_US * NSEC_PER_USEC, &psci_idle_min_ticks[1]);
+	ver = psci_call(PSCI_VERSION, 0, 0, 0);
+	feat = (int32_t)ver >= 0x10000 ? psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0) : -1;
+	if ((int32_t)feat >= 0) {
+		psci_idle_entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+		psci_resume_idle_paddr = ml_static_vtop((vm_offset_t)&resume_idle_cpu);
+		__atomic_store_n(&psci_idle_possible, true, __ATOMIC_RELEASE);
+		kprintf("psci: idle: version %u.%u cpu_suspend=0x%x state=%#x min=%u/%u us psci_idle=%u\n",
+		    ((uint32_t)ver >> 16) & 0x7fffu, (uint32_t)ver & 0xffffu, (uint32_t)feat, psci_idle_state,
+		    PSCI_IDLE_MIN_RES_C0_US, PSCI_IDLE_MIN_RES_C1_US, psci_idle_depth);
+	} else {
+		psci_idle_depth = PSCI_DEPTH_WFI;
+		kprintf("psci: idle: version=%lld cpu_suspend=%lld: WFI only\n",
+		    (long long)(int32_t)ver, (long long)(int32_t)feat);
+	}
+	__atomic_store_n(&psci_idle_init_state, 2u, __ATOMIC_RELEASE);
+}
+
+int
+psci_smp_idle_depth(void)
+{
+	psci_idle_init();
+	return (int)__atomic_load_n(&psci_idle_depth, __ATOMIC_RELAXED);
+}
+
+int
+psci_smp_set_idle(int depth)
+{
+	psci_idle_init();
+	if (depth < PSCI_DEPTH_WFI || depth > PSCI_DEPTH_CORE) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (depth > PSCI_DEPTH_WFI && !__atomic_load_n(&psci_idle_possible, __ATOMIC_ACQUIRE)) {
+		return KERN_NOT_SUPPORTED;
+	}
+	__atomic_store_n(&psci_idle_depth, (uint32_t)depth, __ATOMIC_RELEASE);
+	return KERN_SUCCESS;
+}
+
+void
+psci_smp_idle_keeper_tick(void)
+{
+	cpu_data_t *cdp = getCpuDatap();
+	int keeper = master_cpu;
+	uint64_t now, next = UINT64_MAX, own;
+	uint32_t mask;
+
+	if (__atomic_load_n(&psci_idle_init_state, __ATOMIC_ACQUIRE) != 2u ||
+	    !__atomic_load_n(&psci_idle_possible, __ATOMIC_RELAXED) || cpu_number() != keeper) {
+		return;
+	}
+	now = mach_absolute_time();
+	mask = __atomic_load_n(&psci_idle_asleep, __ATOMIC_ACQUIRE);
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+		uint64_t wake;
+		cpu_data_t *other;
+
+		if ((mask & (1u << cpu)) == 0u || cpu == keeper) {
+			continue;
+		}
+		wake = __atomic_load_n(&psci_idle_cpu[cpu].wake_at, __ATOMIC_ACQUIRE);
+		if (wake == 0) {
+			continue;
+		}
+		if (wake <= now) {
+			other = cpu_datap(cpu);
+			if (other != NULL) {
+				gic_v3_irq_signal(other->cpu_phys_id);
+			}
+		} else if (wake < next) {
+			next = wake;
+		}
+	}
+	if (next == UINT64_MAX || ml_get_timer_pending()) {
+		return;
+	}
+	own = cdp->rtcPop;
+	if (cdp->cpu_idle_pop != 0 && cdp->cpu_idle_pop < own) {
+		own = cdp->cpu_idle_pop;
+	}
+	if (next < own) {
+		uint64_t delta = next > now ? next - now : 1;
+
+		if (delta > 0x7fffffffULL) {
+			delta = 0x7fffffffULL;
+		}
+		ml_set_decrementer((uint32_t)delta);
+	}
+}
+
+void
+psci_smp_idle_resume(void)
+{
+	int cpu = cpu_number();
+	struct psci_idle_cpu *slot;
+
+	if (cpu < 0 || cpu >= MAX_CPUS) {
+		return;
+	}
+	slot = &psci_idle_cpu[cpu];
+	if (__atomic_load_n(&slot->armed, __ATOMIC_ACQUIRE) == 0u) {
+		return;
+	}
+	__atomic_store_n(&slot->armed, 0u, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&psci_idle_asleep, ~(1u << cpu), __ATOMIC_ACQ_REL);
+	gic_v3_irq_cpu_resume();
+	ClearIdlePop(FALSE);
+	slot->last_ret = 0;
+	slot->count++;
+	slot->ticks += mach_absolute_time() - slot->start;
+}
+
+void
+psci_smp_cpu_idle(void)
+{
+	cpu_data_t *cdp = getCpuDatap();
+	int cpu = cpu_number();
+	int keeper = master_cpu;
+	struct psci_idle_cpu *slot;
+	uint64_t now, pop;
+	uint32_t depth;
+	int64_t status;
+
+	psci_idle_init();
+	if (__atomic_load_n(&psci_idle_init_state, __ATOMIC_ACQUIRE) != 2u) {
+		__builtin_arm_wfi();
+		return;
+	}
+	depth = __atomic_load_n(&psci_idle_depth, __ATOMIC_RELAXED);
+	if (cpu == keeper) {
+		if (depth >= PSCI_DEPTH_CORE && __atomic_load_n(&psci_idle_possible, __ATOMIC_ACQUIRE)) {
+			psci_smp_idle_keeper_tick();
+		}
+		__builtin_arm_wfi();
+		return;
+	}
+	if (cpu < 0 || cpu >= MAX_CPUS || depth < PSCI_DEPTH_CORE ||
+	    !__atomic_load_n(&psci_idle_possible, __ATOMIC_ACQUIRE)) {
+		__builtin_arm_wfi();
+		return;
+	}
+	now = mach_absolute_time();
+	pop = cdp->rtcPop;
+	if (cdp->cpu_idle_pop > now && (pop <= now || cdp->cpu_idle_pop < pop)) {
+		pop = cdp->cpu_idle_pop;
+	}
+	if (pop <= now || (pop - now) < psci_idle_min_ticks[psci_idle_cluster(cdp)] || cpu_interrupt_is_pending()) {
+		__builtin_arm_wfi();
+		return;
+	}
+	/* Ensure reset vector jumps to resume_idle_cpu (not cold start_cpu) on rail-pc wake. */
+	if (cdp->cpu_reset_handler != psci_resume_idle_paddr) {
+		cdp->cpu_reset_handler = psci_resume_idle_paddr;
+		CleanPoC_DcacheRegion((vm_offset_t)&cdp->cpu_reset_handler, sizeof(cdp->cpu_reset_handler));
+	}
+	slot = &psci_idle_cpu[cpu];
+	slot->wake_at = pop;
+	slot->start = now;
+	slot->state = psci_idle_state;
+	__atomic_store_n(&slot->armed, 1u, __ATOMIC_RELEASE);
+	__atomic_fetch_or(&psci_idle_asleep, 1u << cpu, __ATOMIC_RELEASE);
+	{
+		cpu_data_t *k = cpu_datap(keeper);
+		if (k != NULL) {
+			gic_v3_irq_signal(k->cpu_phys_id);
+		}
+	}
+	gic_v3_irq_cpu_suspend();
+	__builtin_arm_dsb(DSB_SY);
+	status = psci_suspend_call(slot->state, psci_idle_entry);
+
+	__atomic_store_n(&slot->armed, 0u, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&psci_idle_asleep, ~(1u << cpu), __ATOMIC_ACQ_REL);
+	gic_v3_irq_cpu_resume();
+	slot->last_ret = (uint32_t)(int32_t)status;
+	if (status == 0) {
+		slot->count++;
+		slot->ticks += mach_absolute_time() - slot->start;
+		return;
+	}
+	slot->err_count++;
+	kprintf("psci: idle: cpu %d (MPIDR 0x%x) state %#x failed: %lld; WFI from now on\n",
+	    cpu, cdp->cpu_phys_id, slot->state, (long long)(int32_t)status);
+	__atomic_store_n(&psci_idle_depth, PSCI_DEPTH_WFI, __ATOMIC_RELEASE);
+	__builtin_arm_wfi();
+}
+
+int
+psci_smp_idle_report(char *buf, size_t size)
+{
+	size_t n = 0;
+
+	psci_idle_init();
+	n += (size_t)scnprintf(buf + n, size - n, "depth=%u possible=%u state=%#x asleep=%#x\n",
+	    __atomic_load_n(&psci_idle_depth, __ATOMIC_RELAXED),
+	    __atomic_load_n(&psci_idle_possible, __ATOMIC_RELAXED), psci_idle_state,
+	    __atomic_load_n(&psci_idle_asleep, __ATOMIC_RELAXED));
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+		struct psci_idle_cpu *slot = &psci_idle_cpu[cpu];
+		cpu_data_t *cdp = cpu_datap(cpu);
+		if (cdp == NULL) {
+			continue;
+		}
+		n += (size_t)scnprintf(buf + n, size - n, "cpu%d phys=%#x count=%llu ticks=%llu err=%llu last=%d\n", cpu,
+		    cdp->cpu_phys_id, slot->count, slot->ticks, slot->err_count, (int32_t)slot->last_ret);
+	}
+	return (int)n;
 }
 
 #endif /* defined(GENERIC_PSCI_SMP) */

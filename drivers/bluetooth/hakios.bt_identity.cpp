@@ -5,6 +5,7 @@
 #include <libkern/c++/OSData.h>
 
 extern "C" bool HakiosBluetoothIdentity(const uint8_t *address, bool ready);
+extern "C" bool HakiosBluetoothIdentityH4BC(const uint8_t *address, bool ready);
 
 class HakiosBluetooth : public IOService {
 	OSDeclareDefaultStructors(HakiosBluetooth);
@@ -13,8 +14,8 @@ class HakiosBluetooth : public IOService {
 OSDefineMetaClassAndStructors(HakiosBluetooth, IOService);
 static HakiosBluetooth *identity;
 
-bool
-HakiosBluetoothIdentity(const uint8_t *address, bool ready)
+static bool
+hakios_bt_publish_identity(const uint8_t *address, bool ready, bool h4bc)
 {
 	if (address == NULL) {
 		if (identity != NULL) {
@@ -58,8 +59,12 @@ HakiosBluetoothIdentity(const uint8_t *address, bool ready)
 		name->release();
 		compatible->release();
 		made->setProperty("local-mac-address", public_order, sizeof(public_order));
-		uint32_t h4_encoding = 1;
-		made->setProperty("transport-encoding", &h4_encoding, sizeof(h4_encoding));
+		uint32_t encoding = h4bc ? 3u : 1u;
+		made->setProperty("transport-encoding", &encoding, sizeof(encoding));
+		if (h4bc) {
+			uint32_t speed = 3000000u;
+			made->setProperty("transport-speed", &speed, sizeof(speed));
+		}
 		made->setProperty("HakiosTransportReady", ready);
 		if (!made->attach(platform)) {
 			armio->release();
@@ -76,10 +81,22 @@ HakiosBluetoothIdentity(const uint8_t *address, bool ready)
 		armio->release();
 		made->registerService();
 		identity = made;
-		IOLog("HakiosBluetooth: real controller identity published; address omitted; transport ready=%u\n", ready);
+		IOLog("HakiosBluetooth: real controller identity published (transport=%s); address omitted; ready=%u\n", h4bc ? "H4BC" : "H4", ready);
 	} else {
 		identity->setProperty("local-mac-address", public_order, sizeof(public_order));
 		identity->setProperty("HakiosTransportReady", ready);
 	}
 	return true;
+}
+
+bool
+HakiosBluetoothIdentity(const uint8_t *address, bool ready)
+{
+	return hakios_bt_publish_identity(address, ready, false);
+}
+
+bool
+HakiosBluetoothIdentityH4BC(const uint8_t *address, bool ready)
+{
+	return hakios_bt_publish_identity(address, ready, true);
 }

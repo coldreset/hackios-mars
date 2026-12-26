@@ -4,6 +4,7 @@
 
 driver BT
 	file    bsd/dev/hakios.bt.c
+	file    bsd/dev/hakios.bt_h4bc.c
 	file    iokit/Kernel/hakios.bt_identity.cpp iokitcpp
 	requires WIFI_PCIE
 	help    Qualcomm QCA6490/WCN6855 Bluetooth bring-up: pin and UART diagnostics, GENI-only checkpoint

@@ -143,6 +143,7 @@ index 44274016a4cf..27cccab98c8e 100644
 +bsd/dev/hakios.mic.c                     optional hakios_mic
 +bsd/dev/hakios.virtio_sound.c            optional hakios_virtio_sound
 +bsd/dev/hakios.bt.c                      optional hakios_bt
++bsd/dev/hakios.bt_h4bc.c                 optional hakios_bt
 +bsd/dev/hakios.camera.c                  optional hakios_camera
 +bsd/dev/hakios.torch.c                   optional hakios_torch
 +bsd/dev/hakios.socinfo.c                 optional hakios_socinfo
@@ -3526,3 +3527,47 @@ index 3ebc295117a3..de101eafc83b 100755
  def find_non_ascii(s):
      for c in s:
          if ord(c) >= 0x80: return True
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -82,6 +82,9 @@ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
++#if defined(GENERIC_PSCI_SMP)
++extern void             psci_smp_cpu_idle(void);
++#endif
+@@ -592,6 +595,8 @@ cpu_idle(void)
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif defined(GENERIC_PSCI_SMP)
++		psci_smp_cpu_idle();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -856,6 +856,10 @@ arm_init_idle_cpu(
+ 	fiq_context_init(FALSE);
+ 
++#if defined(GENERIC_PSCI_SMP)
++	psci_smp_idle_resume();
++#endif
++
+ 	cpu_idle_exit(TRUE);
+ }
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -1,4 +1,6 @@
+ #include <arm64/proc_reg.h>
++#include <pexpert/arm64/board_config.h>
++#include <arm64/psci_smp.h>
+@@ -456,6 +458,9 @@ ClearIdlePop(
+ 	if (!(wfi && ml_get_timer_pending())) {
+ 		setPop(cdp->rtcPop);
+ 	}
++#if defined(GENERIC_PSCI_SMP)
++	psci_smp_idle_keeper_tick();
++#endif
+ }

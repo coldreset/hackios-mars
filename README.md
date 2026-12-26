@@ -25,10 +25,10 @@
 | 启动与显示 | ✅ 已启动 | 内核与 Darwin 桌面可正常启动显示 |
 | 图形（GPU） | 🟡 部分可用 | Adreno 660 与 Mesa/GLES 可绘制，已启用 IFPC 帧间断电（`adreno_ifpc=1`），长时稳定性待验 |
 | 触摸 | 🟡 部分可用 | ST FTM5 点按与拖动可用，多任务手势待打磨 |
-| CPU | 🟡 部分可用 | 八核上线与调频可用，功耗与热管理未完成 |
-| 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已加 GPU IFPC 与 Wi-Fi STA PS，PSCI C4 休眠与自动熄屏待补 |
+| CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6` `684,664` 次 `0x40000004` 核级断电休眠（`err=0 last=0`）；`cpu7` 枚举与整机热调度待补 |
+| 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
 | Wi-Fi | 🟡 日常 WPA2 可用 | 关联、DHCP、DNS、TCP 与信号防抖可用；已接 STA PS（待连 AP 实测），缺 WPA3/AWDL/热点 |
-| 蓝牙 | 🟡 部分可用 | 固件与地址回读可用，音频与配对界面未完成 |
+| 蓝牙 | 🟡 H4BC/Skywalk 已通 | `bt_h4bc=1` 下原厂 `bluetoothd` 连接 `com.apple.uart.sk.bluetooth` 与 Skywalk 通道完成 `44/44` TX/RX 初始化（`19` 条本地应答、`0` 丢包、常驻 `136 s`）；设置开关、扫描、配对与音频待验 |
 | 音频 | 🟡 播放与录音已通 | 扬声器、语音备忘录与 `mic=4` 连续录音（`33.9 s`、`0` 短读）已通；录像内嵌音轨与通话音频未完成 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
@@ -39,11 +39,11 @@
 | 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | OpenH264 软编关闭去块滤波（`avg 47.0 ms` ≈ **21 fps**）+ 异常巨包静音拦截（兼容 `mic=4`），`IMG_0001.MOV`（`5.70 MB` `ftypqt  `）已落盘预览 |
 | 手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关验证通过 |
 | 存储 | 🟡 部分可用 | 支持 RAM 启动与数据卷测试，刷机需谨慎 |
-| 按键与振动 | 🟡 部分可用 | 电源/音量键与关机修复已合入，振动未启用 |
+| 按键与振动 | 🟡 部分可用 | 电源/音量键与关机修复已合入；已完成 Mars 马达只读探测（`aw8697_haptic@5A`，见 [振动文档](docs/haptic-mars.md)），寄存器驱动待移植 |
 | 传感器 / GPS / NFC | ⚪ 未完成 | 暂无可用实现 |
 | 应用兼容 | ⚪ 受限 | App Store 受 FairPlay 限制，仅限未加密 IPA 调试 |
 
-> 仅在电信 `46011` 单卡完成蜂窝实测，其余国内运营商保留官方配置包。详细试验数据、技术参数与提交记录见 [更新日志](CHANGELOG.md)、[蜂窝文档](docs/cellular-mars.md) 和 [相机文档](docs/camera-mars.md)。
+> 仅在电信 `46011` 单卡完成蜂窝实测，其余国内运营商保留官方配置包。详细试验数据、技术参数与提交记录见 [更新日志](CHANGELOG.md)、[蜂窝文档](docs/cellular-mars.md)、[相机文档](docs/camera-mars.md) 和 [振动文档](docs/haptic-mars.md)。
 
 ## 系统架构
 

@@ -24,6 +24,17 @@ extern void             psci_smp_cpu_off(void) __dead2;
 extern void             psci_smp_stop_others(void);
 extern void             psci_smp_stop_here(void);
 
+#define PSCI_DEPTH_WFI  0
+#define PSCI_DEPTH_CORE 1
+extern void             psci_smp_cpu_idle(void);
+extern void             psci_smp_idle_resume(void);
+extern void             psci_smp_idle_keeper_tick(void);
+extern int              psci_smp_idle_depth(void);
+extern int              psci_smp_set_idle(int depth);
+extern int              psci_smp_idle_report(char *buf, size_t size);
+extern void             gic_v3_irq_cpu_suspend(void);
+extern void             gic_v3_irq_cpu_resume(void);
+
 /* osfmk/arm64/gic_v3_irq.c */
 extern void             gic_v3_irq_signal(uint32_t phys_id);
 extern void             gic_v3_irq_signal_stop(uint32_t phys_id);

@@ -91,6 +91,7 @@ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor fr
  */
 #define GIC_IAR_TAKEN           (1ULL << 63)
 static uint64_t gic_active_iar[MAX_CPUS];
+static bool gic_cpu_up[MAX_CPUS];
 uint64_t        gic_unhandled_count;
 uint32_t        gic_last_unhandled;
 
@@ -314,8 +315,14 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
 			rtclock_intr(TRUE);
+#if defined(GENERIC_PSCI_SMP)
+			psci_smp_idle_keeper_tick();
+#endif
 		} else if (intid == GIC_SGI_SIGNAL) {
 			cpu_signal_handler();
+#if defined(GENERIC_PSCI_SMP)
+			psci_smp_idle_keeper_tick();
+#endif
 		} else if (intid == GIC_SGI_STOP) {
 			/* comes back only if nobody has in fact asked for that */
 			psci_smp_stop_here();
@@ -390,6 +397,93 @@ gic_v3_irq_cpu_shutdown(void)
 	}
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
 	__builtin_arm_isb(ISB_SY);
+	gic_cpu_up[cpu_number()] = false;
+}
+
+void
+gic_v3_irq_cpu_suspend(void)
+{
+	int cpu;
+	vm_offset_t gicr;
+	uint32_t waker, count;
+
+	if (gicd_base == 0) {
+		return;
+	}
+	cpu = cpu_number();
+	if (cpu < 0 || cpu >= MAX_CPUS || !gic_cpu_up[cpu]) {
+		return;
+	}
+	if (gic_active_iar[cpu] != 0) {
+		__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+		__builtin_arm_isb(ISB_SY);
+		gic_active_iar[cpu] = 0;
+	}
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+	__builtin_arm_isb(ISB_SY);
+	gicr = gicr_cpu_base[cpu];
+	if (gicr != 0) {
+		waker = gic_read32(gicr + GICR_WAKER);
+		if ((waker & GICR_WAKER_PROCSLEEP) == 0) {
+			gic_write32(gicr + GICR_WAKER, waker | GICR_WAKER_PROCSLEEP);
+			if (gic_read32(gicr + GICR_WAKER) & GICR_WAKER_PROCSLEEP) {
+				for (count = 0; count < 1000000u; count++) {
+					if (gic_read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDASLEEP) {
+						break;
+					}
+					__asm__ volatile ("yield");
+				}
+			}
+		}
+	}
+	gic_cpu_up[cpu] = false;
+}
+
+void
+gic_v3_irq_cpu_resume(void)
+{
+	int cpu;
+	vm_offset_t gicr;
+	uint32_t waker, mine, count;
+
+	if (gicd_base == 0) {
+		return;
+	}
+	cpu = cpu_number();
+	if (cpu < 0 || cpu >= MAX_CPUS || gic_cpu_up[cpu]) {
+		return;
+	}
+	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+	__builtin_arm_isb(ISB_SY);
+	gicr = gicr_cpu_base[cpu];
+	if (gicr != 0) {
+		waker = gic_read32(gicr + GICR_WAKER);
+		if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
+			gic_write32(gicr + GICR_WAKER, waker & ~GICR_WAKER_PROCSLEEP);
+			for (count = 0; count < 1000000u; count++) {
+				if ((gic_read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDASLEEP) == 0) {
+					break;
+				}
+				__asm__ volatile ("yield");
+			}
+		}
+		mine = 1u << GIC_INTID_VTIMER;
+		if (ml_get_cpu_count() > 1) {
+			mine |= (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
+			*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_SIGNAL)) = GIC_PRIORITY_DEFAULT;
+			*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_STOP)) = GIC_PRIORITY_DEFAULT;
+		}
+		gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
+		gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
+		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+		gic_write32(gicr + GICR_ISENABLER0, mine);
+	}
+	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+	__builtin_arm_isb(ISB_SY);
+	gic_cpu_up[cpu] = true;
 }
 
 static vm_offset_t
@@ -500,6 +594,7 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
 
+	gic_cpu_up[cpu] = true;
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
 	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);

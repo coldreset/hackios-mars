@@ -65,3 +65,57 @@ hakios_platform_init(void)
 	printf("hakios-kernel: %d drivers built in (%s): %s\n", HAKIOS_DRIVERS_COUNT, HAKIOS_DRIVERS_CONFIG, hakios_drivers_string);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hakios_platform_init);
+
+
+#include <pexpert/arm64/board_config.h>
+#if defined(GENERIC_PSCI_SMP)
+extern int psci_smp_idle_depth(void);
+extern int psci_smp_set_idle(int depth);
+extern int psci_smp_idle_report(char *buf, size_t size);
+
+static int
+cpu_idle_depth_sysctl SYSCTL_HANDLER_ARGS
+{
+	int val = psci_smp_idle_depth();
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return psci_smp_set_idle(val) == KERN_SUCCESS ? 0 : EINVAL;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_idle_depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cpu_idle_depth_sysctl, "I", "CPU idle depth: 0 WFI, 1 PSCI core power collapse");
+
+static int
+cpu_idle_report_sysctl SYSCTL_HANDLER_ARGS
+{
+	char buf[1024];
+	int len = psci_smp_idle_report(buf, sizeof(buf));
+	if (len < 0) len = 0;
+	if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
+	buf[len] = '\0';
+	return SYSCTL_OUT(req, buf, (size_t)len);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cpu_idle_report_sysctl, "A", "PSCI per-core idle statistics");
+
+static int
+cpu_idle_print_sysctl SYSCTL_HANDLER_ARGS
+{
+	int val = 0;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL || val == 0) {
+		return error;
+	}
+	char buf[1024];
+	int len = psci_smp_idle_report(buf, sizeof(buf));
+	if (len > 0) {
+		if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
+		buf[len] = '\0';
+		printf("cpu_idle:\n%s", buf);
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_idle_print, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cpu_idle_print_sysctl, "I", "write 1 to print PSCI idle statistics to kernel log");
+#endif
