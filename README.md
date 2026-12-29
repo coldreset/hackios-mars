@@ -27,8 +27,8 @@
 | 触摸 | 🟡 部分可用 | ST FTM5 点按与拖动可用，多任务手势待打磨 |
 | CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6` `684,664` 次 `0x40000004` 核级断电休眠（`err=0 last=0`）；`cpu7` 枚举与整机热调度待补 |
 | 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
-| Wi-Fi | 🟡 日常 WPA2 可用 | 关联、DHCP、DNS、TCP 与信号防抖可用；已接 STA PS 及原创 `wifi/lx` RX 补槽重试/TX 池预留（256 槽）/原子唤醒（已编入内核，待高负载 AP 实测），缺 WPA3/AWDL/热点 |
-| 蓝牙 | 🟡 BLE 扫描与经典发现已通 | `bt_h4bc=1` 下 `t36` 实收 17 条空口 BLE 广播（`0x3e/0x02`），`t38` 设置页实时扫出可发现的 Android 手机中文名并完成 `0x0405` 建链/`0x0419` 取名/`0x041b`/`0x041d` 特性读取（`tx=117 rx=232 tx_drop=0 rx_drop=0`）；配对与音频未验 |
+| Wi-Fi | 🟡 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS 连接、`72` 条统计、`base rtt 11 ms`、零错误零 SMMU 报错（5 min 汇总待长跑采集）；缺 WPA3/AWDL/热点 |
+| 蓝牙 | 🟡 BLE 扫描与经典发现已通 | `bt_h4bc=1` 下 `t36` 实收 17 条空口 BLE 广播（`0x3e/0x02`），`t38` 设置页实时扫出可发现的 Android 手机中文名并完成 `0x0405` 建链/`0x0419` 取名/`0x041b`/`0x041d` 特性读取（`tx=117 rx=232 tx_drop=0 rx_drop=0`）；`t44b` 无干扰交互实跑 `tx=280 rx=561 local=28 tx_drop=0 rx_drop=0`（HCI `bt_trace` 前段被 192 KB 尾日志覆盖，配对结果与蓝牙音频待确认） |
 | 音频 | 🟡 播放、录音与录像音轨已通 | 扬声器、语音备忘录与 `mic=4` 连续录音已通；已修复 `mic_dev_open`/`mic_dev_close` 原子无锁死锁（`t40` `IMG_0001.MOV` 录制期间 `35.92 s` 实时 `mic=4` 音轨 `peak 5567`、`0` 短读），通话音频未完成 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
