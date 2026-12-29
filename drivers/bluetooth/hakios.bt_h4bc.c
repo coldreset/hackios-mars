@@ -100,31 +100,43 @@ static uint32_t bt_h4bc_control_id;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_h4bc_control_id, CTLFLAG_RD | CTLFLAG_LOCKED,
     &bt_h4bc_control_id, 0, "registered com.apple.uart.sk.bluetooth controller id");
 
-static char bt_status_str[256] = "idle";
+static char bt_status_str[384] = "idle";
 SYSCTL_STRING(_kern_hakios, OID_AUTO, bt_status, CTLFLAG_RD | CTLFLAG_LOCKED,
     bt_status_str, 0, "BT H4BC counters and sanitized recent link/pairing events");
 
-#define BT_EV_RING 10
+#define BT_PAIR_RING 14
 static struct {
 	char dir;
 	uint16_t code;
 	uint8_t status;
-} bt_ev_ring[BT_EV_RING];
-static uint32_t bt_ev_idx;
+	uint8_t extra;
+	uint8_t d0, d1, d2;
+	uint32_t dt_ms;
+} bt_pair_ring[BT_PAIR_RING];
+static uint32_t bt_pair_idx;
+static uint32_t bt_pair_logged;
+static uint64_t bt_pair_last_at;
 
 static bool channel_open;
 static void
 bt_status_format(void)
 {
 	int off = snprintf(bt_status_str, sizeof(bt_status_str),
-	    "tx=%u rx=%u local=%u td=%u rd=%u open=%u ev=[",
+	    "tx=%u rx=%u local=%u td=%u rd=%u open=%u pair=[",
 	    sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? 1u : 0u);
-	uint32_t n = bt_ev_idx < BT_EV_RING ? bt_ev_idx : BT_EV_RING;
-	uint32_t start = bt_ev_idx > BT_EV_RING ? bt_ev_idx - BT_EV_RING : 0;
-	for (uint32_t i = 0; i < n && off < (int)sizeof(bt_status_str) - 16; i++) {
-		unsigned k = (start + i) % BT_EV_RING;
-		off += snprintf(bt_status_str + off, sizeof(bt_status_str) - (size_t)off,
-		    "%s%c%x:%x", i ? " " : "", bt_ev_ring[k].dir, bt_ev_ring[k].code, bt_ev_ring[k].status);
+	uint32_t n = bt_pair_idx < BT_PAIR_RING ? bt_pair_idx : BT_PAIR_RING;
+	uint32_t start = bt_pair_idx > BT_PAIR_RING ? bt_pair_idx - BT_PAIR_RING : 0;
+	for (uint32_t i = 0; i < n && off < (int)sizeof(bt_status_str) - 32; i++) {
+		unsigned k = (start + i) % BT_PAIR_RING;
+		if (bt_pair_ring[k].extra) {
+			off += snprintf(bt_status_str + off, sizeof(bt_status_str) - (size_t)off,
+			    "%s%c%x(%u,%u,%u)+%u", i ? " " : "", bt_pair_ring[k].dir, bt_pair_ring[k].code,
+			    bt_pair_ring[k].d0, bt_pair_ring[k].d1, bt_pair_ring[k].d2, bt_pair_ring[k].dt_ms);
+		} else {
+			off += snprintf(bt_status_str + off, sizeof(bt_status_str) - (size_t)off,
+			    "%s%c%x:%x+%u", i ? " " : "", bt_pair_ring[k].dir, bt_pair_ring[k].code,
+			    bt_pair_ring[k].status, bt_pair_ring[k].dt_ms);
+		}
 	}
 	if (off < (int)sizeof(bt_status_str) - 2) {
 		bt_status_str[off++] = ']';
@@ -132,12 +144,12 @@ bt_status_format(void)
 	}
 }
 
-/* Record only opcode/event/status bytes for link & pairing events (zero MACs, keys, or names). */
+/* Record only opcode/event/status/IO-cap/delta-ms for link & SSP events (zero MACs, keys, passkeys, or names). */
 static void
 bt_note_event(char dir, const uint8_t *pkt, unsigned len)
 {
 	uint16_t code = 0;
-	uint8_t st = 0xff;
+	uint8_t st = 0xff, extra = 0, d0 = 0, d1 = 0, d2 = 0;
 	bool keep = false;
 
 	if (pkt == NULL || len < 3) {
@@ -146,20 +158,48 @@ bt_note_event(char dir, const uint8_t *pkt, unsigned len)
 	if (dir == '>' && pkt[0] == 1 && len >= 4) {
 		code = (uint16_t)(pkt[1] | (pkt[2] << 8));
 		switch (code) {
-		case 0x0405: case 0x0409: case 0x040a: case 0x040b: case 0x040c:
-		case 0x0411: case 0x0413: case 0x042b: case 0x042c: case 0x042d:
+		case 0x0405: case 0x0406: case 0x0409: case 0x040a: case 0x040b: case 0x040c:
+		case 0x0411: case 0x0413: case 0x042c: case 0x042d: case 0x042e: case 0x042f:
+		case 0x0430: case 0x0431: case 0x0433: case 0x0434:
 			keep = true; st = 0; break;
+		case 0x042b:
+			/* IO Capability Request Reply: BD_ADDR[6], io, oob, auth */
+			keep = true; st = 0;
+			if (len >= 13) {
+				extra = 1; d0 = pkt[10]; d1 = pkt[11]; d2 = pkt[12];
+			}
+			break;
 		default:
 			break;
 		}
 	} else if (dir == '<' && pkt[0] == 4 && len >= 3) {
 		code = pkt[1];
 		switch (code) {
-		case 0x03: case 0x06: case 0x07: case 0x08: case 0x36:
+		case 0x03: case 0x06: case 0x07: case 0x08: case 0x30: case 0x36:
 			keep = true; st = len >= 4 ? pkt[3] : 0xff; break;
-		case 0x04: case 0x05: case 0x17: case 0x18: case 0x2f:
-		case 0x31: case 0x32: case 0x33:
-			keep = true; st = code == 0x05 && len >= 7 ? pkt[6] : 0; break;
+		case 0x04: case 0x05: case 0x16: case 0x17: case 0x18:
+		case 0x31: case 0x33: case 0x34: case 0x35:
+			keep = true;
+			st = (code == 0x05 && len >= 7) ? pkt[6] : ((code == 0x18 && len >= 26) ? pkt[25] : 0);
+			break;
+		case 0x32:
+			/* IO Capability Response: BD_ADDR[6], io, oob, auth */
+			keep = true; st = 0;
+			if (len >= 12) {
+				extra = 1; d0 = pkt[9]; d1 = pkt[10]; d2 = pkt[11];
+			}
+			break;
+		case 0x0f:
+			if (len >= 7) {
+				uint16_t op = (uint16_t)(pkt[5] | (pkt[6] << 8));
+				if (pkt[3] != 0 || op == 0x0405 || op == 0x0411 ||
+				    (op >= 0x042b && op <= 0x0434)) {
+					keep = true;
+					st = pkt[3];
+					extra = 1; d0 = (uint8_t)(op >> 8); d1 = (uint8_t)(op & 0xff); d2 = pkt[3];
+				}
+			}
+			break;
 		default:
 			break;
 		}
@@ -167,12 +207,35 @@ bt_note_event(char dir, const uint8_t *pkt, unsigned len)
 	if (!keep) {
 		return;
 	}
-	unsigned slot = bt_ev_idx % BT_EV_RING;
-	bt_ev_ring[slot].dir = dir;
-	bt_ev_ring[slot].code = code;
-	bt_ev_ring[slot].status = st;
-	bt_ev_idx++;
+	uint64_t now = mach_absolute_time(), ns = 0;
+	uint32_t dt_ms = 0;
+	if (bt_pair_last_at != 0) {
+		absolutetime_to_nanoseconds(now - bt_pair_last_at, &ns);
+		uint64_t ms = ns / 1000000ull;
+		dt_ms = ms > 99999ull ? 99999u : (uint32_t)ms;
+	}
+	bt_pair_last_at = now;
+	unsigned slot = bt_pair_idx % BT_PAIR_RING;
+	bt_pair_ring[slot].dir = dir;
+	bt_pair_ring[slot].code = code;
+	bt_pair_ring[slot].status = st;
+	bt_pair_ring[slot].extra = extra;
+	bt_pair_ring[slot].d0 = d0;
+	bt_pair_ring[slot].d1 = d1;
+	bt_pair_ring[slot].d2 = d2;
+	bt_pair_ring[slot].dt_ms = dt_ms;
+	bt_pair_idx++;
 	bt_status_format();
+	if (bt_pair_logged < 64) {
+		bt_pair_logged++;
+		if (extra && code == 0x0f) {
+			h4bc_say("pair: <0f op=0x%02x%02x st=%u +%ums\n", d0, d1, d2, dt_ms);
+		} else if (extra) {
+			h4bc_say("pair: %c0x%x io=%u oob=%u auth=%#x +%ums\n", dir, code, d0, d1, d2, dt_ms);
+		} else {
+			h4bc_say("pair: %c0x%x st=%#x +%ums\n", dir, code, st, dt_ms);
+		}
+	}
 }
 
 /* ---- Skywalk kernel pipe -------------------------------------------------- */
@@ -775,6 +838,10 @@ hakios_bt_h4bc_start(const char *name, const uint8_t address[6])
 	adv_command_len = adv_held_length = 0;
 	adv_command_pending = false;
 	sent = received = answered_here = tx_dropped = rx_dropped = translations = 0;
+	bt_pair_idx = bt_pair_logged = 0;
+	bt_pair_last_at = 0;
+	bzero(bt_pair_ring, sizeof(bt_pair_ring));
+	bt_status_format();
 	last_sent = last_received = 0;
 	last_stats_at = mach_absolute_time();
 	h4bc_active = true;

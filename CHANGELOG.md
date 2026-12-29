@@ -4,6 +4,7 @@ What changed, newest first. One line a change: the part of the system, then what
 The commits say how; `docs/` says why.
 
 ## Sources
+- **Bluetooth SSP 30 s timeout trace & CPU0 reservation check (`t51`)**: upgraded `drivers/bluetooth/hakios.bt_h4bc.c` with a dedicated `bt_pair_ring[14]` (immune to `<0x2f` inquiry eviction), sanitized `io/oob/auth` bytes for `>0x042b`/`<0x32`, delta-ms timing, non-zero `0x0f` status, and kernel-ring `bt: h4bc: pair:` lines. On `t51` (`bt_h4bc=1`, zero live `logtail`, `td=0 rd=0`), iOS-initiated pairing completed `>0x405 -> <0x03 -> >0x411 -> <0x17 -> >0x40c -> <0x31 -> >0x42b (io=1,oob=0,auth=0x4) -> <0x32 (io=1,oob=0,auth=0x5) -> <0x33` (peer popped up its pairing prompt; local name confirmed as `"HakiOS Mars"`), then waited **30,199 ms** with no `0x042c`/`0x042d` from `bluetoothd` before timing out with `<0x36/0x06/0x05`. Also confirmed `phys=0x000` is intentionally reserved by `xnuloader` (`bootcpu=7`) for loader USB/logging rather than a CPU enumeration bug, and synced stale `README.md` camera flash/`mic=4` summary text.
 
 What a build is made of, and where each part is fetched from. Nothing of these is kept in the repositories but the
 changes to it; the scripts named fetch the release and put the changes on.
