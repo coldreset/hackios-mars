@@ -1152,6 +1152,56 @@ mount_carrier_bundles(void)
 	}
 }
 
+
+static void
+set_device_name(void)
+{
+	static const char *const path = "/private/var/preferences/SystemConfiguration/preferences.plist";
+	static const char *const plist =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n"
+	    "<dict>\n"
+	    "\t<key>System</key>\n"
+	    "\t<dict>\n"
+	    "\t\t<key>Network</key>\n"
+	    "\t\t<dict>\n"
+	    "\t\t\t<key>HostNames</key>\n"
+	    "\t\t\t<dict>\n"
+	    "\t\t\t\t<key>LocalHostName</key>\n"
+	    "\t\t\t\t<string>HakiOS-Mars</string>\n"
+	    "\t\t\t</dict>\n"
+	    "\t\t</dict>\n"
+	    "\t\t<key>System</key>\n"
+	    "\t\t<dict>\n"
+	    "\t\t\t<key>ComputerName</key>\n"
+	    "\t\t\t<string>HakiOS Mars</string>\n"
+	    "\t\t\t<key>ComputerNameEncoding</key>\n"
+	    "\t\t\t<integer>134217984</integer>\n"
+	    "\t\t</dict>\n"
+	    "\t</dict>\n"
+	    "</dict>\n"
+	    "</plist>\n";
+	struct stat st;
+	int fd;
+
+	mkdir("/private/var/preferences", 0755);
+	mkdir("/private/var/preferences/SystemConfiguration", 0755);
+	if (stat(path, &st) == 0 && st.st_size > 0) {
+		return;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		printf("  device-name: %s: %s\n", path, strerror(errno));
+		return;
+	}
+	if (write(fd, plist, strlen(plist)) != (ssize_t)strlen(plist)) {
+		printf("  device-name: %s: %s\n", path, strerror(errno));
+	}
+	close(fd);
+	printf("  device-name: HakiOS Mars written to %s\n", path);
+}
+
 static void
 mount_writable(void)
 {
@@ -1321,6 +1371,7 @@ mount_writable(void)
 	}
 
 	set_language();
+	set_device_name();
 }
 
 /*
