@@ -28,7 +28,7 @@
 | CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6`（`phys=0x600..0x100`）`684,664` 次（`t27`）/`567,309` 次（`t45`）`0x40000004` 断电休眠（`err=0 last=0`）；`phys=0x000` 未枚举与整机热调度待补 |
 | 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
 | Wi-Fi | 🟡 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS 连接、`72` 条统计、`base rtt 11 ms`、零错误零 SMMU 报错（`t45` 60 s 周期 3 轮平稳：`6,231/8,192` 槽位、`tx_defer=0`、`short_events=0`、`retried=0`；大流量压测待补）；缺 WPA3/AWDL/热点 |
-| 蓝牙 | 🟡 扫描、发现与反向配对已通 | `bt_h4bc=1` 下实收 17 条 BLE 广播（`t36`）、设置页扫出可发现 Android 手机并建链取名（`t38`）；`t44b`（`tx=280 rx=561 tx_drop=0 rx_drop=0`）由对方发起配对后，实机弹出配对框，对方显示「已保存」、iOS 侧显示「已连接」；本机名仍 `(null)`，主动发起配对与蓝牙音频未验 |
+| 蓝牙 | 🟡 扫描、发现与反向配对已通 | `bt_h4bc=1` 下实收 17 条 BLE 广播（`t36`）、设置页扫出可发现 Android 手机并建链取名（`t38`）；`t44b`（`tx=280 rx=561 tx_drop=0 rx_drop=0`）由对方发起配对后，实机弹出配对框，对方显示「已保存」、iOS 侧显示「已连接」；本机名仍 `(null)`（`bt_bootstrap` 晚于首次读取），`t47` `bt_status` 已抓到主动配对 `0x33 -> 0x36/0x06/0x05` 鉴权失败（未回 `0x042c`），蓝牙音频未验 |
 | 音频 | 🟡 播放、录音与录像音轨已通 | 扬声器、语音备忘录与 `mic=4` 连续录音已通；已修复 `mic_dev_open`/`mic_dev_close` 原子无锁死锁（`t40` `IMG_0001.MOV` 录制期间 `35.92 s` 实时 `mic=4` 音轨 `peak 5567`、`0` 短读），通话音频未完成 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |

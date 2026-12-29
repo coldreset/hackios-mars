@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct _xpc_object_s *xpc_object_t;
@@ -86,11 +88,44 @@ request(xpc_connection_t peer, xpc_object_t event)
 	    supported ? script : "unsupported", verified, verified ? 0 : 1);
 }
 
+
+static void
+ensure_device_name(void)
+{
+	static const char host[] = "HakiOS-Mars";
+	static const char plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\"><dict>\n"
+	    "<key>System</key><dict>\n"
+	    "<key>Network</key><dict><key>HostNames</key><dict>"
+	    "<key>LocalHostName</key><string>HakiOS-Mars</string></dict></dict>\n"
+	    "<key>System</key><dict>"
+	    "<key>ComputerName</key><string>HakiOS Mars</string>"
+	    "<key>ComputerNameEncoding</key><integer>134217984</integer></dict>\n"
+	    "</dict></dict></plist>\n";
+	const char *path = "/private/var/preferences/SystemConfiguration/preferences.plist";
+	struct stat st;
+
+	(void)sethostname(host, (int)(sizeof(host) - 1));
+	if (stat(path, &st) != 0) {
+		(void)mkdir("/private/var/preferences", 0755);
+		(void)mkdir("/private/var/preferences/SystemConfiguration", 0755);
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			(void)write(fd, plist, sizeof(plist) - 1);
+			close(fd);
+			printf("bt-bootstrap: seeded default device name\n");
+		}
+	}
+}
+
 int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	printf("bt-bootstrap: process started\n");
+	ensure_device_name();
 	if (!native_mode()) {
 		fprintf(stderr, "bt-bootstrap: native mode required\n");
 		return 1;
