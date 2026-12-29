@@ -189,6 +189,13 @@ bt_note_event(char dir, const uint8_t *pkt, unsigned len)
 				extra = 1; d0 = pkt[9]; d1 = pkt[10]; d2 = pkt[11];
 			}
 			break;
+		case 0x0e:
+			/* Record any Command Complete with non-zero error status */
+			if (len >= 7 && pkt[6] != 0) {
+				keep = true; extra = 1;
+				d0 = pkt[5]; d1 = pkt[4]; d2 = pkt[6]; st = pkt[6];
+			}
+			break;
 		case 0x0f:
 			if (len >= 7) {
 				uint16_t op = (uint16_t)(pkt[5] | (pkt[6] << 8));
@@ -228,8 +235,8 @@ bt_note_event(char dir, const uint8_t *pkt, unsigned len)
 	bt_status_format();
 	if (bt_pair_logged < 64) {
 		bt_pair_logged++;
-		if (extra && code == 0x0f) {
-			h4bc_say("pair: <0f op=0x%02x%02x st=%u +%ums\n", d0, d1, d2, dt_ms);
+		if (extra && (code == 0x0f || code == 0x0e)) {
+			h4bc_say("pair: <%02x op=0x%02x%02x st=%#x +%ums\n", code, d0, d1, d2, dt_ms);
 		} else if (extra) {
 			h4bc_say("pair: %c0x%x io=%u oob=%u auth=%#x +%ums\n", dir, code, d0, d1, d2, dt_ms);
 		} else {

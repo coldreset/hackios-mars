@@ -139,7 +139,7 @@ done
 # (Count a QEMU run log with its duplicate lines removed: run-darwin.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
-[ "${BTNATIVE-0}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.configd com.apple.securityd com.apple.nanoregistryd com.apple.nanoregistrylaunchd com.apple.bluetoothd com.apple.bluetoothuserd com.apple.BlueTool"
+[ "${BTNATIVE-0}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.configd com.apple.securityd com.apple.nanoregistryd com.apple.nanoregistrylaunchd com.apple.mediaremoted com.apple.bluetoothd com.apple.bluetoothuserd com.apple.bluetoothuiservice com.apple.BTServer.avrcp com.apple.BTServer.le com.apple.BTServer.map com.apple.BTServer.pbap com.apple.BlueTool"
 # The programs (file names) started with a library of ours inside them: "LIBRARY NAME..." per line
 # (src/inject.c is libhakios.dylib, src/inject_sb.c is libhakios.sb.dylib, src/inject_media.c is
 # libhakios.media.dylib).
