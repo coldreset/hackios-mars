@@ -100,6 +100,81 @@ static uint32_t bt_h4bc_control_id;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_h4bc_control_id, CTLFLAG_RD | CTLFLAG_LOCKED,
     &bt_h4bc_control_id, 0, "registered com.apple.uart.sk.bluetooth controller id");
 
+static char bt_status_str[256] = "idle";
+SYSCTL_STRING(_kern_hakios, OID_AUTO, bt_status, CTLFLAG_RD | CTLFLAG_LOCKED,
+    bt_status_str, 0, "BT H4BC counters and sanitized recent link/pairing events");
+
+#define BT_EV_RING 10
+static struct {
+	char dir;
+	uint16_t code;
+	uint8_t status;
+} bt_ev_ring[BT_EV_RING];
+static uint32_t bt_ev_idx;
+
+static bool channel_open;
+static void
+bt_status_format(void)
+{
+	int off = snprintf(bt_status_str, sizeof(bt_status_str),
+	    "tx=%u rx=%u local=%u td=%u rd=%u open=%u ev=[",
+	    sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? 1u : 0u);
+	uint32_t n = bt_ev_idx < BT_EV_RING ? bt_ev_idx : BT_EV_RING;
+	uint32_t start = bt_ev_idx > BT_EV_RING ? bt_ev_idx - BT_EV_RING : 0;
+	for (uint32_t i = 0; i < n && off < (int)sizeof(bt_status_str) - 16; i++) {
+		unsigned k = (start + i) % BT_EV_RING;
+		off += snprintf(bt_status_str + off, sizeof(bt_status_str) - (size_t)off,
+		    "%s%c%x:%x", i ? " " : "", bt_ev_ring[k].dir, bt_ev_ring[k].code, bt_ev_ring[k].status);
+	}
+	if (off < (int)sizeof(bt_status_str) - 2) {
+		bt_status_str[off++] = ']';
+		bt_status_str[off] = '\0';
+	}
+}
+
+/* Record only opcode/event/status bytes for link & pairing events (zero MACs, keys, or names). */
+static void
+bt_note_event(char dir, const uint8_t *pkt, unsigned len)
+{
+	uint16_t code = 0;
+	uint8_t st = 0xff;
+	bool keep = false;
+
+	if (pkt == NULL || len < 3) {
+		return;
+	}
+	if (dir == '>' && pkt[0] == 1 && len >= 4) {
+		code = (uint16_t)(pkt[1] | (pkt[2] << 8));
+		switch (code) {
+		case 0x0405: case 0x0409: case 0x040a: case 0x040b: case 0x040c:
+		case 0x0411: case 0x0413: case 0x042b: case 0x042c: case 0x042d:
+			keep = true; st = 0; break;
+		default:
+			break;
+		}
+	} else if (dir == '<' && pkt[0] == 4 && len >= 3) {
+		code = pkt[1];
+		switch (code) {
+		case 0x03: case 0x06: case 0x07: case 0x08: case 0x36:
+			keep = true; st = len >= 4 ? pkt[3] : 0xff; break;
+		case 0x04: case 0x05: case 0x17: case 0x18: case 0x2f:
+		case 0x31: case 0x32: case 0x33:
+			keep = true; st = code == 0x05 && len >= 7 ? pkt[6] : 0; break;
+		default:
+			break;
+		}
+	}
+	if (!keep) {
+		return;
+	}
+	unsigned slot = bt_ev_idx % BT_EV_RING;
+	bt_ev_ring[slot].dir = dir;
+	bt_ev_ring[slot].code = code;
+	bt_ev_ring[slot].status = st;
+	bt_ev_idx++;
+	bt_status_format();
+}
+
 /* ---- Skywalk kernel pipe -------------------------------------------------- */
 
 static nexus_controller_t pipe_controller;
@@ -722,8 +797,8 @@ hakios_bt_h4bc_stop(void)
 	}
 	pipe_unmake();
 	nodes_remove();
-	h4bc_say("stopped (tx=%u rx=%u local=%u tx_drop=%u rx_drop=%u)\n",
-	    sent, received, answered_here, tx_dropped, rx_dropped);
+	bt_status_format();
+	h4bc_say("stopped (%s)\n", bt_status_str);
 }
 
 int
@@ -738,6 +813,7 @@ hakios_bt_h4bc_rx(const uint8_t *packet, size_t size)
 	len = (unsigned)size;
 	received++;
 	trace_packet('<', rx_scratch, len);
+	bt_note_event('<', rx_scratch, len);
 	for (unsigned slot = 0; slot < PENDING; slot++) {
 		if (pending[slot].sent != 0 && bt_untranslate(rx_scratch, len, pending[slot].sent, pending[slot].asked)) {
 			pending[slot].sent = 0;
@@ -789,6 +865,7 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 	now = mach_absolute_time();
 	absolutetime_to_nanoseconds(now - last_stats_at, &ns);
 	if (ns >= 10 * NSEC_PER_SEC && (sent != last_sent || received != last_received)) {
+		bt_status_format();
 		h4bc_say("tx=%u rx=%u local=%u tx_drop=%u rx_drop=%u channel=%s\n",
 		    sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? "open" : "closed");
 		last_stats_at = now;
@@ -830,6 +907,7 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 			break;
 		}
 		trace_packet('>', to_controller, (unsigned)n);
+		bt_note_event('>', to_controller, (unsigned)n);
 		{
 			uint16_t asked = 0;
 			unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);

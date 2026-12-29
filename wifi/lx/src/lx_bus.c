@@ -350,15 +350,13 @@ bus_looks(void *argument)
 	while (bus.looking) {
 		bool more = false;
 
-		if (lx_os_nanoseconds() - said > 300000000000ull) {	/* every five minutes: how the station and memory stand */
+		if (lx_os_nanoseconds() - said > 60000000000ull) {	/* every 60 s: how the station, memory, and RX refill stand */
 			said = lx_os_nanoseconds();
 			lx_station_say();
 			lx_memory_say();
-			if (__atomic_load_n(&rx_refill_short_events, __ATOMIC_RELAXED) != 0) {
-				lx_tell("lx: rx-refill: short_events=%u retried=%u\n",
-				    __atomic_load_n(&rx_refill_short_events, __ATOMIC_RELAXED),
-				    __atomic_load_n(&rx_refill_retried, __ATOMIC_RELAXED));
-			}
+			lx_tell("lx: rx-refill: short_events=%u retried=%u\n",
+			    __atomic_load_n(&rx_refill_short_events, __ATOMIC_RELAXED),
+			    __atomic_load_n(&rx_refill_retried, __ATOMIC_RELAXED));
 			if (bus.irq) {
 				irq_say();
 			}

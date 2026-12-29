@@ -25,9 +25,9 @@
 | 启动与显示 | ✅ 已启动 | 内核与 Darwin 桌面可正常启动显示 |
 | 图形（GPU） | 🟡 部分可用 | Adreno 660 与 Mesa/GLES 可绘制，已启用 IFPC 帧间断电（`adreno_ifpc=1`），长时稳定性待验 |
 | 触摸 | 🟡 部分可用 | ST FTM5 点按与拖动可用，多任务手势待打磨 |
-| CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6` `684,664` 次 `0x40000004` 核级断电休眠（`err=0 last=0`）；`cpu7` 枚举与整机热调度待补 |
+| CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6`（`phys=0x600..0x100`）`684,664` 次（`t27`）/`567,309` 次（`t45`）`0x40000004` 断电休眠（`err=0 last=0`）；`phys=0x000` 未枚举与整机热调度待补 |
 | 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
-| Wi-Fi | 🟡 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS 连接、`72` 条统计、`base rtt 11 ms`、零错误零 SMMU 报错（5 min 汇总待长跑采集）；缺 WPA3/AWDL/热点 |
+| Wi-Fi | 🟡 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS 连接、`72` 条统计、`base rtt 11 ms`、零错误零 SMMU 报错（`t45` 60 s 周期 3 轮平稳：`6,231/8,192` 槽位、`tx_defer=0`、`short_events=0`、`retried=0`；大流量压测待补）；缺 WPA3/AWDL/热点 |
 | 蓝牙 | 🟡 扫描、发现与反向配对已通 | `bt_h4bc=1` 下实收 17 条 BLE 广播（`t36`）、设置页扫出可发现 Android 手机并建链取名（`t38`）；`t44b`（`tx=280 rx=561 tx_drop=0 rx_drop=0`）由对方发起配对后，实机弹出配对框，对方显示「已保存」、iOS 侧显示「已连接」；本机名仍 `(null)`，主动发起配对与蓝牙音频未验 |
 | 音频 | 🟡 播放、录音与录像音轨已通 | 扬声器、语音备忘录与 `mic=4` 连续录音已通；已修复 `mic_dev_open`/`mic_dev_close` 原子无锁死锁（`t40` `IMG_0001.MOV` 录制期间 `35.92 s` 实时 `mic=4` 音轨 `peak 5567`、`0` 短读），通话音频未完成 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
@@ -35,12 +35,12 @@
 | VoLTE / IMS | 🟡 `0x20`/`0x23` 均 `REGISTERING` | `IMSA 0x20` 已从 `12=0`（带错误 TLV）变为 `12=1`（清错）；未到 `REGISTERED` |
 | 通话与短信 | 🟡 只读已通 | `WMS 0x31`（GW `NV`/`UIM`）、`0x34` 与 `VOICE 0x41` 均回 `error=0`，业务未接通 |
 | 相机（主摄） | ✅ JPEG 可用 | `4032×3024` JPEG 编码约 111 ms，对焦正常 |
-| 相机（副摄） | ✅ 三摄 + 弧形变焦已通 | 弧形转盘、超广/2.2× 长焦实拍 JPEG（`1.39/1.95 MB`）与前摄自动隐藏均已实测；独立闪光灯待手动补测 |
+| 相机（副摄） | ✅ 三摄 + 弧形变焦已通 | 弧形转盘、超广/2.2× 长焦实拍 JPEG（`1.39/1.95 MB`）与前摄自动隐藏均已实测；后摄独立拍照闪光灯 `t46` 实测通过（预闪 `400/1000` `331 ms` → 主闪 `1000/1000` `502 ms` → 即灭 `0`）；前摄 Retina 白闪视觉复核待补 |
 | 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | 修复 `hakios.mic.c` 死锁后，`t40` 在 `mic=4`+`haptic=5`+`psci_idle=1` 下实测 `IMG_0001.MOV`（`6.21 MB` `ftypqt  `）+ 封面 JPEG + 缩略图（`total=4`）及 `00:00:08` 计时预览（已同步 `AK7314` 对焦驱动修复 `t23`–`t40` 增量构建树漂移导致的 `1×` 失焦；`t41` 扫焦 11 步停在 `336`，`IMG_0001.MOV` `4.45 MB`；录像期按原厂保留 `0.5 | 1× | 2` 变焦条） |
 | 手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关验证通过 |
 | 存储 | 🟡 部分可用 | 支持 RAM 启动与数据卷测试，刷机需谨慎 |
 | 按键与振动 | ✅ 按键与 AW8697 系统触感已通 | 电源/音量键、关机修复与 `haptic=5` 系统 `Actuator` 联动（45 ms 冷却、长按循环波形 11、线性增益 `0x50..0x80`；`t40` 实测 `ready taps=3 loops=5 cool=5 last_peak=900`，见 [振动文档](docs/haptic-mars.md)）已通 |
-| 传感器 / GPS / NFC | ⚪ 未完成 | 暂无可用实现 |
+| 传感器 / GPS / NFC | ⚪ 未完成 | 已完成只读硬件核查（见 [传感/定位/NFC 文档](docs/sensors-gps-nfc-mars.md)）：`pil_slpi_region@89a00000` 与 ADSP 无重叠、NFC 为 `/dev/nq-nci`、GNSS 走 MPSS `gnss` 通道 14；驱动未实现 |
 | 应用兼容 | ⚪ 受限 | App Store 受 FairPlay 限制，仅限未加密 IPA 调试 |
 
 > 仅在电信 `46011` 单卡完成蜂窝实测，其余国内运营商保留官方配置包。详细试验数据、技术参数与提交记录见 [更新日志](CHANGELOG.md)、[蜂窝文档](docs/cellular-mars.md)、[相机文档](docs/camera-mars.md) 和 [振动文档](docs/haptic-mars.md)。
