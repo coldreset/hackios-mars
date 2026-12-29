@@ -192,3 +192,14 @@
   - `IMG_0001.MOV`：**`6,205,206 B`**（`ftypqt  `），poster `IMG_0001.JPG`：**`475,822 B`**，thumbnail `IMG_0001.THM`：**`3,903 B`**，`[find-media] total=4`；
   - `t40_recording_136s.png`（`7.1 MB`）正常显示 `00:00:08` 红底计时条与全彩取景，`t40_review_166s.png`（`4.0 MB`）正常显示回放画面；
   - `mic=4` 连续 `35.92 s` 实时采音（`peak 5567/32768`、`0` 短读），`haptic_status='ready taps=3 loops=5 cool=5 last_peak=900'`；录像期间原生 `0.5/1×/2` 变焦条仍可见，后续按需再隐。
+
+## 15. 2026-12-29 修复增量构建树 `AK7314` 对焦漂移（`t41`）
+
+- **问题根因**：用户在 `t40` 录像截图中发现 `1×` 画面模糊。核查 `mach.development.bcm2837` 符号与 `t23` 原始日志发现：增量构建树里的 `hakios.camera_mars.c`（Dec 16 旧副本）缺失仓库已提交的 `hakios.camera_ak7314_af.h` 与 `AK7314` 补丁，仍按 `DW9800` 寄存器/电源轨初始化，导致 **`t23`–`t40` 全部报 `camera: the lens motor does not answer with its supply on either: no focus in this session`**，马达未曾驱动。
+- **修复**：将仓库 `drivers/camera/hakios.camera_mars.c` 与 `hakios.camera_ak7314_af.h` 同步至构建树并重编内核（确认 `AK7314 count: 5`、`DW9800 count: 0`）。
+- **纯 RAM 复验（`t41`，`mic=4` + `haptic=5` + `psci_idle=1`，`wrapper_exit=0`，`android_restore=1`）**：
+  - `camera: the AK7314 lens motor is active, the lens at 300`；
+  - `hakios: camera: focus: the lens at 336 after 11 moves (sharpness 0.031)`；
+  - 对比 `t40`，`t41` 照片态（`5.9 MB`）、录像态 `00:00:07`（`7.4 MB`）与回放态（`5.8 MB`）画面均锐利清晰；
+  - `IMG_0001.MOV`：`4,451,254 B`（`ftypqt  `），`IMG_0001.JPG`：`523,508 B`，`IMG_0001.THM`：`5,765 B`；`h264enc` 首帧 IDR `37.7 ms`；`mic=4` `35.73 s`（`peak 5698/32768`）；`haptic_status='ready taps=3 loops=5 cool=5 last_peak=600'`。
+  - **UI 边界**：确认原厂 iOS 16.5 多摄录像期间保留 `0.5 | 1× | 2` 变焦条（仅隐藏重复的原生 `1×` 圆钮），因此仓库已撤回录像期隐藏自定义胶囊条的改动。
