@@ -892,7 +892,7 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 		answer = ANSWER_GONE;
 		lx_tell("lx: THE ACCESS POINT %s US, reason %u\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status);
 		if (radio->joined) {
-			radio->joined = false;
+			__atomic_store_n(&radio->joined, false, __ATOMIC_RELEASE);
 			radio->last_error = ECONNRESET;
 			lx_os_net_link(0);
 			lx_os_station_lost(ECONNRESET);
@@ -1495,7 +1495,7 @@ station_leave(struct lx_radio *radio)
 	int state = radio->reached;
 
 	if (radio->joined) {
-		radio->joined = false;
+		__atomic_store_n(&radio->joined, false, __ATOMIC_RELEASE);
 		lx_os_net_link(0);
 	}
 	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH && radio->answer != ANSWER_GONE) {
@@ -1875,8 +1875,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
 	radio->joined_at = lx_os_nanoseconds();
 	radio->signal = target->signal;
-	radio->joined = true;
-	lx_os_net_link(1);
+	__atomic_store_n(&radio->joined, true, __ATOMIC_RELEASE);
+	lx_station_wake_tx();
 	station_power_save(radio, power_save);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass (station power save %s)\n", power_save ? "on" : "off");
 	return (0);
@@ -1946,13 +1946,30 @@ lx_station_leave(void)
 }
 
 /* An Ethernet frame from the kernel for the network. 0, or an errno. */
+void
+lx_station_wake_tx(void)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio != NULL && __atomic_load_n(&radio->joined, __ATOMIC_ACQUIRE)) {
+		/* Notify upper queue cleanly whenever station association becomes active. */
+		lx_os_net_link(1);
+	}
+}
+
 int
 lx_station_send(const unsigned char *frame, unsigned long length)
 {
 	struct lx_radio *radio = the_radio;
 
-	if (radio == NULL || !radio->joined) {
+	if (radio == NULL || !__atomic_load_n(&radio->joined, __ATOMIC_ACQUIRE)) {
 		return (ENETDOWN);
+	}
+	/* Keep headroom reserved for RX descriptors, management, and EAPOL frames. */
+	if (!lx_pool_tx_allowed()) {
+		lx_pool_note_tx_defer();
+		radio->sent_lost++;
+		return (ENOBUFS);
 	}
 	return (ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);
 }

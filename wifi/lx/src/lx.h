@@ -16,5 +16,10 @@ void	lx_station_leave(void);		/* lx_80211.c: leave it, and the interface down */
 int	lx_station_send(const unsigned char *frame, unsigned long length);	/* lx_80211.c: an Ethernet frame for the network */
 int	lx_station_offer(void);	/* lx_80211.c: the station given to the kernel to ask (sys/hakios.sta.h); 0, or an errno */
 void	lx_station_withdraw(void);	/* lx_80211.c: ... and taken back */
+unsigned int	lx_pool_free_slots(void);	/* lx_base.c: current free radio DMA slots */
+int	lx_pool_tx_allowed(void);		/* lx_base.c: non-zero if bulk TX may take a slot */
+void	lx_pool_note_tx_defer(void);		/* lx_base.c: record a TX reserve throttle */
+void	lx_rx_refill_note_short(int mac_id, int missing);	/* lx_bus.c: record short RX ring refill */
+void	lx_station_wake_tx(void);		/* lx_80211.c: atomic link-state TX wake check */
 
 #endif

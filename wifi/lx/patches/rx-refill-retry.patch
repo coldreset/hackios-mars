@@ -1,0 +1,18 @@
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -414,7 +414,14 @@
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
+-	return req_entries - num_remain;
++	{
++		int replenished = req_entries - num_remain;
++		if (num_remain > 0) {
++			extern void lx_rx_refill_note_short(int mac_id, int missing);
++			lx_rx_refill_note_short(mac_id, num_remain);
++		}
++		return replenished;
++	}
+ 
+ fail_idr_remove:
+ 	spin_lock_bh(&rx_ring->idr_lock);

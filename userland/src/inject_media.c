@@ -1,3 +1,4 @@
+#include <errno.h>
 /*
  * libhakios.media.dylib: code of ours inside mediaserverd (see inject.c for how it gets there).
  *
@@ -434,6 +435,12 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 			double hn = CMTIME_IS_NUMERIC(host_now) ? CMTimeGetSeconds(host_now) : -1.0;
 			bool bad = (ns <= 0 || ns > 4096 || (hn >= 0.0 && (op < 0.0 || op < hn - 1.0 || op > hn + 1.0)));
 			if (!bad) {
+				static bool g_audio_good_logged;
+				if (!g_audio_good_logged) {
+					g_audio_good_logged = true;
+					say("hakios: mediaserverd: AudioSource live buffer ns=%ld pts=%.3f host=%.3f\n",
+					    (long)ns, op, hn);
+				}
 				CMTime dur = CMSampleBufferGetDuration(sb);
 				if (CMTIME_IS_NUMERIC(orig_pt) && CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.0) {
 					g_synth_pts = CMTimeAdd(orig_pt, dur);
@@ -468,12 +475,21 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 					static uint64_t g_mictap_last_ns;
 					static unsigned g_mictap_reads, g_mictap_nz;
 					static uint32_t g_mictap_peak;
-					if (g_mictap_fd < 0) {
+					static bool g_mictap_err;
+					if (g_mictap_fd >= 0 && g_mictap_last_ns != 0 && now - g_mictap_last_ns > 1500000000ULL) {
+						close(g_mictap_fd);
+						g_mictap_fd = -1;
+						g_mictap_err = false;
+					}
+					if (g_mictap_fd < 0 && !g_mictap_err) {
 						g_mictap_fd = open("/dev/hakios-mic-tap", O_RDONLY | O_NONBLOCK);
 						if (g_mictap_fd < 0) g_mictap_fd = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
 						if (g_mictap_fd >= 0) {
 							say("hakios: mediaserverd: video audio reading live mic PCM (fd=%d sr=%d ch=%u bpf=%zu)\n",
 							    g_mictap_fd, sr, (unsigned)asbd->mChannelsPerFrame, bpf);
+						} else {
+							g_mictap_err = true;
+							say("hakios: mediaserverd: video mic tap open failed errno=%d\n", errno);
 						}
 					}
 					g_mictap_last_ns = now;

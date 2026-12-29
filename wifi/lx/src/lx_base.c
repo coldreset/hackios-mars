@@ -761,6 +761,8 @@ iounmap(void *address)
 #define POOL_RINGS	(19u << 20)		/* 7 MB of rings above the firmware windows */
 #define POOL_SLOT	3328u			/* 3200-byte CE2 payload plus 128-byte skb pad */
 #define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
+#define LX_TX_POOL_RESERVE	256u		/* slots held back for RX, mgmt, and EAPOL */
+static volatile uint32_t tx_pool_defers;
 
 static struct {
 	uint8_t *memory;
@@ -1220,11 +1222,35 @@ linux_dmi_first_match(const struct dmi_system_id *list)
 }
 
 /* What the layer holds of the kernel's memory right now: a number that keeps growing is a leak. */
+unsigned int
+lx_pool_free_slots(void)
+{
+	unsigned int n;
+
+	lx_os_lock();
+	n = pool.free_count;
+	lx_os_unlock();
+	return (n);
+}
+
+int
+lx_pool_tx_allowed(void)
+{
+	return (lx_pool_free_slots() > LX_TX_POOL_RESERVE);
+}
+
+void
+lx_pool_note_tx_defer(void)
+{
+	__atomic_fetch_add(&tx_pool_defers, 1u, __ATOMIC_RELAXED);
+}
+
 void
 lx_memory_say(void)
 {
-	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %u MB: %u KB of rings, %u of %u buffers out\n",
-	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
+	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %u MB: %u KB of rings, %u of %u buffers out (tx_defer=%u reserve=%u)\n",
+	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS,
+	    __atomic_load_n(&tx_pool_defers, __ATOMIC_RELAXED), LX_TX_POOL_RESERVE);
 }
 
 int

@@ -179,3 +179,16 @@
 - **GPU IFPC 与 Wi-Fi STA PS**：
   - `drivers/gpu/hakios.adreno.c` 接入 IFPC 帧间断电（`adreno_ifpc=1` 默认开启，`=0` 回退），`t23–t25` 连续三轮零卡死、零恢复、零 SMMU 报错，停录后 GPU 温度从 `52.5°C` 回落到 `50.1°C`。
   - `hakios.sta.h` / `hakios.sta.c` / `hakios.apple80211.c` / `wifi/lx/src/lx_80211.c` 接入 `POWERSAVE` 与 `BSS_CHANGED_PS` 并重链 `ath11k.o`，待后续连 AP 实测吞吐与省电。
+
+## 14. 2026-12-29 修复 `hakios.mic.c` 切模式死锁并复验 `mic=4`+`haptic=5` 录像（`t35`–`t40`）
+
+- **问题现象**：`t35` 与 `t37`（含 `psci_idle=1`、`haptic=4/5` 与 `/dev/hakios-mic-tap`）在从「照片」切到「录像」后预览变黑（`123–127 KB`）、红框计时条不出现，`VideoRecordingInProgress -> true` 与 `h264enc: begin_session` 均未触发，`[find-media] total=0`。
+- **二分与根因定位**：
+  - `t37` 新增的 `AudioSource live buffer ns=940 pts=234.580 host=234.638` 证实开启 `mic=4` 后，`BWAudioSourceNode` 走的是实时有效音频缓冲，未进入 `mictap` 静音替换分支。
+  - `t39` 还原精确 `t23` 基线（关闭 `psci_idle=1`、`haptic` 与 `bluetoothd` plist）仍复现黑屏预览，直接锁定为 `700a8247` 在 `drivers/audio/hakios.mic.c` 引入的**自死锁**：`for_darwin()` 在整个 `listen(true)` 录音循环期间持续持有 `mic_lock` 并轮询 `darwin_wants`，而 `mic_dev_open()` / `mic_dev_close()` 也尝试获取 `mic_lock`，导致切模式关闭 `/dev/hakios-mic` 时 `mediaserverd` 与内核线程相互等待。
+- **修复**：将 `mic_dev_open()` / `mic_dev_close()` 改为无锁原子引用计数（`__atomic_fetch_add` / `__atomic_compare_exchange_n` / `__atomic_store_n(&darwin_wants, ...)`），保留 `/dev/hakios-mic-tap`（`minor 1`）独立游标，并在 `inject_media.c` 补充 `mictap` 打开失败 `errno` 日志与 `1.5 s` 空闲自动关闭。
+- **纯 RAM 复验（`t40`，`mic=4` + `haptic=5` + `psci_idle=1`，`wrapper_exit=0`，`android_restore=1`）**：
+  - 正常完成照片→录像切换（`the frames stopped (90)` → `begin_session 1920x1080` → `emitted #1 IDR 51676B (52.2 ms)`）；
+  - `IMG_0001.MOV`：**`6,205,206 B`**（`ftypqt  `），poster `IMG_0001.JPG`：**`475,822 B`**，thumbnail `IMG_0001.THM`：**`3,903 B`**，`[find-media] total=4`；
+  - `t40_recording_136s.png`（`7.1 MB`）正常显示 `00:00:08` 红底计时条与全彩取景，`t40_review_166s.png`（`4.0 MB`）正常显示回放画面；
+  - `mic=4` 连续 `35.92 s` 实时采音（`peak 5567/32768`、`0` 短读），`haptic_status='ready taps=3 loops=5 cool=5 last_peak=900'`；录像期间原生 `0.5/1×/2` 变焦条仍可见，后续按需再隐。

@@ -27,19 +27,19 @@
 | 触摸 | 🟡 部分可用 | ST FTM5 点按与拖动可用，多任务手势待打磨 |
 | CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6` `684,664` 次 `0x40000004` 核级断电休眠（`err=0 last=0`）；`cpu7` 枚举与整机热调度待补 |
 | 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
-| Wi-Fi | 🟡 日常 WPA2 可用 | 关联、DHCP、DNS、TCP 与信号防抖可用；已接 STA PS（待连 AP 实测），缺 WPA3/AWDL/热点 |
-| 蓝牙 | 🟡 H4BC 已通，设置显示打开 | `bt_h4bc=1` 下原厂 `bluetoothd` 稳定运行（`44–47` TX / `44–62` RX、`0` 丢包），设置页实测显示 `蓝牙 打开`；子页扫描、配对与音频待验 |
-| 音频 | 🟡 播放与录音已通 | 扬声器、语音备忘录与 `mic=4` 连续录音（`120 s`、`0` 错误）已通；已加独立 `/dev/hakios-mic-tap` 录像音轨桥接（`t35` 未落盘，待排查），通话音频未完成 |
+| Wi-Fi | 🟡 日常 WPA2 可用 | 关联、DHCP、DNS、TCP 与信号防抖可用；已接 STA PS 及原创 `wifi/lx` RX 补槽重试/TX 池预留（256 槽）/原子唤醒（已编入内核，待高负载 AP 实测），缺 WPA3/AWDL/热点 |
+| 蓝牙 | 🟡 BLE 扫描与经典发现已通 | `bt_h4bc=1` 下 `t36` 实收 17 条空口 BLE 广播（`0x3e/0x02`），`t38` 设置页实时扫出可发现的 Android 手机中文名并完成 `0x0405` 建链/`0x0419` 取名/`0x041b`/`0x041d` 特性读取（`tx=117 rx=232 tx_drop=0 rx_drop=0`）；配对与音频未验 |
+| 音频 | 🟡 播放、录音与录像音轨已通 | 扬声器、语音备忘录与 `mic=4` 连续录音已通；已修复 `mic_dev_open`/`mic_dev_close` 原子无锁死锁（`t40` `IMG_0001.MOV` 录制期间 `35.92 s` 实时 `mic=4` 音轨 `peak 5567`、`0` 短读），通话音频未完成 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
 | 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
 | VoLTE / IMS | 🟡 `0x20`/`0x23` 均 `REGISTERING` | `IMSA 0x20` 已从 `12=0`（带错误 TLV）变为 `12=1`（清错）；未到 `REGISTERED` |
 | 通话与短信 | 🟡 只读已通 | `WMS 0x31`（GW `NV`/`UIM`）、`0x34` 与 `VOICE 0x41` 均回 `error=0`，业务未接通 |
 | 相机（主摄） | ✅ JPEG 可用 | `4032×3024` JPEG 编码约 111 ms，对焦正常 |
 | 相机（副摄） | ✅ 三摄 + 弧形变焦已通 | 弧形转盘、超广/2.2× 长焦实拍 JPEG（`1.39/1.95 MB`）与前摄自动隐藏均已实测；独立闪光灯待手动补测 |
-| 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | OpenH264 软编关闭去块滤波（`avg 47.0 ms` ≈ **21 fps**）+ 异常巨包静音拦截（兼容 `mic=4`），`IMG_0001.MOV`（`5.70 MB` `ftypqt  `）已落盘预览 |
+| 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | 修复 `hakios.mic.c` 死锁后，`t40` 在 `mic=4`+`haptic=5`+`psci_idle=1` 下实测 `IMG_0001.MOV`（`6.21 MB` `ftypqt  `）+ 封面 JPEG + 缩略图（`total=4`）及 `00:00:08` 计时预览（录像期 `1×` 钮待复核） |
 | 手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关验证通过 |
 | 存储 | 🟡 部分可用 | 支持 RAM 启动与数据卷测试，刷机需谨慎 |
-| 按键与振动 | ✅ 按键与 AW8697 短震已通 | 电源/音量键、关机修复与 Mars `AW8697` 驱动（`haptic=4` 实测 `played eff=1 gain=0x80 standby=1 ms=27 states=0x81`，见 [振动文档](docs/haptic-mars.md)）已通；系统触感联动待验 |
+| 按键与振动 | ✅ 按键与 AW8697 系统触感已通 | 电源/音量键、关机修复与 `haptic=5` 系统 `Actuator` 联动（45 ms 冷却、长按循环波形 11、线性增益 `0x50..0x80`；`t40` 实测 `ready taps=3 loops=5 cool=5 last_peak=900`，见 [振动文档](docs/haptic-mars.md)）已通 |
 | 传感器 / GPS / NFC | ⚪ 未完成 | 暂无可用实现 |
 | 应用兼容 | ⚪ 受限 | App Store 受 FairPlay 限制，仅限未加密 IPA 调试 |
 

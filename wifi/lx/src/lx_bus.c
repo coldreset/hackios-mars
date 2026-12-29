@@ -45,6 +45,47 @@ extern bool hakios_qmi_cal_download(void);
 
 #include <lx_os.h>
 #include "lx.h"
+#include "dp_rx.h"
+#define LX_RX_RETRY_MAX_MACS	4
+#define LX_RX_RETRY_BUDGET	64
+#define LX_RX_RETRY_MIN_POOL	32u
+static volatile int rx_short_deficit[LX_RX_RETRY_MAX_MACS];
+static volatile uint32_t rx_refill_retried, rx_refill_short_events;
+
+void
+lx_rx_refill_note_short(int mac_id, int missing)
+{
+	if (mac_id < 0 || mac_id >= LX_RX_RETRY_MAX_MACS || missing <= 0) {
+		return;
+	}
+	__atomic_fetch_add(&rx_short_deficit[mac_id], missing, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&rx_refill_short_events, 1u, __ATOMIC_RELAXED);
+}
+
+static void
+lx_rx_refill_retry_tick(struct ath11k_base *ab)
+{
+	if (ab == NULL || lx_pool_free_slots() < LX_RX_RETRY_MIN_POOL) {
+		return;
+	}
+	for (int i = 0; i < (int)ab->num_radios && i < LX_RX_RETRY_MAX_MACS; i++) {
+		int need = __atomic_exchange_n(&rx_short_deficit[i], 0, __ATOMIC_ACQ_REL);
+		struct ath11k *ar = ab->pdevs[i].ar;
+		int ask, got;
+		if (need <= 0 || ar == NULL) {
+			continue;
+		}
+		ask = need > LX_RX_RETRY_BUDGET ? LX_RX_RETRY_BUDGET : need;
+		got = ath11k_dp_rxbufs_replenish(ab, i, &ar->dp.rx_refill_buf_ring, ask,
+		    ab->hw_params.hal_params->rx_buf_rbm);
+		if (got > 0) {
+			__atomic_fetch_add(&rx_refill_retried, (uint32_t)got, __ATOMIC_RELAXED);
+		}
+		if (got < need) {
+			__atomic_fetch_add(&rx_short_deficit[i], need - (got > 0 ? got : 0), __ATOMIC_RELEASE);
+		}
+	}
+}
 
 static struct {
 	unsigned how;				/* wifi_lx */
@@ -313,6 +354,11 @@ bus_looks(void *argument)
 			said = lx_os_nanoseconds();
 			lx_station_say();
 			lx_memory_say();
+			if (__atomic_load_n(&rx_refill_short_events, __ATOMIC_RELAXED) != 0) {
+				lx_tell("lx: rx-refill: short_events=%u retried=%u\n",
+				    __atomic_load_n(&rx_refill_short_events, __ATOMIC_RELAXED),
+				    __atomic_load_n(&rx_refill_retried, __ATOMIC_RELAXED));
+			}
 			if (bus.irq) {
 				irq_say();
 			}
@@ -329,6 +375,9 @@ bus_looks(void *argument)
 
 			more |= done >= DATA_BUDGET;
 			bus.late += bus.irq && done > 0;
+		}
+		if (bus.data) {
+			lx_rx_refill_retry_tick(ab);
 		}
 		if (bus.irq) {
 			mutex_unlock(&bus.service);

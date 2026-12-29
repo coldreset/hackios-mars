@@ -529,9 +529,29 @@ play_effect(unsigned eff, uint8_t gain, bool loop)
 
 /* ---- /dev/hakios-haptic (haptic=5) ---------------------------------------- */
 
-static volatile uint64_t trigger_count;
+static volatile uint64_t heard_us;
+static volatile uint64_t onset_us;
 static volatile uint32_t last_peak;
 static volatile unsigned pending_eff;
+static uint32_t hap_taps, hap_loops, hap_dropped_cooldown;
+
+static uint64_t
+hap_now_us(void)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+static uint8_t
+hap_gain_for(uint32_t peak)
+{
+	if (peak >= 10922u) {
+		return AW_GAIN_DEFAULT;
+	}
+	/* Linearly scale soft UI ticks from 0x50 up to Android's cap (0x80). */
+	return (uint8_t)(0x50u + ((peak * 0x30u) / 10922u));
+}
 
 static int
 hap_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p)
@@ -566,9 +586,18 @@ hap_write(__unused dev_t d, struct uio *uio, __unused int f)
 	}
 	uio_setresid(uio, 0);
 	if (peak >= 256) {
-		last_peak = peak;
-		pending_eff = 1;
-		trigger_count++;
+		uint64_t now = hap_now_us();
+		if (now - heard_us > 80000ULL) {
+			onset_us = now;
+			last_peak = peak;
+			pending_eff = 1;
+		} else {
+			if (peak > last_peak) last_peak = peak;
+			if (now - onset_us >= 120000ULL && pending_eff == 0) {
+				pending_eff = 11;
+			}
+		}
+		heard_us = now;
 	}
 	return 0;
 }
@@ -646,13 +675,27 @@ haptic_thread(__unused void *arg, __unused wait_result_t wr_res)
 			say("failed to create /dev/hakios-haptic\n");
 			return;
 		}
+		snprintf(haptic_status, sizeof(haptic_status), "ready taps=0 loops=0 cool=0 last_peak=0");
 		say("/dev/hakios-haptic ready\n");
+		uint64_t last_play_us = 0;
 		while (!leaving && !broken) {
 			if (pending_eff != 0) {
 				unsigned eff = pending_eff;
+				uint64_t now = hap_now_us();
+				uint32_t pk = last_peak;
 				pending_eff = 0;
-				uint8_t gain = last_peak >= 10922 ? AW_GAIN_DEFAULT : 0x50u;
-				(void)play_effect(eff, gain, false);
+				if (last_play_us != 0 && now - last_play_us < 45000ULL) {
+					hap_dropped_cooldown++;
+				} else {
+					bool is_loop = (eff == 11);
+					uint8_t gain = hap_gain_for(pk);
+					last_play_us = now;
+					(void)play_effect(eff, gain, is_loop);
+					if (is_loop) hap_loops++; else hap_taps++;
+					snprintf(haptic_status, sizeof(haptic_status),
+					    "ready taps=%u loops=%u cool=%u last_peak=%u",
+					    hap_taps, hap_loops, hap_dropped_cooldown, pk);
+				}
 			}
 			wait_ms(15);
 		}

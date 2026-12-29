@@ -1519,15 +1519,14 @@ mic_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 mic_dev_open(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	lck_mtx_lock(&mic_lock);
+	/* Lock-free: for_darwin() holds mic_lock for the entire recording loop and polls darwin_wants. */
 	if (minor(dev) == 1) {
 		hakios_mic_ring_reset(&ring_tap_reader, __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE));
-		mic_tap_open_count++;
+		__atomic_fetch_add(&mic_tap_open_count, 1u, __ATOMIC_ACQ_REL);
 	} else {
-		mic_open_count++;
+		__atomic_fetch_add(&mic_open_count, 1u, __ATOMIC_ACQ_REL);
 	}
-	darwin_wants = (mic_open_count + mic_tap_open_count) > 0;
-	lck_mtx_unlock(&mic_lock);
+	__atomic_store_n(&darwin_wants, 1u, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -1535,14 +1534,15 @@ mic_dev_open(dev_t dev, __unused int flags, __unused int type, __unused struct p
 static int
 mic_dev_close(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	lck_mtx_lock(&mic_lock);
-	if (minor(dev) == 1) {
-		if (mic_tap_open_count > 0) mic_tap_open_count--;
-	} else {
-		if (mic_open_count > 0) mic_open_count--;
-	}
-	darwin_wants = (mic_open_count + mic_tap_open_count) > 0;
-	lck_mtx_unlock(&mic_lock);
+	uint32_t open_main, open_tap;
+	uint32_t *cnt = (minor(dev) == 1) ? &mic_tap_open_count : &mic_open_count;
+	uint32_t prev = __atomic_load_n(cnt, __ATOMIC_ACQUIRE);
+
+	while (prev > 0 && !__atomic_compare_exchange_n(cnt, &prev, prev - 1u, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+	open_main = __atomic_load_n(&mic_open_count, __ATOMIC_ACQUIRE);
+	open_tap = __atomic_load_n(&mic_tap_open_count, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&darwin_wants, (open_main + open_tap) > 0 ? 1u : 0u, __ATOMIC_RELEASE);
 	return 0;
 }
 
