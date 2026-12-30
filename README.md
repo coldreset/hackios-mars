@@ -102,7 +102,7 @@ flowchart TB
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
 | 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c` | 主摄默认 JPEG 秒拍（~111 ms）与 AK7314 对焦已通；手电筒 `AVFlashlight` 全链路（100%/25%/关）已通；三摄 `0.5×/1×/2×` 实时切换、原厂弧形 `0.5×–10×` 变焦转盘（直接横滑/双指捏合/滞回切镜头）、前摄自动隐藏、`ExposureBias` 曝光补偿、动态焦距/光圈/像元元数据与超广/长焦实拍 JPEG（`1.39 MB` / 编码 `103 ms`）已通；后摄独立拍照闪光灯（`t46` 预闪 `400/1000` → 主闪 `1000/1000` → 即灭 `0`）与录像内嵌 `mic=4` 实时音轨（`t40`/`t41`）已实测通过，前摄 Retina 白闪视觉复核待补，原厂 `Camera.app` 1080p H.264（`'avc1'`）`.MOV` 录像已打通（OpenH264 v2.5.0 可选链接 `userland/src/vt_h264_encoder.c`，无麦克风时替换 `BWAudioSourceNode` 异常 41 MB 静音缓冲为 `940` 采样干净静音，实测 `IMG_0001.MOV` `5,703,255 B` `ftypqt  ` + 缩略图 + 全屏预览，并隐藏录像期间重新弹出的原生 `1×` 钮）；高电流硬件频闪、HEVC 提速与前摄 Retina 白闪快门帧视觉复核未完成，见[相机文档](docs/camera-mars.md) |
 | 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 日常 WPA2 可用；蓝牙扫描、原厂双向配对、音箱连接与 `3 Mbps` 无卡顿 A2DP 音频播放均已打通（蓝牙通话待 VoLTE）；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–125d 12/12 吻合 `0x20`/`0x33` 竞态（`MCFG` 恒在 `+10,158 ms`，`0x33` 恒在其后 `+890 ms`），且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
-| 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
+| 电源、温度与音频 | 调频、PSCI C4 休眠、电池/温度遥测、双 CS35L41、麦克风、AW8697 振动与蓝牙 A2DP | `drivers/power/`、`drivers/audio/`、`drivers/haptic/`、`drivers/bluetooth/` | 双扬声器播放、`mic=4` 连续录音与录像音轨、`3 Mbps` 蓝牙 A2DP 音乐播放、`AW8697` 系统触感、CPU DVFS + 6 核 PSCI C4 休眠与 GPU IFPC 均已实测通过；VoLTE 通话上下行音路、自动熄屏（`hw.backlight.power`）与长时整机热调优仍未完成 |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
 这个分层也说明了常见误区：**状态栏里出现运营商名称，甚至能看到蜂窝设置页面，只能证明界面显示了相应文字，不能证明基带已注册、SIM 已鉴权或电话数据面已接通。** 同理，内核中链接了某个驱动、主机上通过模拟测试、真机只看到静态界面，都不应被写成对应功能已经可用。
@@ -115,8 +115,9 @@ flowchart TB
 
 | 版本 | 核心内容 | 发布状态 |
 |---|---|---|
-| **`v0.11-mars-preview`** | `770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA 0x20/0x23 REGISTERING`、`State://` 修复与 `t_ms` 打点（`27.5 MB` 蜂窝流量） | 已发布（预发布） |
-| **`v0.10-mars-preview`** | `IMS`/`IMSA` 服务发现、门控 `modem_ims_pdn=1`（`mux=2`）、`chown(501,501)` 与 `pdp_ip0 Link` | [当前预发行](https://github.com/coldreset/hackios-mars/releases/tag/v0.10-mars-preview) |
+| **`v0.12-mars-preview`** | 蓝牙全链路（扫描 + 原厂 6 位双向配对 + 音箱连接 + `BTAudioHALPlugin` 控制中心路由 + `3 Mbps` 无卡顿 A2DP 播放）、WPA2 Wi-Fi 新 `wifi/lx`、AW8697 系统触感、后摄拍照闪光灯与 `mic=4` 录像音轨（累计包含此前全部已完成模块） | [当前预发行](https://github.com/coldreset/hackios-mars/releases/tag/v0.12-mars-preview) |
+| `v0.11-mars-preview` | `770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA 0x20/0x23 REGISTERING`、`State://` 修复与 `t_ms` 打点（`27.5 MB` 蜂窝流量） | 历史预发行 |
+| `v0.10-mars-preview` | `IMS`/`IMSA` 服务发现、门控 `modem_ims_pdn=1`（`mux=2`）、`chown(501,501)` 与 `pdp_ip0 Link` | 历史预发行 |
 | `v0.9-mars-preview` | 提前临时 LTE-only（`CommCenter` 原生 4G/`460-11`/NITZ）、启用 `PM8350C` 手电筒 | 历史预发行 |
 | `v0.8-mars-preview` | JPEG 拍照提速（~96×）、`dsp_ask_to_stop(2000)` 关机修复、真实 4 格信号桥接 | 历史预发行 |
 | `v0.7-mars-preview` | 整合音频/平台/Wi-Fi/相机修复与 Trial 52–81 原生 4G LTE 数据面源码 | 历史预发行 |
@@ -145,11 +146,11 @@ SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
 
 ## 已知限制
 
-- **不是完整原生手机系统**：VoLTE 语音、短彩信、蓝牙音频、录像真实麦克风音轨与长时稳定性仍有实质缺口。
-- **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：`v0.10` 在 RAM 试验中已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ，以及 `mux=2` 专用 `IMS PDN`（真实 IPv6 + 双 P-CSCF + `MTU=1432`）。**尚待解决**：`CommCenter` 原生激活 `fPdpId=0`（T103–T106 确认每 12 秒 `QMI_DMS_SET_OPERATING_MODE(RESET=4)` 循环触发 `Radio Reset` 清空 `kDataContextBB`，返回 `QMI_ERR_NO_EFFECT` 亦未终止；`AttachAPN` 停在 `Pushing`；`pdp_netd` 在 Trial 110 补齐 `State:/`/`Setup:/` 键后 `State://` 缺键报错已归零）、`IMSA` SIP 注册（T111/T112 单变量对照已确认：在严格状态门控 `r0=8 srad=8 net=2` + `IMS/IMSA` 已绑定条件下，无论是否开启服务 `770`，`APN=ims` 均仍回 `rsn=1 vt=9 vc=1` 且未发 `0x20 PDP_ACTIVATE`）、语音通话、短信与 eSIM；仅在电信 `46011` 单卡实测。
+- **不是完整原生手机系统**：VoLTE 语音通话、短彩信收发、蓝牙通话（HFP/SCO）、个人热点/WPA3/AWDL、自动熄屏（`hw.backlight.power`）、传感器（SLPI）/GPS/NFC 与 App Store（FairPlay）仍有实质缺口。
+- **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：纯 RAM 试验已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ、`mux=2` 专用 `IMS PDN`（真实 IPv6 + 双 P-CSCF + `MTU=1432`）以及 `IMSA 0x20/0x23 REGISTERING` 状态迁移。**尚待解决**：`IMSA` 进入 `REGISTERED`、`CommCenter` 原生 `fPdpId=0`、语音通话（含 `vsid=0x11C05000` 音路）、短信业务与 eSIM；蜂窝仅在电信 `46011` 单卡实测。
 - **不是通用刷机包或安装器**：请优先使用纯内存（RAM）模式启动测试；任何刷写前务必备份原厂 `boot_a` / `boot_b`。
-- **发热与卡顿未解决**：CPU 调频与 TSENS 读数可用，但尚无成熟的整机调度与热管理。
-- **相机仍未完整**：主摄默认 JPEG 拍照约 111 ms 已通、手电筒 `PM8350C` 全链路已通；软件 HEVC 编码仍约 10–15 秒，三摄 `0.5×/1×/2×` 实时切换与 1080p H.264 `.MOV` 静音录像（`~13 fps`）已通；录像麦克风音轨、30 fps 提速、夜景与人像模式未完成。
+- **功耗与热管理待进一步打磨**：已启用 CPU DVFS、6 核 PSCI C4 休眠、GPU IFPC 与 Wi-Fi STA PS，但仍缺面板自动熄屏（`hw.backlight.power`）与长时整机热调优。
+- **相机仍有待完善项**：主摄 JPEG（~111 ms）、`AK7314` 对焦、三摄实时切换与弧形变焦、`PM8350C` 手电筒与后摄拍照闪光灯、1080p H.264 `.MOV` 录像（含 `mic=4` 实时音轨）均已实测通过；OpenH264 30 fps 提速、HEVC 编码提速、前摄 Retina 白闪视觉复核、夜景与人像模式待补。
 - **文档与代码约定**：仓库入口与发行说明以中文维护，`docs/` 保留部分上游英文技术文档；遇到冲突时以当前源码、校验和与实机日志为准。
 
 ## 仓库结构
