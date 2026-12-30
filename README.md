@@ -89,7 +89,7 @@ flowchart TB
     CAMERA -->|帧流| GLUE
     GLUE -->|显示与图形服务| DISPLAY
     GLUE -->|渲染请求| GPU
-    NET -.->|尚未完整接通| MEDIA
+    NET -.->|蓝牙音频已通 / VoLTE 语音待闭环| MEDIA
 ```
 
 图中的虚线表示目标关系，不是已验收的电话或媒体链路。各层实际承担的工作如下：
@@ -100,8 +100,8 @@ flowchart TB
 | 内核核心 | Apple XNU 8796.121.2、HakiOS 补丁与新增内核文件 | `xnu/`、内核源码与 `hakios-kernel` | 内核可启动不等于用户态、电话栈或全部驱动均可用 |
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
-| 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c` | 主摄默认 JPEG 秒拍（~111 ms）与 AK7314 对焦已通；手电筒 `AVFlashlight` 全链路（100%/25%/关）已通；三摄 `0.5×/1×/2×` 实时切换、原厂弧形 `0.5×–10×` 变焦转盘（直接横滑/双指捏合/滞回切镜头）、前摄自动隐藏、`ExposureBias` 曝光补偿、动态焦距/光圈/像元元数据与超广/长焦实拍 JPEG（`1.39 MB` / 编码 `103 ms`）已通；后摄独立拍照闪光灯（`t46` 预闪 `400/1000` → 主闪 `1000/1000` → 即灭 `0`）与录像内嵌 `mic=4` 实时音轨（`t40`/`t41`）已实测通过，前摄 Retina 白闪视觉复核待补，原厂 `Camera.app` 1080p H.264（`'avc1'`）`.MOV` 录像已打通（OpenH264 v2.5.0 可选链接 `userland/src/vt_h264_encoder.c`，无麦克风时替换 `BWAudioSourceNode` 异常 41 MB 静音缓冲为 `940` 采样干净静音，实测 `IMG_0001.MOV` `5,703,255 B` `ftypqt  ` + 缩略图 + 全屏预览，并隐藏录像期间重新弹出的原生 `1×` 钮）；高电流硬件频闪、HEVC 提速与前摄 Retina 白闪快门帧视觉复核未完成，见[相机文档](docs/camera-mars.md) |
-| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 日常 WPA2 可用；蓝牙扫描、原厂双向配对、音箱连接与 `3 Mbps` 无卡顿 A2DP 音频播放均已打通（蓝牙通话待 VoLTE）；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–125d 12/12 吻合 `0x20`/`0x33` 竞态（`MCFG` 恒在 `+10,158 ms`，`0x33` 恒在其后 `+890 ms`），且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
+| 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c`、`vt_h264_encoder.c` | 主摄默认 JPEG 秒拍（~111 ms）与 `AK7314` 自动对焦、三摄 `0.5×/1×/2×` 实时切换与原厂弧形变焦转盘、1080p H.264 `.MOV` 录像（含 `mic=4` 实时音轨与封面/缩略图）、`PM8350C` 手电筒与后摄拍照闪光灯均已实测通过；OpenH264 30 fps / HEVC 提速、前摄 Retina 白闪视觉复核与高电流硬件频闪待补，详见[相机文档](docs/camera-mars.md) |
+| 网络与电话 | Wi‑Fi（`wifi/lx`）、蓝牙（H4BC + 3 Mbps UART + `BTAudioHALPlugin`）、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` | `drivers/wifi/`、`drivers/bluetooth/`、`drivers/modem/`、`userland/src/pdp_netd.m` | 日常 WPA2 Wi-Fi、蓝牙全链路（扫描/双向 6 位 SSP 配对/音箱/3 Mbps A2DP 音乐）、4G/LTE 原生识别与 27 MB+ 数据上网均已打通；`IMSA` 已推进至 `REGISTERING` 但尚未 `REGISTERED`，个人热点/WPA3/AWDL、VoLTE 通话与音路（`vsid=0x11C05000`）、蓝牙通话与短信业务未闭环，详见[蜂窝文档](docs/cellular-mars.md)与[更新日志](CHANGELOG.md) |
 | 电源、温度与音频 | 调频、PSCI C4 休眠、电池/温度遥测、双 CS35L41、麦克风、AW8697 振动与蓝牙 A2DP | `drivers/power/`、`drivers/audio/`、`drivers/haptic/`、`drivers/bluetooth/` | 双扬声器播放、`mic=4` 连续录音与录像音轨、`3 Mbps` 蓝牙 A2DP 音乐播放、`AW8697` 系统触感、CPU DVFS + 6 核 PSCI C4 休眠与 GPU IFPC 均已实测通过；VoLTE 通话上下行音路、自动熄屏（`hw.backlight.power`）与长时整机热调优仍未完成 |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
