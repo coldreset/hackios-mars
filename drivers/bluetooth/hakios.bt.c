@@ -818,6 +818,9 @@ static kern_ctl_ref bt_native_control;
 static uint32_t bt_native_unit;
 static bool bt_native_enabled, bt_native_online, bt_native_closed, bt_native_fault, bt_native_identity_ok;
 static bool bt_h4bc_enabled;
+static uint32_t bt_baud_requested;
+static uint32_t bt_active_baud = 115200;
+static uint8_t bt_active_baud_code;
 static bool bt_native_recovering;
 static volatile bool bt_native_stop_requested;
 static uint8_t bt_native_queue[BT_NATIVE_QUEUE_SIZE];
@@ -952,6 +955,7 @@ bt_hci_configure(bool start_rx, unsigned steps)
 			return false;
 		}
 	}
+	wr(se + SE_RFR_CTRL, 0);
 	if (start_rx) {
 		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
 		wait_ms(100);
@@ -991,7 +995,7 @@ bt_hci_send(struct bt_hci_state *state, const uint8_t *bytes, unsigned length)
 			used++;
 		}
 		if (sent < length) {
-			wait_us(10);
+			wait_us(bt_active_baud >= 2000000 ? 5 : 10);
 		}
 	}
 	bool complete = sent == length && uart_wait(se, SE_M_IRQ_STATUS, M_CMD_DONE_EN, M_CMD_DONE_EN, 2000);
@@ -1003,28 +1007,34 @@ bt_hci_send(struct bt_hci_state *state, const uint8_t *bytes, unsigned length)
 static bool
 bt_hci_poll_rx(struct bt_hci_state *state)
 {
-	uint32_t status = rd(se + SE_RX_FIFO_STATUS);
-	unsigned words = status & FIFO_WORDS_MSK;
+	for (unsigned round = 0; round < 16; round++) {
+		uint32_t status = rd(se + SE_RX_FIFO_STATUS);
+		unsigned words = status & FIFO_WORDS_MSK;
 
-	if (words > 64) {
-		return false;
-	}
-	for (unsigned i = 0; i < words; i++) {
-		uint8_t byte = (uint8_t)rd(se + SE_RX_FIFO(0));
-
-		state->bytes++;
-		if (hakios_bt_parse(&state->parser, &byte, 1, bt_hci_event, bt_hci_ibs, state) != HAKIOS_BT_PARSE_OK) {
-			say("bt: hci: RX byte %#x rejected at parser offset %zu error %u\n",
-			    byte, state->parser.used, state->parser.error);
+		if (words == 0 && (status & RX_LAST) == 0) {
+			break;
+		}
+		if (words > 64) {
 			return false;
 		}
-	}
-	wr(se + SE_S_IRQ_CLEAR, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
-	if ((status & RX_LAST) != 0) {
-		if (!bt_hci_stop_sequencer(true)) {
-			return false;
+		for (unsigned i = 0; i < words; i++) {
+			uint8_t byte = (uint8_t)rd(se + SE_RX_FIFO(0));
+
+			state->bytes++;
+			if (hakios_bt_parse(&state->parser, &byte, 1, bt_hci_event, bt_hci_ibs, state) != HAKIOS_BT_PARSE_OK) {
+				say("bt: hci: RX byte %#x rejected at parser offset %zu error %u\n",
+				    byte, state->parser.used, state->parser.error);
+				return false;
+			}
 		}
-		wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		wr(se + SE_S_IRQ_CLEAR, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+		if ((status & RX_LAST) != 0) {
+			if (!bt_hci_stop_sequencer(true)) {
+				return false;
+			}
+			wr(se + SE_RFR_CTRL, 0);
+			wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+		}
 	}
 	return state->parser.error == HAKIOS_BT_PARSE_OK;
 }
@@ -1143,6 +1153,110 @@ bt_hci_image(const char *name, uint64_t *size)
 }
 
 static bool
+bt_baud_params(unsigned baud, unsigned *m, unsigned *n, unsigned *serial_clock, uint8_t *qca_code)
+{
+	switch (baud) {
+	case 115200:
+		*m = 384; *n = 15625; *serial_clock = 7372800; *qca_code = 0x00; return true;
+	case 921600:
+		*m = 1536; *n = 15625; *serial_clock = 29491200; *qca_code = 0x0a; return true;
+	case 3000000:
+		*m = 4; *n = 25; *serial_clock = 48000000; *qca_code = 0x0e; return true;
+	case 3200000:
+		*m = 64; *n = 375; *serial_clock = 51200000; *qca_code = 0x11; return true;
+	default:
+		return false;
+	}
+}
+
+static void
+uart_clock_set_mn(unsigned m, unsigned n, unsigned serial_clock, unsigned baud)
+{
+	uint32_t command = rd(gcc_regs + GCC_WRAP2_S4_RCGR);
+
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR, command & ~1u);
+	delay(10);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 8, m);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 0xc, (~(n - m)) & 0xffffu);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 0x10, (~n) & 0xffffu);
+	delay(10);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR + 4,
+	    (command & ~0x371fu) | ((bt_src & 7u) << 8) | (2u << 12) | 1u);
+	wr(gcc_regs + GCC_WRAP2_S4_RCGR, rd(gcc_regs + GCC_WRAP2_S4_RCGR) | 1u);
+	if (!uart_wait(gcc_regs, GCC_WRAP2_S4_RCGR, 1u, 0u, 100)) {
+		say("bt: uart: baud %u serial clock divider did not commit\n", baud);
+	}
+	uart_divisor(serial_clock, baud);
+}
+
+static void
+bt_hci_drain_rx_fifo(void)
+{
+	for (unsigned i = 0; i < 64; i++) {
+		if ((rd(se + SE_RX_FIFO_STATUS) & FIFO_WORDS_MSK) == 0) {
+			break;
+		}
+		(void)rd(se + SE_RX_FIFO(0));
+	}
+}
+
+static bool
+bt_hci_switch_baud(struct bt_hci_state *state, unsigned target_baud)
+{
+	static const uint8_t version_command[] = { 1, 0, 0xfc, 1, 0x19 };
+	unsigned m = 0, n = 0, serial_clock = 0;
+	uint8_t qca_code = 0;
+	uint8_t baud_cmd[5] = { 1, 0x48, 0xfc, 1, 0 };
+
+	if (!bt_baud_params(target_baud, &m, &n, &serial_clock, &qca_code)) {
+		say("bt: hci: unsupported bt_baud=%u; staying at 115200\n", target_baud);
+		return false;
+	}
+	baud_cmd[4] = qca_code;
+	if (!bt_hci_send(state, baud_cmd, sizeof(baud_cmd))) {
+		say("bt: hci: EDL_SET_BAUDRATE(%u) send failed; staying at 115200\n", target_baud);
+		return false;
+	}
+	wait_ms(50);
+	(void)bt_hci_stop_sequencer(true);
+	bt_hci_drain_rx_fifo();
+	uart_clock_set_mn(m, n, serial_clock, target_baud);
+	wr(se + SE_M_IRQ_CLEAR, rd(se + SE_M_IRQ_STATUS) & (M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN));
+	wr(se + SE_S_IRQ_CLEAR, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+	bt_hci_drain_rx_fifo();
+	wr(se + SE_RFR_CTRL, 0);
+	wr(se + SE_S_CMD0, UART_START_READ_OPCODE);
+	wait_ms(20);
+	bt_hci_drain_rx_fifo();
+	wr(se + SE_S_IRQ_CLEAR, S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN);
+	hakios_bt_parser_init(&state->parser, HAKIOS_BT_FROM_CONTROLLER, 1);
+	state->version = false;
+	if (bt_hci_command(state, version_command, sizeof(version_command), 0x19) && state->version) {
+		bt_active_baud = target_baud;
+		bt_active_baud_code = qca_code;
+		say("bt: hci: UART switched to %u baud (code=%#x clk=%u Hz)\n",
+		    target_baud, qca_code, serial_clock);
+		return true;
+	}
+	say("bt: hci: UART %u baud verify failed (err=%u); resetting controller to 115200\n",
+	    target_baud, state->parser.error);
+	wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) & ~2u);
+	wait_ms(50);
+	wr(GPIO_IO(BT_EN), rd(GPIO_IO(BT_EN)) | 2u);
+	wait_ms(200);
+	(void)bt_hci_stop_sequencer(true);
+	wr(se + SE_RFR_CTRL, 0);
+	uart_clock_set_mn(384, 15625, 7372800, 115200);
+	(void)bt_hci_setup();
+	hakios_bt_parser_init(&state->parser, HAKIOS_BT_FROM_CONTROLLER, 1);
+	state->version = false;
+	bt_active_baud = 115200;
+	bt_active_baud_code = 0;
+	(void)bt_hci_command(state, version_command, sizeof(version_command), 0x19);
+	return false;
+}
+
+static bool
 bt_hci_load_firmware(struct bt_hci_state *state)
 {
 	static const uint8_t board_command[] = { 1, 0, 0xfc, 1, 0x23 };
@@ -1163,6 +1277,11 @@ bt_hci_load_firmware(struct bt_hci_state *state)
 		say("bt: hci: unsupported controller product %#x ROM %#x SoC %#x\n",
 		    state->actual.product, state->actual.rom, state->actual.soc);
 		return false;
+	}
+	bt_active_baud = 115200;
+	bt_active_baud_code = 0;
+	if (bt_baud_requested != 0 && bt_baud_requested != 115200) {
+		(void)bt_hci_switch_baud(state, bt_baud_requested);
 	}
 	snprintf(name, sizeof(name), family == 10 ? "hpbtfw10.tlv" : "hpbtfw21.tlv");
 	data = bt_hci_image(name, &length);
@@ -1209,14 +1328,14 @@ bt_hci_load_firmware(struct bt_hci_state *state)
 		const uint8_t *address = bt_hci_image("bt-address", &address_size);
 
 		if (address == NULL || address_size != 6 || !hakios_bt_address_valid(address) ||
-		    !hakios_bt_nvm_prepare(bt_nvm, (size_t)length, address)) {
+		    !hakios_bt_nvm_prepare_baud(bt_nvm, (size_t)length, address, bt_active_baud_code)) {
 			say("bt: hci: a valid per-device bt-address is required before NVM download\n");
 			return false;
 		}
 		memcpy(nvm_address, address, 6);
 	}
 	memcpy(state->expected_address, nvm_address, sizeof(nvm_address));
-	say("bt: hci: loading NVM %s bytes=%u; UART stays awake at 115200\n", name, (unsigned)length);
+	say("bt: hci: loading NVM %s bytes=%u; UART stays awake at %u\n", name, (unsigned)length, bt_active_baud);
 	if (!bt_hci_download(state, bt_nvm, (size_t)length, 0) ||
 	    !bt_hci_command(state, logging_command, sizeof(logging_command), -1) ||
 	    !bt_hci_command(state, reset_command, sizeof(reset_command), -1)) {
@@ -1586,12 +1705,15 @@ bt_native_run(void)
 		bt_native_stop_requested = false;
 		lck_mtx_unlock(&bt_native_lock);
 		while (!bt_native_stop_requested) {
-			(void)hakios_bt_h4bc_step(bt_h4bc_tx);
+			int tx_did = hakios_bt_h4bc_step(bt_h4bc_tx);
+			unsigned rx_before = hci.bytes;
 			if (!bt_hci_poll_rx(&hci)) {
 				ok = false;
 				break;
 			}
-			wait_us(500);
+			if (tx_did == 0 && hci.bytes == rx_before) {
+				delay_for_interval(bt_active_baud > 115200 ? 500 : 1000, NSEC_PER_USEC);
+			}
 		}
 		lck_mtx_lock(&bt_native_lock);
 		bt_native_online = false;
@@ -1714,8 +1836,9 @@ hakios_bt_stop(void)
 	online = bt_native_online;
 	unit = bt_native_unit;
 	lck_mtx_unlock(&bt_native_lock);
-	say("bt: native: stop hook online=%u unit=%u identity=%u test_result=%d\n",
-	    online, unit, bt_native_identity_ok, bt_native_test_result);
+	say("bt: native: stop hook online=%u unit=%u identity=%u test_result=%d baud=%u req=%u fw=%u rx_err=%u\n",
+	    online, unit, bt_native_identity_ok, bt_native_test_result,
+	    bt_active_baud, bt_baud_requested, hci.firmware ? 1u : 0u, hci.parser.error);
 	if (bt_h4bc_enabled) {
 		hakios_bt_h4bc_stop();
 	}
@@ -3864,6 +3987,9 @@ bt_init(void)
 	}
 	if (PE_parse_boot_argn("bt_src", &value, sizeof(value)) && value != 0) {
 		bt_src = value;
+	}
+	if (PE_parse_boot_argn("bt_baud", &value, sizeof(value)) && value != 0) {
+		bt_baud_requested = value;
 	}
 	if (PE_parse_boot_argn("bt_again", &value, sizeof(value)) && value <= 3600) {
 		again_seconds = value;

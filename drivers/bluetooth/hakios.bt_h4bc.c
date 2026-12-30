@@ -94,7 +94,7 @@ static LCK_MTX_DECLARE(bt_h4bc_lock, &bt_h4bc_lck_grp);
 static uint8_t tx_bytes[16384], rx_bytes[32768];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
-static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
+static uint32_t tx_dropped, rx_dropped, answered_here, sent, received, acl_tx, acl_rx;
 static uint32_t bt_h4bc_control_id;
 
 SYSCTL_UINT(_kern_hakios, OID_AUTO, bt_h4bc_control_id, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -122,8 +122,8 @@ static void
 bt_status_format(void)
 {
 	int off = snprintf(bt_status_str, sizeof(bt_status_str),
-	    "tx=%u rx=%u local=%u td=%u rd=%u open=%u pair=[",
-	    sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? 1u : 0u);
+	    "tx=%u rx=%u acl=%u/%u local=%u td=%u rd=%u open=%u pair=[",
+	    sent, received, acl_tx, acl_rx, answered_here, tx_dropped, rx_dropped, channel_open ? 1u : 0u);
 	uint32_t n = bt_pair_idx < BT_PAIR_RING ? bt_pair_idx : BT_PAIR_RING;
 	uint32_t start = bt_pair_idx > BT_PAIR_RING ? bt_pair_idx - BT_PAIR_RING : 0;
 	for (uint32_t i = 0; i < n && off < (int)sizeof(bt_status_str) - 32; i++) {
@@ -844,7 +844,7 @@ hakios_bt_h4bc_start(const char *name, const uint8_t address[6])
 	bzero(&adv, sizeof(adv));
 	adv_command_len = adv_held_length = 0;
 	adv_command_pending = false;
-	sent = received = answered_here = tx_dropped = rx_dropped = translations = 0;
+	sent = received = acl_tx = acl_rx = answered_here = tx_dropped = rx_dropped = translations = 0;
 	bt_pair_idx = bt_pair_logged = 0;
 	bt_pair_last_at = 0;
 	bzero(bt_pair_ring, sizeof(bt_pair_ring));
@@ -886,6 +886,7 @@ hakios_bt_h4bc_rx(const uint8_t *packet, size_t size)
 	memcpy(rx_scratch, packet, size);
 	len = (unsigned)size;
 	received++;
+	if (rx_scratch[0] == BT_H4_ACL) acl_rx++;
 	trace_packet('<', rx_scratch, len);
 	bt_note_event('<', rx_scratch, len);
 	for (unsigned slot = 0; slot < PENDING; slot++) {
@@ -959,8 +960,10 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 				adv_held_length = 0;
 			}
 		}
+		return 1;
 	}
-	for (;;) {
+	/* Process one packet per call so the caller interleaves RX polling between TX bursts. */
+	{
 		unsigned have;
 		uint8_t first;
 		int n, length;
@@ -976,9 +979,10 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 		lck_mtx_unlock(&bt_h4bc_lock);
 		if (n < 0) {
 			h4bc_say("dropped %u host bytes starting with %#x\n", have, first);
+			return 1;
 		}
-		if (n <= 0) {
-			break;
+		if (n == 0) {
+			return 0;
 		}
 		trace_packet('>', to_controller, (unsigned)n);
 		bt_note_event('>', to_controller, (unsigned)n);
@@ -1006,7 +1010,7 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 				} else {
 					pending[slot].sent = 0;
 				}
-				continue;
+				return 1;
 			}
 		}
 		if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
@@ -1015,6 +1019,7 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 			deliver(answer, (unsigned)length);
 		} else if (send_fn(to_controller, (unsigned)n) == 0) {
 			sent++;
+			if (to_controller[0] == BT_H4_ACL) acl_tx++;
 			if (quirks & BT_Q_ADV_ADDRESS) {
 				bt_adv_sent(&adv, to_controller, (unsigned)n);
 			}
@@ -1023,6 +1028,6 @@ hakios_bt_h4bc_step(int (*send_fn)(const uint8_t *packet, size_t size))
 			tx_dropped += (unsigned)n;
 			lck_mtx_unlock(&bt_h4bc_lock);
 		}
+		return 1;
 	}
-	return 0;
 }

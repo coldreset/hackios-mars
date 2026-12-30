@@ -166,7 +166,7 @@ hakios_bt_address_valid(const uint8_t address[6])
 }
 
 static inline int
-hakios_bt_nvm_prepare(uint8_t *data, size_t size, const uint8_t address[6])
+hakios_bt_nvm_prepare_baud(uint8_t *data, size_t size, const uint8_t address[6], uint8_t baud_code)
 {
 	if (address == NULL || !hakios_bt_address_valid(address) || !hakios_bt_nvm_validate(data, size)) {
 		return 0;
@@ -176,7 +176,7 @@ hakios_bt_nvm_prepare(uint8_t *data, size_t size, const uint8_t address[6])
 			size_t child = (size_t)(hakios_bt_le32(data + offset) >> 8) + 4;
 
 			if (data[offset] == 2) {
-				return hakios_bt_nvm_prepare(data + offset, child, address);
+				return hakios_bt_nvm_prepare_baud(data + offset, child, address, baud_code);
 			}
 			offset += child;
 		}
@@ -192,7 +192,7 @@ hakios_bt_nvm_prepare(uint8_t *data, size_t size, const uint8_t address[6])
 		}
 		if (tag == 17) {
 			value[0] &= ~0x80u;
-			value[1] = 0;
+			value[1] = baud_code;
 		}
 		if (tag == 27) {
 			value[0] &= ~1u;
@@ -200,6 +200,12 @@ hakios_bt_nvm_prepare(uint8_t *data, size_t size, const uint8_t address[6])
 		offset += 12 + length;
 	}
 	return 1;
+}
+
+static inline int
+hakios_bt_nvm_prepare(uint8_t *data, size_t size, const uint8_t address[6])
+{
+	return hakios_bt_nvm_prepare_baud(data, size, address, 0);
 }
 
 #endif

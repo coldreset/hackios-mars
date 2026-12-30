@@ -1923,6 +1923,14 @@ main(int argc, char **argv, char **envp)
 	mount_writable();
 	restore_var();
 	mount_carrier_bundles();
+	{
+		struct stat hal_st;
+
+		if (stat(in_image("/hal"), &hal_st) == 0) {
+			check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
+			    "audio HAL plug-ins from /redwood/hal");
+		}
+	}
 	test_files();
 	test_writable();
 	test_memory();

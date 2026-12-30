@@ -8,13 +8,13 @@
 
 <p align="center">
   在小米 11 Pro 上运行 XNU 与 Darwin / iOS 16.5 用户态的研究向移植<br>
-  当前预览标签：<b>v0.11-mars-preview</b><br>
+  当前预览标签：<b>v0.12-mars-preview</b><br>
   由 <a href="https://github.com/coldreset">coldreset</a> 维护 · 基于 <a href="https://github.com/oosexgang/hakios-xnu-kernel">HakiOS 上游</a>
 </p>
 
 > **预览状态与边界**
 >
-> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.11 已支持 4G/LTE 原生识别、蜂窝上网（27 MB+）、`QMI_IMS_DCM 770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA REGISTERING` 状态迁移、`PM8350C` 手电筒与 JPEG 秒拍；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
+> 这是研究性的预览版，不是日常可用的手机系统。这里只描述已进入公开源码、且有对应证据的功能或试验进展；尚未形成可用功能的开发内容不作为产品功能交付。完整系统需要你使用自己持有的兼容设备、固件和 Darwin 文件自行准备。v0.12 在此前 4G/LTE 蜂窝数据、三摄+对焦+1080p H.264 录像+闪光灯/手电筒、线性马达震动与日常 WPA2 Wi-Fi 的基础上，完整打通蓝牙全链路（扫描、本机名、原厂双向 6 位 SSP 配对、音箱连接、控制中心路由与 `3 Mbps` 无卡顿 A2DP 音乐播放）；仓库与发行附件不分发 Apple 系统文件、IPSW、App Store 内容、厂商固件或密钥。
 >
 > 本项目与 Apple、小米、高通没有关联，也不提供绕过激活、DRM 或设备锁的工具。
 
@@ -22,26 +22,34 @@
 
 | 模块 | 状态 | 说明 |
 |---|---|---|
-| 启动与显示 | ✅ 已启动 | 内核与 Darwin 桌面可正常启动显示 |
-| 图形（GPU） | 🟡 部分可用 | Adreno 660 与 Mesa/GLES 可绘制，已启用 IFPC 帧间断电（`adreno_ifpc=1`），长时稳定性待验 |
-| 触摸 | 🟡 部分可用 | ST FTM5 点按与拖动可用，多任务手势待打磨 |
-| CPU | 🟡 调频 + PSCI C4 已通 | 调频可用，`psci_idle=1` 实测 `cpu1..6`（`phys=0x600..0x100`）`684,664` 次（`t27`）/`567,309` 次（`t45`）`0x40000004` 断电休眠（`err=0 last=0`）；`phys=0x000` 在 `bootcpu=7` 下由 `xnuloader` 刻意保留给 loader（USB/日志），非枚举缺陷；整机热调度待补 |
-| 电池与温度 | 🟡 已接系统电量 | ADSP `HakiosBattery` 已上报电量/充电/温度至状态栏；已启用 GPU IFPC、Wi-Fi STA PS 与 PSCI C4 休眠，自动熄屏（`hw.backlight.power`）待补 |
-| Wi-Fi | 🟡 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS 连接、`72` 条统计、`base rtt 11 ms`、零错误零 SMMU 报错（`t45` 60 s 周期 3 轮平稳：`6,231/8,192` 槽位、`tx_defer=0`、`short_events=0`、`retried=0`；大流量压测待补）；缺 WPA3/AWDL/热点 |
-| 蓝牙 | 🟡 双向配对与音箱连接已通 | `bt_h4bc=1` 下扫描、本机名（`“HakiOS Mars”`）、反向配对与正向配对均已打通：`t63`/`t64` 定位到缺 `com.apple.mediaremoted` 导致 `BTAvrcp` 崩溃及配对前抢先触发 `BluetoothErrorKey=158` 弹窗挡住原厂配对框；`t65` 在 `LaunchDaemons` 补齐 `com.apple.mediaremoted`、`com.apple.BTServer.{avrcp,le,map,pbap}` 与 `com.apple.bluetoothuiservice` 后，`BTAvrcp`/`Music`/`MobileTimer` 零崩溃，**iOS 主动发起手机配对正常弹出原厂 6 位配对码并配对成功**（零自动跳过），**蓝牙音箱也完成 Just Works 配对、密钥生成（`<0x18:4`）与链路加密（`<0x8:0`）且零错误弹窗**（`tx=343 rx=658 td=0 rd=0`）；蓝牙 A2DP 音频路由与 UART 提速（当前 `115200`）待接通 |
-| 音频 | 🟡 播放、录音与录像音轨已通 | 扬声器、语音备忘录与 `mic=4` 连续录音已通；已修复 `mic_dev_open`/`mic_dev_close` 原子无锁死锁（`t40` `IMG_0001.MOV` 录制期间 `35.92 s` 实时 `mic=4` 音轨 `peak 5567`、`0` 短读），通话音频未完成 |
+| 启动与显示 | ✅ 已启动 | 内核与 Darwin 120Hz 桌面可正常启动显示 |
+| 自动熄屏（背光电源） | ⚪ 未完成 | `hw.backlight.power` 面板背光/DSI 熄屏电源驱动待补 |
+| 图形（GPU） | ✅ 硬件加速可用 | Adreno 660 与 Mesa/GLES 正常渲染，已启用 IFPC 帧间断电（`adreno_ifpc=1`） |
+| 触摸 | ✅ 点按与滑动可用 | ST FTM5 多点触控、滑动、控制中心与捏合变焦可用；边缘多任务手势待打磨 |
+| CPU 调频与休眠 | ✅ 调频 + PSCI C4 已通 | DVFS 调频可用，`psci_idle=1` 实测 `cpu1..6`（`phys=0x600..0x100`）`684,664` 次（`t27`）/`567,309` 次（`t45`）`0x40000004` 断电休眠（`err=0 last=0`）；`phys=0x000` 由 `xnuloader` 保留给 loader（USB/日志） |
+| 电池（电量与充电） | ✅ 已接系统状态栏 | ADSP `HakiosBattery` 正常上报电量百分比与充电状态至 iOS 状态栏 |
+| 温度（遥测与温控） | ✅ 遥测与限频已通 | 温度传感器读数与 `thermal_stop=95` / CPU 温控限频可用 |
+| Wi-Fi（WPA2 上网） | ✅ 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS、`base rtt 11 ms`、零错误零 SMMU 报错（`t45` 60 s 周期 3 轮平稳：`6,231/8,192` 槽位、`tx_defer=0`、`retried=0`；大流量长压测待补） |
+| 个人热点 / WPA3 / AWDL | ⚪ 未完成 | 个人热点、WPA3 加密与隔空投送（AWDL）尚未实现 |
+| 蓝牙（扫描、配对与音乐） | ✅ 3 Mbps A2DP 全通 | `bt_h4bc=1 bt_baud=3000000` 下扫描、本机名（`“HakiOS Mars”`）、原厂双向 6 位 SSP 配对、蓝牙音箱加密连接（`t65`）、控制中心自动路由（原厂 `BTAudioHALPlugin.driver`，`t68`）与 `3 Mbps` 无卡顿 A2DP 播放均已实测通过（`t72`：`6,907` 个 A2DP ACL 包、`43.3 pkt/s`、`td=0 rd=0 rx_err=0`） |
+| 蓝牙通话（HFP/SCO） | ⚪ 未完成 | 依赖 VoLTE 通话音路（`vsid=0x11C05000`）打通后再接入 |
+| 扬声器播放 | ✅ 立体声可用 | 双 `CS35L41` 功放与 `HakiosAudio.driver` 正常播放铃声与媒体音频 |
+| 麦克风录音 | ✅ 连续录音已通 | `mic=4` 连续录音、语音备忘录与相机录像音轨（`/dev/hakios-mic-tap`，`t40` `35.92 s` `0` 短读）已通 |
 | 蜂窝数据（4G/LTE） | ✅ RAM 已通 | `pdp_netd` 实测 27 MB+ 流量，已补齐 `State://`/`ServiceOrder` 与自动清理 |
-| 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格/NITZ |
-| VoLTE / IMS | 🟡 `0x20`/`0x23` 均 `REGISTERING` | `IMSA 0x20` 已从 `12=0`（带错误 TLV）变为 `12=1`（清错）；未到 `REGISTERED` |
-| 通话与短信 | 🟡 只读已通 | `WMS 0x31`（GW `NV`/`UIM`）、`0x34` 与 `VOICE 0x41` 均回 `error=0`，业务未接通 |
-| 相机（主摄） | ✅ JPEG 可用 | `4032×3024` JPEG 编码约 111 ms，对焦正常 |
-| 相机（副摄） | ✅ 三摄 + 弧形变焦已通 | 弧形转盘、超广/2.2× 长焦实拍 JPEG（`1.39/1.95 MB`）与前摄自动隐藏均已实测；后摄独立拍照闪光灯 `t46` 实测通过（预闪 `400/1000` `331 ms` → 主闪 `1000/1000` `502 ms` → 即灭 `0`）；前摄 Retina 白闪视觉复核待补 |
-| 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | 修复 `hakios.mic.c` 死锁后，`t40` 在 `mic=4`+`haptic=5`+`psci_idle=1` 下实测 `IMG_0001.MOV`（`6.21 MB` `ftypqt  `）+ 封面 JPEG + 缩略图（`total=4`）及 `00:00:08` 计时预览（已同步 `AK7314` 对焦驱动修复 `t23`–`t40` 增量构建树漂移导致的 `1×` 失焦；`t41` 扫焦 11 步停在 `336`，`IMG_0001.MOV` `4.45 MB`；录像期按原厂保留 `0.5 | 1× | 2` 变焦条） |
-| 手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关验证通过 |
-| 存储 | 🟡 部分可用 | 支持 RAM 启动与数据卷测试，刷机需谨慎 |
-| 按键与振动 | ✅ 按键与 AW8697 系统触感已通 | 电源/音量键、关机修复与 `haptic=5` 系统 `Actuator` 联动（45 ms 冷却、长按循环波形 11、线性增益 `0x50..0x80`；`t40` 实测 `ready taps=3 loops=5 cool=5 last_peak=900`，见 [振动文档](docs/haptic-mars.md)）已通 |
-| 传感器 / GPS / NFC | ⚪ 未完成 | 已完成只读硬件核查（见 [传感/定位/NFC 文档](docs/sensors-gps-nfc-mars.md)）：`pil_slpi_region@89a00000` 与 ADSP 无重叠、NFC 为 `/dev/nq-nci`、GNSS 走 MPSS `gnss` 通道 14；驱动未实现 |
-| 应用兼容 | ⚪ 受限 | App Store 受 FairPlay 限制，仅限未加密 IPA 调试 |
+| 蜂窝识别与信号 | ✅ RAM 已通 | `CommCenter` 原生识别 4G/`460-11`/4 格信号与 NITZ 时间 |
+| VoLTE / IMS 注册 | 🟡 `REGISTERING` | `IMSA 0x20`/`0x23` 均已进入 `REGISTERING`（清错）；尚未到达 `REGISTERED` |
+| 语音通话 | 🟡 只读已通 | `VOICE 0x41` 只读通道 `error=0`，呼入/呼出业务与通话音路（`vsid=0x11C05000`）未闭环 |
+| 短信（SMS） | 🟡 只读已通 | `WMS 0x31`（GW `NV`/`UIM`）与 `0x34` 只读计数 `error=0`，收发业务未闭环 |
+| 相机（主摄拍照） | ✅ JPEG 可用 | `4032×3024` JPEG 编码约 111 ms，`AK7314` 自动对焦已通 |
+| 相机（三摄与变焦） | ✅ 三摄 + 弧形变焦已通 | `0.5×/1×/2×` 实时切换、原厂弧形变焦转盘、前摄自动隐藏、曝光补偿与超广/长焦实拍 JPEG（`1.39/1.95 MB`）已通 |
+| 相机（录像） | ✅ 1080p H.264 `.MOV` 已通 | `Camera.app` 1080p H.264 `.MOV` 录像（`IMG_0001.MOV`）+ 实时 `mic=4` 音轨 + 封面/缩略图已通（`t40`/`t41`，OpenH264 30fps / HEVC 提速待优化） |
+| 闪光灯与手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关与后摄拍照预闪/主闪（`t46`）均实测通过（前摄 Retina 白闪视觉复核待补） |
+| 存储（启动与数据卷） | 🟡 RAM / 只读可用 | 支持纯 RAM 启动与只读/数据卷测试；可写系统盘与刷机流程仍需谨慎 |
+| 按键与振动 | ✅ 系统触感已通 | 电源/音量键、关机修复与 `AW8697` `haptic=5` 系统 `Actuator` 联动已通（`t40` 实测，见 [振动文档](docs/haptic-mars.md)） |
+| 传感器（SLPI） | ⚪ 未完成 | 只读核查确认 `pil_slpi_region@89a00000` 与 ADSP 无重叠，驱动未实现（见 [传感/定位/NFC 文档](docs/sensors-gps-nfc-mars.md)） |
+| GPS（定位） | ⚪ 未完成 | 只读核查确认 GNSS 走 MPSS `gnss` 通道 14，驱动未实现 |
+| NFC | ⚪ 未完成 | 只读核查确认设备节点 `/dev/nq-nci`，驱动未实现 |
+| 应用兼容（App Store） | ⚪ 受限 | 受 FairPlay 限制，仅限未加密 IPA 调试 |
 
 > 仅在电信 `46011` 单卡完成蜂窝实测，其余国内运营商保留官方配置包。详细试验数据、技术参数与提交记录见 [更新日志](CHANGELOG.md)、[蜂窝文档](docs/cellular-mars.md)、[相机文档](docs/camera-mars.md) 和 [振动文档](docs/haptic-mars.md)。
 
@@ -93,7 +101,7 @@ flowchart TB
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
 | 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c` | 主摄默认 JPEG 秒拍（~111 ms）与 AK7314 对焦已通；手电筒 `AVFlashlight` 全链路（100%/25%/关）已通；三摄 `0.5×/1×/2×` 实时切换、原厂弧形 `0.5×–10×` 变焦转盘（直接横滑/双指捏合/滞回切镜头）、前摄自动隐藏、`ExposureBias` 曝光补偿、动态焦距/光圈/像元元数据与超广/长焦实拍 JPEG（`1.39 MB` / 编码 `103 ms`）已通；后摄独立拍照闪光灯（`t46` 预闪 `400/1000` → 主闪 `1000/1000` → 即灭 `0`）与录像内嵌 `mic=4` 实时音轨（`t40`/`t41`）已实测通过，前摄 Retina 白闪视觉复核待补，原厂 `Camera.app` 1080p H.264（`'avc1'`）`.MOV` 录像已打通（OpenH264 v2.5.0 可选链接 `userland/src/vt_h264_encoder.c`，无麦克风时替换 `BWAudioSourceNode` 异常 41 MB 静音缓冲为 `940` 采样干净静音，实测 `IMG_0001.MOV` `5,703,255 B` `ftypqt  ` + 缩略图 + 全屏预览，并隐藏录像期间重新弹出的原生 `1×` 钮）；高电流硬件频闪、HEVC 提速与前摄 Retina 白闪快门帧视觉复核未完成，见[相机文档](docs/camera-mars.md) |
-| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 日常 WPA2 可用；蓝牙双向配对与音箱加密连接已通（A2DP 音频路由与 UART 提速待补）；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–125d 12/12 吻合 `0x20`/`0x33` 竞态（`MCFG` 恒在 `+10,158 ms`，`0x33` 恒在其后 `+890 ms`），且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
+| 网络与电话 | Wi‑Fi、蓝牙、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` 等上层服务 | `drivers/wifi/`、`drivers/modem/`、`userland/src/pdp_netd.m` | Wi‑Fi 日常 WPA2 可用；蓝牙扫描、原厂双向配对、音箱连接与 `3 Mbps` 无卡顿 A2DP 音频播放均已打通（蓝牙通话待 VoLTE）；蜂窝已在 RAM 中打通 `4G/LTE` 原生识别、27 MB+ 数据上网、`IMS PDN`/`linklocal`（`mux=2` IPv6 + 双 P-CSCF + `MTU=1432`）、`QMI_IMS_DCM`（服务 `770`）全套 `0x23/0x34/0x2e/0x20/0x33` 握手（已回 `PDP_ID=21`）与 `WMS 0x31` 只读计数；已把原生 `mux=2`（`linklocal`）IPv6 桥接回 `PDP_ACTIVATE_IND`（`iplen=38 -> 0`），基带随后立即上报 `IMSA 0x23` **`REGISTERING`**（`11=1, 13=1, 10=-1, s12=[]`，T117–121 5/5 吻合 `0x20`/`0x33` 竞态）；Android `/proc/net/dev` 已证实 `rmnet_data1` 仅过 6/12 个包（SIP/RTP 全在基带内完成，无需 AP `IPA mux=2` 转发）；T117–125d 12/12 吻合 `0x20`/`0x33` 竞态（`MCFG` 恒在 `+10,158 ms`，`0x33` 恒在其后 `+890 ms`），且 `IMSA 0x20` 已证实从 `12=0` 升至 `12=1 REGISTERING` 并清除错误 `TLV 0x11`；已补齐 `770`/`MCFG` `t_ms` 打点以排查竞态；尚未到达 `REGISTERED`（`11=2`），`fPdpId=0`、`vsid=0x11C05000` 通话音频与短信未闭环 |
 | 电源、温度与音频 | 调频与遥测驱动、电池/充电状态、CS35L41 与声音驱动 | `drivers/power/`、`drivers/audio/` 等 | 原厂语音备忘录的真实录音、停止保存、回放及重启取回有上述实机记录；其他媒体、通话上下行、长期稳定性和听感未完成系统验收。能读数和能编译不等于热管理、充电管理或音频通路全面完成；尚无证据支持“发热已解决” |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
