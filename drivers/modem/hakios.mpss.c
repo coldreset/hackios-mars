@@ -6378,6 +6378,61 @@ extern bool hakios_ipa_data_ready(void);
 static int ims_ev_nd_ready = -1, ims_ev_nd_dl = -1, ims_ev_nd_rs = -1, ims_ev_nd_dg = -1;
 static uint8_t ims_ev_nd_addr[16];
 static volatile int ims_ev_nd_started;
+static int ims_ev_ind_sent = -1;
+
+static uint16_t ims_ev_dcm_ind_txn = 0x300;
+
+static void
+ims_ev_send_dcm_ind(const uint8_t ipv6[16])
+{
+	char addr[48];
+	uint8_t ind[96];
+	size_t at = 0, alen;
+	uint8_t val[64];
+
+	if (imsd_test_port == NULL || imsd_dcm_port_number == 0) {
+		ims_ev_ind_sent = -2;
+		return;
+	}
+	for (unsigned g = 0; g < 8 && at < sizeof(addr); g++) {
+		at += (size_t)snprintf(addr + at, sizeof(addr) - at, g ? ":%x" : "%x",
+		    ((unsigned)ipv6[2 * g] << 8) | ipv6[2 * g + 1]);
+	}
+	alen = strlen(addr);
+	if (alen > 55) {
+		ims_ev_ind_sent = -3;
+		return;
+	}
+	at = 7;
+	ind[0] = 0x04;
+	ind[1] = (uint8_t)ims_ev_dcm_ind_txn;
+	ind[2] = (uint8_t)(ims_ev_dcm_ind_txn >> 8);
+	ims_ev_dcm_ind_txn++;
+	ind[3] = 0x20;
+	ind[4] = 0x00;
+	val[0] = 0; val[1] = 0; val[2] = 0; val[3] = 0;
+	at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x02, val, 4);
+	val[0] = imsd_dcm_pdp_id;
+	if (at != 0) at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x01, val, 1);
+	val[0] = (uint8_t)imsd_dcm_cookie;
+	val[1] = (uint8_t)(imsd_dcm_cookie >> 8);
+	val[2] = (uint8_t)(imsd_dcm_cookie >> 16);
+	val[3] = (uint8_t)(imsd_dcm_cookie >> 24);
+	if (at != 0) at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x10, val, 4);
+	val[0] = 1; val[1] = 0; val[2] = 0; val[3] = 0;
+	val[4] = (uint8_t)alen;
+	memcpy(val + 5, addr, alen);
+	if (at != 0) at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x11, val, 5 + alen);
+	val[0] = 1; val[1] = 0; val[2] = 0; val[3] = 0;
+	if (at != 0) at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x12, val, 4);
+	if (at == 0) {
+		ims_ev_ind_sent = -4;
+		return;
+	}
+	ind[5] = (uint8_t)(at - 7);
+	ind[6] = (uint8_t)((at - 7) >> 8);
+	ims_ev_ind_sent = qrtr_send(imsd_test_port, imsd_dcm_node, imsd_dcm_port_number, ind, at);
+}
 
 static uint16_t
 ims_ev_nd_checksum(const uint8_t *src, const uint8_t *dst, const uint8_t *icmp, size_t n)
@@ -6455,6 +6510,7 @@ ims_ev_nd_thread(void *param, wait_result_t wr)
 	ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
 	ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
 	delay_for_interval(300, NSEC_PER_MSEC);
+	ims_ev_send_dcm_ind(ims_ev_nd_addr);
 	if (ims_ev_imsa_port != NULL && ims_ev_imsa_peer != 0) {
 		ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x20, NULL, 0);
 		ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x21, NULL, 0);
@@ -10700,8 +10756,8 @@ hakios_mpss_stop(void)
 				    ims_ev_p3_apn[0] ? ims_ev_p3_apn : "?",
 				    ims_ev_imsa_log[0] ? ims_ev_imsa_log : "none");
 				tell("mpss: ims-ev profiles: [%s]\n", ims_ev_profiles[0] ? ims_ev_profiles : "none");
-				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d\n",
-				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg);
+				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d ind=%d\n",
+				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg, ims_ev_ind_sent);
 			}
 			tell("mpss: wds-ims summary: r0=%d srad=%d b=e%x f=e%x s=e%x h=%#x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d\n",
 			    _r0, _srad, _wb, _wf, _ws, _wh, _rsn, _vt, _vc, _gs, _ip4, _ip6, _pc, _mtu);
