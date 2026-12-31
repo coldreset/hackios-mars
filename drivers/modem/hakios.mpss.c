@@ -6367,6 +6367,116 @@ ims_ev_imsa_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t in
 	}
 }
 
+
+/*
+ * IMS IPv6 ND address claim on mux 2 (ported from ios-hyper-gsi drivers/board/mpss.c):
+ * sends DAD(fe80::ID), Router Solicitation, and DAD(global) so the modem registers
+ * the address as EXTERNAL (avoiding dss_bind error 23 / SIP 408).
+ */
+extern bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
+extern bool hakios_ipa_data_ready(void);
+static int ims_ev_nd_ready = -1, ims_ev_nd_dl = -1, ims_ev_nd_rs = -1, ims_ev_nd_dg = -1;
+static uint8_t ims_ev_nd_addr[16];
+static volatile int ims_ev_nd_started;
+
+static uint16_t
+ims_ev_nd_checksum(const uint8_t *src, const uint8_t *dst, const uint8_t *icmp, size_t n)
+{
+	uint32_t sum = 0;
+	for (size_t i = 0; i < 16; i += 2) {
+		sum += (uint32_t)(src[i] << 8 | src[i + 1]) + (uint32_t)(dst[i] << 8 | dst[i + 1]);
+	}
+	sum += (uint32_t)n + 58;
+	for (size_t i = 0; i + 1 < n; i += 2) {
+		sum += (uint32_t)(icmp[i] << 8 | icmp[i + 1]);
+	}
+	if (n & 1) {
+		sum += (uint32_t)icmp[n - 1] << 8;
+	}
+	while (sum >> 16) {
+		sum = (sum & 0xffff) + (sum >> 16);
+	}
+	return (uint16_t)~sum;
+}
+
+static bool
+ims_ev_nd_send(const uint8_t *src, const uint8_t *dst, uint8_t *icmp, size_t n)
+{
+	uint8_t p[40 + 32];
+	uint16_t c;
+	if (n > 32) return false;
+	icmp[2] = icmp[3] = 0;
+	c = ims_ev_nd_checksum(src, dst, icmp, n);
+	icmp[2] = (uint8_t)(c >> 8);
+	icmp[3] = (uint8_t)c;
+	memset(p, 0, 40);
+	p[0] = 0x60;
+	p[4] = (uint8_t)(n >> 8);
+	p[5] = (uint8_t)n;
+	p[6] = 58;
+	p[7] = 255;
+	memcpy(p + 8, src, 16);
+	memcpy(p + 24, dst, 16);
+	memcpy(p + 40, icmp, n);
+	return hakios_ipa_transmit(2, p, 40 + n);
+}
+
+static bool
+ims_ev_nd_dad(const uint8_t *target)
+{
+	static const uint8_t none[16];
+	uint8_t group[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, 0, 0, 0 };
+	uint8_t icmp[24] = { 135, 0 };
+	group[13] = target[13];
+	group[14] = target[14];
+	group[15] = target[15];
+	memcpy(icmp + 8, target, 16);
+	return ims_ev_nd_send(none, group, icmp, sizeof(icmp));
+}
+
+static void
+ims_ev_nd_thread(void *param, wait_result_t wr)
+{
+	static const uint8_t routers[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+	uint8_t local[16];
+	uint8_t rs[8] = { 133, 0 };
+	(void)param; (void)wr;
+	memset(local, 0, 8);
+	local[0] = 0xfe;
+	local[1] = 0x80;
+	memcpy(local + 8, ims_ev_nd_addr + 8, 8);
+	if (!hakios_ipa_data_ready()) {
+		ims_ev_nd_ready = 0;
+		thread_terminate(current_thread());
+		return;
+	}
+	ims_ev_nd_ready = 1;
+	ims_ev_nd_dl = ims_ev_nd_dad(local) ? 1 : 0;
+	ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
+	ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
+	delay_for_interval(300, NSEC_PER_MSEC);
+	if (ims_ev_imsa_port != NULL && ims_ev_imsa_peer != 0) {
+		ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x20, NULL, 0);
+		ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x21, NULL, 0);
+	}
+	thread_terminate(current_thread());
+}
+
+static void
+ims_ev_nd_start(const uint8_t ipv6[16])
+{
+	thread_t th;
+	if (__atomic_exchange_n(&ims_ev_nd_started, 1, __ATOMIC_ACQ_REL) != 0) return;
+	memcpy(ims_ev_nd_addr, ipv6, 16);
+	/* EUI-64 identifier transform per ios-hyper-gsi */
+	ims_ev_nd_addr[8] ^= 0x02;
+	ims_ev_nd_addr[11] = 0xff;
+	ims_ev_nd_addr[12] = 0xfe;
+	if (kernel_thread_start(ims_ev_nd_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	}
+}
+
 static void
 ims_ev_wds_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len)
 {
@@ -6433,7 +6543,10 @@ ims_ev_wds_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t 
 		}
 	} else if (msg == 0x2d) {
 		ims_ev_wds_2d = err;
-		if ((v = imsd_dcm_tlv(m, len, 0x26, &vl)) != NULL && vl >= 16) ims_ev_wds_ip6 = 1;
+		if ((v = imsd_dcm_tlv(m, len, 0x26, &vl)) != NULL && vl >= 16) {
+			ims_ev_wds_ip6 = 1;
+			ims_ev_nd_start(v);
+		}
 		if ((v = imsd_dcm_tlv(m, len, 0x29, &vl)) != NULL && vl >= 4) {
 			ims_ev_wds_mtu = (int)(v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24));
 		}
@@ -6468,13 +6581,21 @@ ims_ev_wds_try_dial(void)
 	ims_ev_wds_20_inflight = true;
 	ims_ev_wds_tries++;
 	{
-		static const uint8_t s20[] = {
-		    0x19, 1, 0, 6,        /* IPv6, matching WDS_SET_IP_FAMILY=6 + profile 2 (IMS) */
-		    0x31, 1, 0, 2,        /* 3GPP profile 2: "IMS" */
-		    0x32, 1, 0, 0xff,
-		    0x35, 1, 0, 1
-		};
-		ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20, sizeof(s20));
+		if (ims_ev_wds_tries <= 2) {
+			static const uint8_t s20_p2[] = {
+			    0x19, 1, 0, 6,        /* IPv6 + profile 2 ("IMS") */
+			    0x31, 1, 0, 2,
+			    0x32, 1, 0, 0xff,
+			    0x35, 1, 0, 1
+			};
+			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20_p2, sizeof(s20_p2));
+		} else {
+			static const uint8_t s20_ll[] = {
+			    0x14, 9, 0, 'l', 'i', 'n', 'k', 'l', 'o', 'c', 'a', 'l',
+			    0x19, 1, 0, 6
+			};
+			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20_ll, sizeof(s20_ll));
+		}
 	}
 }
 
@@ -10579,6 +10700,8 @@ hakios_mpss_stop(void)
 				    ims_ev_p3_apn[0] ? ims_ev_p3_apn : "?",
 				    ims_ev_imsa_log[0] ? ims_ev_imsa_log : "none");
 				tell("mpss: ims-ev profiles: [%s]\n", ims_ev_profiles[0] ? ims_ev_profiles : "none");
+				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d\n",
+				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg);
 			}
 			tell("mpss: wds-ims summary: r0=%d srad=%d b=e%x f=e%x s=e%x h=%#x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d\n",
 			    _r0, _srad, _wb, _wf, _ws, _wh, _rsn, _vt, _vc, _gs, _ip4, _ip6, _pc, _mtu);
