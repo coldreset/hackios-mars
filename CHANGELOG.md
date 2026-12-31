@@ -1,5 +1,9 @@
 ## 2026-12-31
 
+- modem (`modem_ims_ev=1` event-driven `IMSS/IMSA/WDS` state machine & 3GPP profile scan, `t88`–`t96`, default off):
+  - Added pure event-driven, RSP-gated `IMSS (0x12)` / `IMSA (0x21)` / `WDS (0x01)` clients in `drivers/modem/hakios.mpss.c` with ring-buffer-immune shutdown summaries (`ims-ev`, `ims-ev detail`, `ims-ev profiles`).
+  - Verified on `mars` (`t88`–`t96`): `IMSS 0x8f` VoLTE enable settings accepted **5/5 (`ok=5 err=0`)**, `IMSA` live indications increased from 2 to **14** (`0x24`, `0x23:0`, `0x26`), and read-only `WDS 0x2b` scan identified the device's real 3GPP profile table: `1:ctnet:t3:e0`, **`2:IMS:t3:e0`**, `3:ctwap:t3:e0`, `4:sos:t3:e0`, `6:CTNET:t3:e0`.
+  - Replaced direct `qrtr_send()` inside `hakios_mpss_set_native_nas()` (which hung in `t93`) with lock-free atomic `ims_ev_lte_up` flag (`t94`/`t96` clean `run_rc=0`). Confirmed `profile 2 "IMS"` + `IPv4v6=7` returns `e40` (`t94`), while `profile 2 "IMS"` + `IPv6=6` (`t96`) and `APN="ims"` + `IPv6=6` (`t90`) both return `rsn=1 v=9/1` (`IPv6 prefix unavailable`) on LTE (`r0=8 srad=8`).
 - modem (`IMS_RTP 0x28`, `IMSS 0x8f`, `QMI_IMS_DCM 770` timing & shutdown summaries, `t78`–`t87`, default off):
   - Added opt-in **`modem_ims_rtp=1`** (QRTR service `0x28`) and **`modem_imsd_after_mcfg=1`** (defer `770` until `MCFG`) in `drivers/modem/hakios.mpss.c`, plus ring-buffer-immune shutdown summaries (`ims-rtp`, `ims-rtp req[]` TLV values, `imsd` sequence, `imsa`, `wds-ims`).
   - Verified on `mars` (`t80`–`t82`): the modem actively initializes two `0x28` sessions (`msg=0x20`, `tlvs=01:4,11:4,12:4`). Fixed `IND 0x20` TLV lengths (`01:4=0, 10:1=0, 11:4=req.01`, aligned with open-source `ios-hyper-gsi`), after which the modem progressed to a **third request `msg=0x21` (`txn=0x3`, `tlvs=01:1=0`)** (`t84`/`t86`, 2/2).
