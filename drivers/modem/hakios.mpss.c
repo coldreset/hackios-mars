@@ -4479,7 +4479,7 @@ static unsigned qmi_trace_count;
 /* The name service's side: our servers, told of on hello and on lookup (the one there is: rmtfs, below). */
 static struct {
 	uint32_t service, instance, port;
-} our_servers[5];
+} our_servers[6];
 static uint32_t rmtfs_requests, rmtfs_reads, rmtfs_writes, rmtfs_sectors_read, rmtfs_sectors_written, rmtfs_refused;
 static unsigned rmtfs_reads_served;
 static unsigned rmtfs_silent_after;
@@ -5980,6 +5980,16 @@ imsd_dcm_request(uint32_t node, uint32_t port, const uint8_t *message, size_t le
 	}
 }
 
+static uint32_t imsd_req_cnt;
+static uint32_t imsd_last_msg;
+static uint32_t imsd_last_txn;
+static uint32_t imsd_pdp_cnt;
+static uint64_t imsd_adv_ms;
+static uint64_t imsd_mcfg_ms;
+static char imsd_seq[224];
+static uint32_t imsd_seq_n;
+static size_t imsd_seq_at;
+
 static void
 imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
@@ -5995,6 +6005,22 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	}
 	transaction = (uint16_t)(message[1] | message[2] << 8);
 	message_id = (uint16_t)(message[3] | message[4] << 8);
+	__atomic_fetch_add(&imsd_req_cnt, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&imsd_last_msg, message_id, __ATOMIC_RELAXED);
+	__atomic_store_n(&imsd_last_txn, transaction, __ATOMIC_RELAXED);
+	{
+		uint64_t now_ms = (uint64_t)(now_us() / 1000ull);
+		uint32_t idx = __atomic_fetch_add(&imsd_seq_n, 1u, __ATOMIC_RELAXED);
+		if (idx < 8 && imsd_seq_at + 24 < sizeof(imsd_seq)) {
+			uint64_t base = imsd_adv_ms ? imsd_adv_ms : now_ms;
+			imsd_seq_at += (size_t)snprintf(imsd_seq + imsd_seq_at, sizeof(imsd_seq) - imsd_seq_at,
+			    "%s%#x:%u@%llu:m%d", idx ? "," : "", message_id, transaction,
+			    (unsigned long long)(now_ms - base), mcfg_seen ? 1 : 0);
+		}
+	}
+	if (message_id == 0x20 || message_id == 0x21) {
+		__atomic_fetch_add(&imsd_pdp_cnt, 1u, __ATOMIC_RELAXED);
+	}
 	tell("mpss: imsd: request from node %u port %u flags=%#x transaction=%#x message=%#x bytes=%zu t_ms=%llu mcfg=%d\n", node, port,
 	    message[0], transaction, message_id, length, (unsigned long long)(now_us() / 1000ull), mcfg_seen ? 1 : 0);
 	shown = length < 128 ? length : 128;
@@ -6030,6 +6056,136 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	    message_id, reply_size);
 	tell("mpss: imsd: acknowledgement of message %#x -> %d\n", message_id,
 	    qrtr_send(imsd_test_port, node, port, answer, reply_size));
+}
+
+/* Opt-in QRTR service 0x28 (IMS RTP daemon, gated by modem_ims_rtp=1, default off). */
+static struct hakios_qrtr_port *ims_rtp_port;
+static uint16_t ims_rtp_ind_txn = 0x200;
+static uint32_t ims_rtp_adv_port;
+static uint32_t ims_rtp_req_cnt;
+static uint32_t ims_rtp_rsp_cnt;
+static uint32_t ims_rtp_ind_cnt;
+static uint32_t ims_rtp_last_msg;
+static uint32_t ims_rtp_last_txn;
+static char ims_rtp_req_log[4][128];
+static uint32_t ims_rtp_req_log_n;
+
+static void
+ims_rtp_record_req(uint16_t msg_id, uint16_t txn, const uint8_t *msg, size_t length)
+{
+	uint32_t idx = __atomic_fetch_add(&ims_rtp_req_log_n, 1u, __ATOMIC_RELAXED);
+	if (idx >= 4) {
+		return;
+	}
+	size_t at = (size_t)snprintf(ims_rtp_req_log[idx], sizeof(ims_rtp_req_log[idx]),
+	    "msg=%#x txn=%#x len=%zu tlvs=", msg_id, txn, length);
+	size_t off = 7;
+	unsigned nt = 0;
+	while (off + 3 <= length && nt < 8 && at + 8 < sizeof(ims_rtp_req_log[idx])) {
+		uint8_t t = msg[off];
+		uint16_t tl = (uint16_t)(msg[off + 1] | ((uint16_t)msg[off + 2] << 8));
+		if (off + 3 + tl > length) {
+			break;
+		}
+		if (tl == 4) {
+			uint32_t v = (uint32_t)msg[off + 3] | ((uint32_t)msg[off + 4] << 8) |
+			    ((uint32_t)msg[off + 5] << 16) | ((uint32_t)msg[off + 6] << 24);
+			at += (size_t)snprintf(ims_rtp_req_log[idx] + at, sizeof(ims_rtp_req_log[idx]) - at,
+			    "%s%02x:%u=%#x", nt ? "," : "", t, (unsigned)tl, v);
+		} else if (tl == 2) {
+			uint16_t v = (uint16_t)msg[off + 3] | ((uint16_t)msg[off + 4] << 8);
+			at += (size_t)snprintf(ims_rtp_req_log[idx] + at, sizeof(ims_rtp_req_log[idx]) - at,
+			    "%s%02x:%u=%#x", nt ? "," : "", t, (unsigned)tl, (unsigned)v);
+		} else if (tl == 1) {
+			at += (size_t)snprintf(ims_rtp_req_log[idx] + at, sizeof(ims_rtp_req_log[idx]) - at,
+			    "%s%02x:%u=%#x", nt ? "," : "", t, (unsigned)tl, (unsigned)msg[off + 3]);
+		} else {
+			at += (size_t)snprintf(ims_rtp_req_log[idx] + at, sizeof(ims_rtp_req_log[idx]) - at,
+			    "%s%02x:%u", nt ? "," : "", t, (unsigned)tl);
+		}
+		off += 3 + tl;
+		nt++;
+	}
+	if (nt == 0 && at + 4 < sizeof(ims_rtp_req_log[idx])) {
+		snprintf(ims_rtp_req_log[idx] + at, sizeof(ims_rtp_req_log[idx]) - at, "none");
+	}
+}
+
+void
+hakios_mpss_get_ims_rtp_stats(uint32_t *port, uint32_t *req, uint32_t *rsp,
+    uint32_t *ind, uint32_t *last_msg, uint32_t *last_txn)
+{
+	if (port) *port = __atomic_load_n(&ims_rtp_adv_port, __ATOMIC_RELAXED);
+	if (req) *req = __atomic_load_n(&ims_rtp_req_cnt, __ATOMIC_RELAXED);
+	if (rsp) *rsp = __atomic_load_n(&ims_rtp_rsp_cnt, __ATOMIC_RELAXED);
+	if (ind) *ind = __atomic_load_n(&ims_rtp_ind_cnt, __ATOMIC_RELAXED);
+	if (last_msg) *last_msg = __atomic_load_n(&ims_rtp_last_msg, __ATOMIC_RELAXED);
+	if (last_txn) *last_txn = __atomic_load_n(&ims_rtp_last_txn, __ATOMIC_RELAXED);
+}
+
+static void
+ims_rtp_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *msg = data;
+	uint8_t rsp[14], ind[96];
+	uint16_t txn, msg_id;
+	const uint8_t *tlv1 = NULL;
+	size_t tlv1_len = 0, at;
+	int sent;
+
+	(void)context;
+	if (msg == NULL || length < 7 || msg[0] != 0 || ims_rtp_port == NULL) {
+		return;
+	}
+	txn = (uint16_t)(msg[1] | ((uint16_t)msg[2] << 8));
+	msg_id = (uint16_t)(msg[3] | ((uint16_t)msg[4] << 8));
+	__atomic_fetch_add(&ims_rtp_req_cnt, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&ims_rtp_last_msg, msg_id, __ATOMIC_RELAXED);
+	__atomic_store_n(&ims_rtp_last_txn, txn, __ATOMIC_RELAXED);
+	ims_rtp_record_req(msg_id, txn, msg, length);
+	tell("mpss: ims-rtp: REQ msg=%#x txn=%#x len=%zu from=%u:%u t_ms=%llu\n",
+	    msg_id, txn, length, node, port, (unsigned long long)(now_us() / 1000ull));
+	/* Standard 14-byte QMI TLV 0x02 success response */
+	rsp[0] = 0x02;
+	rsp[1] = (uint8_t)txn;
+	rsp[2] = (uint8_t)(txn >> 8);
+	rsp[3] = (uint8_t)msg_id;
+	rsp[4] = (uint8_t)(msg_id >> 8);
+	rsp[5] = 7;
+	rsp[6] = 0;
+	rsp[7] = 0x02;
+	rsp[8] = 4;
+	rsp[9] = 0;
+	rsp[10] = rsp[11] = rsp[12] = rsp[13] = 0;
+	sent = qrtr_send(ims_rtp_port, node, port, rsp, sizeof(rsp));
+	if (sent >= 0) __atomic_fetch_add(&ims_rtp_rsp_cnt, 1u, __ATOMIC_RELAXED);
+	tell("mpss: ims-rtp: RSP msg=%#x bytes=%zu -> %d\n", msg_id, sizeof(rsp), sent);
+	if (msg_id == 0x20) {
+		tlv1 = imsd_dcm_tlv(msg, length, 0x01, &tlv1_len);
+		at = 7;
+		ind[0] = 0x04;
+		ind[1] = (uint8_t)ims_rtp_ind_txn;
+		ind[2] = (uint8_t)(ims_rtp_ind_txn >> 8);
+		ims_rtp_ind_txn++;
+		ind[3] = 0x20;
+		ind[4] = 0;
+		{
+			uint8_t zero4[4] = { 0, 0, 0, 0 };
+			at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x01, zero4, 4);
+			if (at != 0) at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x10, zero4, 1);
+			if (at != 0 && tlv1 != NULL && tlv1_len > 0 && tlv1_len <= 64) {
+				at = imsd_dcm_add_tlv(ind, at, sizeof(ind), 0x11, tlv1, tlv1_len);
+			}
+		}
+		if (at != 0) {
+			size_t n = at - 7;
+			ind[5] = (uint8_t)n;
+			ind[6] = (uint8_t)(n >> 8);
+			sent = qrtr_send(ims_rtp_port, node, port, ind, at);
+			if (sent >= 0) __atomic_fetch_add(&ims_rtp_ind_cnt, 1u, __ATOMIC_RELAXED);
+			tell("mpss: ims-rtp: IND 0x20 bytes=%zu -> %d\n", at, sent);
+		}
+	}
 }
 
 static bool
@@ -6079,9 +6235,29 @@ rmtfs_start(void)
 		if (imsd_test_port != NULL) {
 			our_servers[4].service = 770;
 			our_servers[4].instance = 1;
-			our_servers[4].port = imsd_test_port->number;
-			tell("mpss: imsd: advertising service 770 version 1 instance 0 on QRTR port %u t_ms=%llu\n",
-			    imsd_test_port->number, (unsigned long long)(now_us() / 1000ull));
+			if (option("modem_imsd_after_mcfg")) {
+				our_servers[4].port = 0;
+				imsd_adv_ms = 0;
+				tell("mpss: imsd: deferring service 770 until MCFG\n");
+			} else {
+				our_servers[4].port = imsd_test_port->number;
+				imsd_adv_ms = (uint64_t)(now_us() / 1000ull);
+				tell("mpss: imsd: advertising service 770 version 1 instance 0 on QRTR port %u t_ms=%llu\n",
+				    imsd_test_port->number, (unsigned long long)imsd_adv_ms);
+			}
+		}
+	}
+	if (option("modem_ims_rtp")) {
+		if (ims_rtp_port == NULL) {
+			ims_rtp_port = qrtr_open(ims_rtp_receive, NULL, NULL);
+		}
+		if (ims_rtp_port != NULL) {
+			our_servers[5].service = 0x28;
+			our_servers[5].instance = 1;
+			our_servers[5].port = ims_rtp_port->number;
+			__atomic_store_n(&ims_rtp_adv_port, ims_rtp_port->number, __ATOMIC_RELAXED);
+			tell("mpss: ims-rtp: advertising service 0x28 version 1 instance 0 on QRTR port %u t_ms=%llu\n",
+			    ims_rtp_port->number, (unsigned long long)(now_us() / 1000ull));
 		}
 	}
 	return true;
@@ -6108,6 +6284,10 @@ rmtfs_stop(void)
 	if (imsd_test_port != NULL) {
 		qrtr_close(imsd_test_port);
 		imsd_test_port = NULL;
+	}
+	if (ims_rtp_port != NULL) {
+		qrtr_close(ims_rtp_port);
+		ims_rtp_port = NULL;
 	}
 	mcfg_seen = false;
 	ipa_qmi_stop();
@@ -6513,9 +6693,16 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	}
 	if (!mcfg_seen && strnstr(name, "mcfg", strlen(name)) != NULL) {
 		mcfg_seen = true;
+		imsd_mcfg_ms = (uint64_t)(now_us() / 1000ull);
 		strlcpy(mcfg_name, name, sizeof(mcfg_name));
 		tell("mpss: tftp: MCFG input observed (%s) t_ms=%llu; IMS readiness may proceed after data is stable\n",
-		    mcfg_name, (unsigned long long)(now_us() / 1000ull));
+		    mcfg_name, (unsigned long long)imsd_mcfg_ms);
+		if (option("modem_imsd_after_mcfg") && imsd_test_port != NULL && our_servers[4].port == 0) {
+			our_servers[4].port = imsd_test_port->number;
+			imsd_adv_ms = imsd_mcfg_ms;
+			qrtr_announce(node, 4, false);
+			tell("mpss: imsd: deferred 770 announced after MCFG on port %u\n", imsd_test_port->number);
+		}
 	}
 	{
 		bool borrowed = t->borrowed;
@@ -10010,6 +10197,46 @@ hakios_mpss_stop(void)
 		down = dsp_shutdown("the run is about to end");
 		stop_trace("mpss: stop-trace: hakios_mpss_stop dsp_shutdown returned down=%d stopped_by_word=%d\n", down, stopped_by_its_word);
 		/* (said again at the end: a long run's log keeps its beginning and its end, and the middle may be gone) */
+		tell("mpss: ims-rtp summary: port=%u req=%u rsp=%u ind=%u last_msg=%#x last_txn=%#x\n",
+		    __atomic_load_n(&ims_rtp_adv_port, __ATOMIC_RELAXED),
+		    __atomic_load_n(&ims_rtp_req_cnt, __ATOMIC_RELAXED),
+		    __atomic_load_n(&ims_rtp_rsp_cnt, __ATOMIC_RELAXED),
+		    __atomic_load_n(&ims_rtp_ind_cnt, __ATOMIC_RELAXED),
+		    __atomic_load_n(&ims_rtp_last_msg, __ATOMIC_RELAXED),
+		    __atomic_load_n(&ims_rtp_last_txn, __ATOMIC_RELAXED));
+		{
+			uint32_t _n = __atomic_load_n(&ims_rtp_req_log_n, __ATOMIC_RELAXED);
+			if (_n > 4) _n = 4;
+			for (uint32_t _i = 0; _i < _n; _i++) {
+				tell("mpss: ims-rtp req[%u]: %s\n", _i, ims_rtp_req_log[_i]);
+			}
+			tell("mpss: imsd summary: req=%u pdp=%u last_msg=%#x last_txn=%#x\n",
+			    __atomic_load_n(&imsd_req_cnt, __ATOMIC_RELAXED),
+			    __atomic_load_n(&imsd_pdp_cnt, __ATOMIC_RELAXED),
+			    __atomic_load_n(&imsd_last_msg, __ATOMIC_RELAXED),
+			    __atomic_load_n(&imsd_last_txn, __ATOMIC_RELAXED));
+			tell("mpss: imsd seq (mcfg=%d dt_mcfg=%lld): %s\n",
+			    mcfg_seen ? 1 : 0,
+			    (long long)(imsd_mcfg_ms && imsd_adv_ms ? (int64_t)(imsd_mcfg_ms - imsd_adv_ms) : -1),
+			    imsd_seq[0] ? imsd_seq : "none");
+			extern void hakios_qbb_get_ims_summary(int *ic_b, int *ia_b, int *ind_e,
+			    uint32_t *ind_n, uint32_t *ind_m, int *r_e, int *r_st, int *s_e,
+			    uint32_t *s16, uint32_t *s17);
+			int _ic_b = -1, _ia_b = -1, _ind_e = -1, _r_e = -1, _r_st = -1, _s_e = -1;
+			uint32_t _ind_n = 0, _ind_m = 0, _s16 = 0, _s17 = 0;
+			hakios_qbb_get_ims_summary(&_ic_b, &_ia_b, &_ind_e, &_ind_n, &_ind_m,
+			    &_r_e, &_r_st, &_s_e, &_s16, &_s17);
+			tell("mpss: imsa summary: imsc=e%x imsa=(b=e%x ind=e%x n=%u m=%#x r=e%x st=%d s=e%x 16=%u 17=%u)\n",
+			    _ic_b, _ia_b, _ind_e, _ind_n, _ind_m, _r_e, _r_st, _s_e, _s16, _s17);
+			extern void hakios_qbb_get_wds_ims_summary(int *r0, int *srad, int *b, int *f, int *s,
+			    uint32_t *h, int *rsn, int *vt, int *vc, int *gs, int *ip4, int *ip6, int *pc, int *mtu);
+			int _r0 = -1, _srad = -1, _wb = -1, _wf = -1, _ws = -1, _rsn = -1, _vt = -1, _vc = 0, _gs = -1;
+			int _ip4 = 0, _ip6 = 0, _pc = 0, _mtu = 0;
+			uint32_t _wh = 0;
+			hakios_qbb_get_wds_ims_summary(&_r0, &_srad, &_wb, &_wf, &_ws, &_wh, &_rsn, &_vt, &_vc, &_gs, &_ip4, &_ip6, &_pc, &_mtu);
+			tell("mpss: wds-ims summary: r0=%d srad=%d b=e%x f=e%x s=e%x h=%#x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d\n",
+			    _r0, _srad, _wb, _wf, _ws, _wh, _rsn, _vt, _vc, _gs, _ip4, _ip6, _pc, _mtu);
+		}
 		tell("mpss: the modem is off: it had been up%s (node %u, %u services; NAS %s, %s, %u bars), it %s, and TrustZone %s\n",
 		    linked ? " and linked" : ", NOT LINKED", node, services, nas.connected ? "there" : "NOT THERE", nas.state.registered ?
 		    "registered" : "not registered", nas.state.bars, stopped_by_its_word ? "stopped when asked" :

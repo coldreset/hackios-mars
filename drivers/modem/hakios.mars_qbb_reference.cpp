@@ -200,6 +200,7 @@ extern "C" void hakios_ipa_diag_meta(uint32_t out[4]);
 extern "C" void hakios_ipa_reassert_uplink(void);
 extern "C" void hakios_ipa_reassert_defaults(void);
 extern "C" void hakios_mpss_set_native_data(int up, uint32_t ip, uint32_t gw, uint32_t dns1, uint32_t dns2, uint32_t mtu);
+extern "C" void hakios_mpss_get_ims_rtp_stats(uint32_t *port, uint32_t *req, uint32_t *rsp, uint32_t *ind, uint32_t *last_msg, uint32_t *last_txn);
 extern "C" int coachz_modem_data_send(uint32_t mux, const uint8_t *ip, uint32_t length);
 static uint16_t bb_cksum16(const uint8_t *b, uint32_t len)
 {
@@ -279,6 +280,24 @@ static int bb_ia_step, bb_ic_step;
 static int bb_ic_b = -1, bb_ia_b = -1, bb_ia_ind_e = -1, bb_ia_r_e = -1, bb_ia_r_st = -1, bb_ia_s_e = -1;
 static uint32_t bb_ia_s16, bb_ia_s17, bb_ia_ind_n, bb_ia_ind_m;
 static uint32_t bb_ia_tx, bb_ia_rx, bb_ic_rx;
+
+extern "C" void
+hakios_qbb_get_ims_summary(int *ic_b, int *ia_b, int *ind_e,
+    uint32_t *ind_n, uint32_t *ind_m, int *r_e, int *r_st, int *s_e,
+    uint32_t *s16, uint32_t *s17)
+{
+  if (ic_b) *ic_b = bb_ic_b;
+  if (ia_b) *ia_b = bb_ia_b;
+  if (ind_e) *ind_e = bb_ia_ind_e;
+  if (ind_n) *ind_n = bb_ia_ind_n;
+  if (ind_m) *ind_m = bb_ia_ind_m;
+  if (r_e) *r_e = bb_ia_r_e;
+  if (r_st) *r_st = bb_ia_r_st;
+  if (s_e) *s_e = bb_ia_s_e;
+  if (s16) *s16 = bb_ia_s16;
+  if (s17) *s17 = bb_ia_s17;
+}
+
 #define BB_NAS_PROBE_PORT (CBQ_PORT_BASE + CBQ_MAX_CLIENTS - 2u)
 static int bb_early_lte_sent = 0;
 static volatile uint32_t bb_nas_cmd; /* 1=get1, 2=set(0x001c,dur=0), 3=get2, 4=set(0x0010,dur=0), 5=get3 */
@@ -1769,6 +1788,34 @@ extern "C" void coachz_baseband_poll(void)
     /* QMI_IMS_BIND_SUBSCRIPTION (0x12/0x98): TLV 0x01=0 (primary sub) */
     uint8_t req[14] = { 0x00, 0x01, 0x00, 0x98, 0x00, 0x07, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
     bb_send(BB_IMSC_PORT, icnode, icport, req, sizeof req);
+  } else if (iccmd == 2u) {
+    /* QMI_IMS_SETTINGS_SET_SERVICE_ENABLE_CONFIG (0x12/0x8f), mirroring ios-hyper-gsi */
+    uint8_t s26[7 + 18] = { 0x00, 0x02, 0x00, 0x8f, 0x00, 18, 0,
+      0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 2, 0, 0, 0 };
+    uint8_t s27[7 + 18] = { 0x00, 0x03, 0x00, 0x8f, 0x00, 18, 0,
+      0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 2, 0, 0, 0 };
+    uint8_t s2c[7 + 8] = { 0x00, 0x04, 0x00, 0x8f, 0x00, 8, 0,
+      0x2c, 1, 0, 1, 0x2d, 1, 0, 0 };
+    uint8_t svc[7 + 12] = { 0x00, 0x05, 0x00, 0x8f, 0x00, 12, 0,
+      0x10, 1, 0, 1, 0x11, 1, 0, 0, 0x14, 1, 0, 1 };
+    uint8_t s23[7 + 15] = { 0x00, 0x06, 0x00, 0x8f, 0x00, 15, 0,
+      0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 1, 0, 0 };
+    bb_send(BB_IMSC_PORT, icnode, icport, s26, sizeof s26);
+    bb_send(BB_IMSC_PORT, icnode, icport, s27, sizeof s27);
+    bb_send(BB_IMSC_PORT, icnode, icport, s2c, sizeof s2c);
+    bb_send(BB_IMSC_PORT, icnode, icport, svc, sizeof svc);
+    bb_send(BB_IMSC_PORT, icnode, icport, s23, sizeof s23);
+  } else if (iccmd == 3u) {
+    /* Re-assert IMSS 0x8f with 26/27=5 once LTE/IMS is ready */
+    uint8_t s26[7 + 18] = { 0x00, 0x07, 0x00, 0x8f, 0x00, 18, 0,
+      0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 5, 0, 0, 0 };
+    uint8_t s27[7 + 18] = { 0x00, 0x08, 0x00, 0x8f, 0x00, 18, 0,
+      0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 5, 0, 0, 0 };
+    uint8_t svc[7 + 12] = { 0x00, 0x09, 0x00, 0x8f, 0x00, 12, 0,
+      0x10, 1, 0, 1, 0x11, 1, 0, 0, 0x14, 1, 0, 1 };
+    bb_send(BB_IMSC_PORT, icnode, icport, s26, sizeof s26);
+    bb_send(BB_IMSC_PORT, icnode, icport, s27, sizeof s27);
+    bb_send(BB_IMSC_PORT, icnode, icport, svc, sizeof svc);
   }
   if (iacmd == 1u) {
     /* QMI_IMSA_BIND_SUBSCRIPTION (0x21/0x33): TLV 0x10=0 (primary sub) */
@@ -1801,6 +1848,13 @@ extern "C" void coachz_baseband_poll(void)
       0x11, 0x01, 0x00, 0x02
     };
     bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
+  } else if (wicmd == 6u) {
+    /* WDS_BIND_SUBSCRIPTION (0x00af): TLV 0x01 = u32 1 (primary SIM), separate step */
+    uint8_t sub[14] = {
+      0x00, 0x06, 0x00, 0xaf, 0x00, 0x07, 0x00,
+      0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00
+    };
+    bb_send(BB_WDS_IMS_PORT, winode, wiport, sub, sizeof sub);
   } else if (wicmd == 2u) {
     uint8_t req[11] = {
       0x00, 0x02, 0x00, 0x4d, 0x00, 0x04, 0x00,
@@ -1808,10 +1862,13 @@ extern "C" void coachz_baseband_poll(void)
     };
     bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
   } else if (wicmd == 3u) {
-    uint8_t req[23] = {
-      0x00, 0x03, 0x00, 0x20, 0x00, 0x10, 0x00,
-      0x14, 0x09, 0x00, 'l', 'i', 'n', 'k', 'l', 'o', 'c', 'a', 'l',
-      0x19, 0x01, 0x00, 0x06
+    /* WDS_START_NETWORK_INTERFACE (0x20): IPv6 + APN "ims" + 0x32=0xff + 0x35=1, matching ios-hyper-gsi */
+    uint8_t req[25] = {
+      0x00, 0x03, 0x00, 0x20, 0x00, 0x12, 0x00,
+      0x19, 0x01, 0x00, 0x06,
+      0x14, 0x03, 0x00, 'i', 'm', 's',
+      0x32, 0x01, 0x00, 0xff,
+      0x35, 0x01, 0x00, 0x01
     };
     bb_send(BB_WDS_IMS_PORT, winode, wiport, req, sizeof req);
   } else if (wicmd == 4u) {
@@ -1956,6 +2013,8 @@ extern "C" void coachz_baseband_report(unsigned second)
     PE_parse_boot_argn("modem_ims_pdn", &ims_pdn, sizeof(ims_pdn));
     if (ims_pdn != 0 && bb_ns_reg == 1) {
       if (second >= 20u && bb_ic_step == 0) { bb_ic_step = 1; __atomic_store_n(&bb_ic_cmd, 1u, __ATOMIC_RELEASE); }
+      else if (second >= 30u && bb_ic_step == 1 && bb_ic_b == 0) { bb_ic_step = 2; __atomic_store_n(&bb_ic_cmd, 2u, __ATOMIC_RELEASE); }
+      else if (second >= 70u && bb_ic_step == 2 && bb_ns_r0 == 8) { bb_ic_step = 3; __atomic_store_n(&bb_ic_cmd, 3u, __ATOMIC_RELEASE); }
       if (second == 40u && bb_ia_step == 0) { bb_ia_step = 1; __atomic_store_n(&bb_ia_cmd, 1u, __ATOMIC_RELEASE); }
       else if (second == 50u && bb_ia_step == 1) { bb_ia_step = 2; __atomic_store_n(&bb_ia_cmd, 2u, __ATOMIC_RELEASE); }
       else if (second == 60u && bb_ia_step == 2) { bb_ia_step = 3; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
@@ -1967,15 +2026,19 @@ extern "C" void coachz_baseband_report(unsigned second)
       else if (second == 180u && bb_ia_step == 8) { bb_ia_step = 9; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       else if (second == 200u && bb_ia_step == 9) { bb_ia_step = 10; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       if (second >= 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
-      else if (second >= 50u && bb_wi_step == 1) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
+      else if (second >= 45u && bb_wi_step == 1) { bb_wi_step = 10; __atomic_store_n(&bb_wi_cmd, 6u, __ATOMIC_RELEASE); }
+      else if (second >= 50u && bb_wi_step == 10) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
       else if (bb_wi_step == 2 && bb_ns_r0 == 8 && bb_ia_b == 0) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
       else if (bb_wi_step == 3 && bb_wi_hdl != 0u) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
       else if (second >= 210u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
       if (second == 70u || second == 90u || second == 110u || second == 130u || second == 150u || second == 170u || second == 190u || second == 205u) {
-        bb_ring("[ims-p] t=%u tx=%u rx=(c%u/a%u) imsc=e%x imsa=(b=e%x ind=e%x n=%u m=0x%x r=e%x st=%d s=e%x 16=%u 17=%u)\n",
+        uint32_t rtp_p = 0, rtp_req = 0, rtp_rsp = 0, rtp_ind = 0, rtp_msg = 0, rtp_txn = 0;
+        hakios_mpss_get_ims_rtp_stats(&rtp_p, &rtp_req, &rtp_rsp, &rtp_ind, &rtp_msg, &rtp_txn);
+        bb_ring("[ims-p] t=%u tx=%u rx=(c%u/a%u) imsc=e%x imsa=(b=e%x ind=e%x n=%u m=0x%x r=e%x st=%d s=e%x 16=%u 17=%u) rtp=(p=%u req=%u rsp=%u ind=%u msg=0x%x txn=0x%x)\n",
                 second, bb_ia_tx, bb_ic_rx, bb_ia_rx, bb_ic_b,
                 bb_ia_b, bb_ia_ind_e, bb_ia_ind_n, bb_ia_ind_m,
-                bb_ia_r_e, bb_ia_r_st, bb_ia_s_e, bb_ia_s16, bb_ia_s17);
+                bb_ia_r_e, bb_ia_r_st, bb_ia_s_e, bb_ia_s16, bb_ia_s17,
+                rtp_p, rtp_req, rtp_rsp, rtp_ind, rtp_msg, rtp_txn);
         bb_ring("[wds-ims] t=%u r0=%d srad=%d b=e%x f=e%x s=e%x h=%x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d st=e%x\n",
                 second, bb_ns_r0, bb_ns_sig_radio,
                 bb_wi_bind_e, bb_wi_fam_e, bb_wi_start_e, bb_wi_hdl,
@@ -2180,4 +2243,25 @@ extern "C" void coachz_baseband_report(unsigned second)
   }
     IOLockUnlock(bb_lock);
   if (pub_nas) hakios_mpss_set_native_nas(p_reg, p_mcc, p_mnc, p_op, p_radio, p_dbm, p_bars);
+}
+
+
+extern "C" void
+hakios_qbb_get_wds_ims_summary(int *r0, int *srad, int *b, int *f, int *s,
+    uint32_t *h, int *rsn, int *vt, int *vc, int *gs, int *ip4, int *ip6, int *pc, int *mtu)
+{
+  if (r0) *r0 = bb_ns_r0;
+  if (srad) *srad = bb_ns_sig_radio;
+  if (b) *b = bb_wi_bind_e;
+  if (f) *f = bb_wi_fam_e;
+  if (s) *s = bb_wi_start_e;
+  if (h) *h = bb_wi_hdl;
+  if (rsn) *rsn = bb_wi_rsn;
+  if (vt) *vt = bb_wi_vty;
+  if (vc) *vc = bb_wi_vcd;
+  if (gs) *gs = bb_wi_set_e;
+  if (ip4) *ip4 = bb_wi_ip4;
+  if (ip6) *ip6 = bb_wi_ip6;
+  if (pc) *pc = bb_wi_pcscf;
+  if (mtu) *mtu = bb_wi_mtu;
 }
