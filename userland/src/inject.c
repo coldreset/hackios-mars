@@ -502,6 +502,142 @@ my_function_uniform(void *context, unsigned index, size_t components, size_t cou
 	orig_function_uniform(context, index, components, count, values);
 }
 
+
+/* ---- backboardd: BrightnessSystem -> hw.backlight.level -------------------------------------- */
+static signed char (*orig_bs_set)(id self, SEL sel, id value, id key);
+static id (*orig_bs_copy)(id self, SEL sel, id key);
+static int g_bb_bl_last = -1;
+static unsigned g_bb_bl_logs;
+
+static bool
+bb_bl_key_is(id key, CFStringRef want)
+{
+	return key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFEqual((CFTypeRef)key, want);
+}
+
+static bool
+bb_bl_num_of(CFTypeRef value, double *out)
+{
+	if (value == NULL) return false;
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+		*out = CFBooleanGetValue((CFBooleanRef)value) ? 1.0 : 0.0;
+		return true;
+	}
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		return CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, out);
+	}
+	if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		CFTypeRef inner = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness"));
+		if (inner != NULL && CFGetTypeID(inner) == CFNumberGetTypeID()) {
+			return CFNumberGetValue((CFNumberRef)inner, kCFNumberDoubleType, out);
+		}
+	}
+	return false;
+}
+
+static int g_bb_bl_last_power = -1;
+
+static signed char
+bb_bs_set(id self, SEL sel, id value, id key)
+{
+	if (bb_bl_key_is(key, CFSTR("DisplayBrightnessFactorWithFade")) ||
+	    bb_bl_key_is(key, CFSTR("DisplayBrightnessFactor"))) {
+		double f = 1.0;
+		if (bb_bl_num_of((CFTypeRef)value, &f) && f == f) {
+			int pwr = (f <= 0.001) ? 0 : (f < 0.25 ? 2 : 1);
+			if (pwr != g_bb_bl_last_power) {
+				g_bb_bl_last_power = pwr;
+				(void)sysctlbyname("hw.backlight.power", NULL, NULL, &pwr, sizeof(pwr));
+				if (g_bb_bl_logs < 10) {
+					g_bb_bl_logs++;
+					say("hakios: backlight: BB DisplayBrightnessFactor power=%d\n", pwr);
+				}
+			}
+		}
+		return orig_bs_set != NULL ? orig_bs_set(self, sel, value, key) : 1;
+	}
+	if (bb_bl_key_is(key, CFSTR("DisplayBrightness"))) {
+		double f = 0.0;
+		if (bb_bl_num_of((CFTypeRef)value, &f) && f == f) {
+			int level;
+			if (f < 0.0) f = 0.0;
+			if (f > 1.0) f = 1.0;
+			level = (int)(f * 1000.0 + 0.5);
+			if (level != g_bb_bl_last) {
+				g_bb_bl_last = level;
+				(void)sysctlbyname("hw.backlight.level", NULL, NULL, &level, sizeof(level));
+				if (g_bb_bl_logs < 6) {
+					g_bb_bl_logs++;
+					say("hakios: backlight: BB BrightnessSystem set level=%d\n", level);
+				}
+			}
+		}
+		if (orig_bs_set != NULL) (void)orig_bs_set(self, sel, value, key);
+		return 1;
+	}
+	return orig_bs_set != NULL ? orig_bs_set(self, sel, value, key) : 0;
+}
+
+static id
+bb_bs_copy(id self, SEL sel, id key)
+{
+	id orig = orig_bs_copy != NULL ? orig_bs_copy(self, sel, key) : NULL;
+	if (bb_bl_key_is(key, CFSTR("DisplayBrightness"))) {
+		int level = -1;
+		size_t sz = sizeof(level);
+		if (sysctlbyname("hw.backlight.level", &level, &sz, NULL, 0) == 0 && level >= 0) {
+			float f = (float)level / 1000.0f;
+			CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &f);
+			if (num != NULL) {
+				if (orig != NULL && CFGetTypeID((CFTypeRef)orig) == CFDictionaryGetTypeID()) {
+					CFMutableDictionaryRef dict = CFDictionaryCreateMutableCopy(
+					    kCFAllocatorDefault, 0, (CFDictionaryRef)orig);
+					CFRelease((CFTypeRef)orig);
+					if (dict != NULL) {
+						CFDictionarySetValue(dict, CFSTR("Brightness"), num);
+						CFRelease(num);
+						return (id)dict;
+					}
+				}
+				if (orig != NULL) CFRelease((CFTypeRef)orig);
+				return (id)num;
+			}
+		}
+	}
+	return orig;
+}
+
+static void
+backboard_brightness_hook(void)
+{
+	int pwr = -1;
+	size_t sz = sizeof(pwr);
+	Class cls;
+	Method m;
+	bool s_ok = false, c_ok = false;
+
+	if (sysctlbyname("hw.backlight.power", &pwr, &sz, NULL, 0) != 0) {
+		return;
+	}
+	cls = objc_getClass("BrightnessSystem");
+	if (cls != NULL) {
+		m = class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:"));
+		if (m != NULL) {
+			orig_bs_set = (signed char (*)(id, SEL, id, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)bb_bs_set);
+			s_ok = true;
+		}
+		m = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:"));
+		if (m != NULL) {
+			orig_bs_copy = (id (*)(id, SEL, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)bb_bs_copy);
+			c_ok = true;
+		}
+	}
+	say("hakios: backlight: BB BrightnessSystem set=%d copy=%d\n", s_ok, c_ok);
+}
+
 static void
 window_server_fixes(void)
 {
@@ -1222,6 +1358,7 @@ hakios_init(void)
 		}
 		opengl_es();
 		window_server_fixes();
+		backboard_brightness_hook();
 		/*
 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the

@@ -29,6 +29,7 @@
 #include <sys/proc.h>
 
 extern "C" {
+#include <sys/sysctl.h>
 #include <console/video_console.h>
 extern struct vc_info vinfo;            /* the boot framebuffer, as the text console knows it */
 }
@@ -87,6 +88,96 @@ enum {
 
 static uint64_t gFBLogged[2];           /* selectors already reported */
 static uint8_t  gFBCalls[128];          /* how many calls of each selector were traced */
+
+/* Software backlight control (hw.backlight.{level,power,shown}): zero-overhead when full brightness. */
+static int gBacklightLevel = 1000;      /* 0..1000 */
+static int gBacklightPower = 1;         /* 0 off (black), 1 on, 2 dim (capped at 150) */
+static int gBacklightShown = 256;       /* 0..256 effective RGB multiplier */
+static uint32_t gBacklightScale = 256;  /* atomic snapshot used by drawRows */
+static bool gHaveLastSwap;
+static uint8_t gLastSwap[SWAP_SIZE];
+static class IOMobileFramebuffer * gActiveFB;
+static uint32_t gPowerReqLogged;
+
+static uint32_t
+backlight_compute_scale(int power, int level)
+{
+	int eff;
+
+	if (power <= 0) {
+		return 0;
+	}
+	eff = level;
+	if (eff < 0) eff = 0;
+	if (eff > 1000) eff = 1000;
+	if (power == 2 && eff > 150) {
+		eff = 150;
+	}
+	if (power == 1 && eff >= 1000) {
+		return 256;
+	}
+	/* Gentle ~9% floor when on/dim so sliding to 0 never blinds the panel. */
+	return (uint32_t)(24 + (eff * 232) / 1000);
+}
+
+static inline uint32_t
+backlight_scale_pixel(uint32_t px, uint32_t scale)
+{
+	uint32_t r = (((px >> 16) & 0xffu) * scale) >> 8;
+	uint32_t g = (((px >> 8) & 0xffu) * scale) >> 8;
+	uint32_t b = ((px & 0xffu) * scale) >> 8;
+
+	return (px & 0xff000000u) | (r << 16) | (g << 8) | b;
+}
+
+static void backlight_apply_now(void);
+
+extern "C" {
+SYSCTL_DECL(_hw);
+static SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+    "Mars software/panel backlight controls");
+
+static int
+sysctl_backlight_level(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 __unused, struct sysctl_req * req)
+{
+	int val = gBacklightLevel;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0) val = 0;
+		if (val > 1000) val = 1000;
+		if (val != gBacklightLevel) {
+			gBacklightLevel = val;
+			backlight_apply_now();
+		}
+	}
+	return err;
+}
+
+static int
+sysctl_backlight_power(struct sysctl_oid * oidp __unused, void * arg1 __unused, int arg2 __unused, struct sysctl_req * req)
+{
+	int val = gBacklightPower;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0) val = 0;
+		if (val > 2) val = 2;
+		if (val != gBacklightPower) {
+			gBacklightPower = val;
+			backlight_apply_now();
+		}
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw_backlight, OID_AUTO, level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_backlight_level, "I", "backlight level 0..1000");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_backlight_power, "I", "backlight power: 0 off, 1 on, 2 dim");
+SYSCTL_INT(_hw_backlight, OID_AUTO, shown, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &gBacklightShown, 0, "effective backlight scale 0..256");
+}
 
 /*
  * The display user space is told about. The system carries the identity of the iPhone X
@@ -559,6 +650,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	fDiffLeft = fDiffTop = ~0u;
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
+	gActiveFB = this;
+	gBacklightScale = backlight_compute_scale(gBacklightPower, gBacklightLevel);
+	gBacklightShown = (int)gBacklightScale;
 
 	if (gRecSeconds != 0) {
 		/* one piece of physical memory: the loader will send it over USB as it lies */
@@ -759,9 +853,21 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			continue;
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		uint32_t blScale = gBacklightScale;
+		if (blScale == 0) {
+			memset(to + px0, 0, (size_t) (cx1 > px0 ? (cx1 - px0) : sw) * 4);
+			continue;
+		}
 		if (job->unscaled) {
 			/* not scaled at all */
-			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
+			const uint32_t * src = (const uint32_t *) (pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4);
+			if (blScale >= 256) {
+				memcpy(to + px0, src, (size_t) sw * 4);
+			} else {
+				for (int32_t i = 0; i < sw; i++) {
+					to[px0 + i] = backlight_scale_pixel(src[i], blScale);
+				}
+			}
 			continue;
 		}
 		if (filter) {
@@ -808,12 +914,15 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 
 			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
 				uint32_t c = column[i], w = weights[i], a = from[c];
+				uint32_t px = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 
-				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+				out[i] = blScale >= 256 ? px : backlight_scale_pixel(px, blScale);
 			}
 		} else {
 			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+				uint32_t px = from[fColumn[x]];
+
+				to[x] = blScale >= 256 ? px : backlight_scale_pixel(px, blScale);
 			}
 		}
 	}
@@ -1667,6 +1776,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
 			return kIOReturnBadArgument;
 		}
+		memcpy(gLastSwap, args->structureInput, SWAP_SIZE);
+		gHaveLastSwap = true;
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
@@ -1680,6 +1791,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
+		if (args->scalarInputCount > 0 && gPowerReqLogged < 8) {
+			gPowerReqLogged++;
+			IOLog("MiniIOMobileFramebuffer: RequestPowerChange %llu %llu\n",
+			    args->scalarInputCount > 0 ? in[0] : 0,
+			    args->scalarInputCount > 1 ? in[1] : 0);
+		}
+		return kIOReturnSuccess;
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
 
@@ -1831,6 +1949,25 @@ publishAccelerator(IOService * provider)
  * A picture from inside the kernel (the GPU driver's first ones): rows of 32-bit pixels, put at
  * the top left corner of the panel as they are and cut to its size.
  */
+static void
+backlight_apply_now(void)
+{
+	uint32_t scale = backlight_compute_scale(gBacklightPower, gBacklightLevel);
+
+	gBacklightScale = scale;
+	gBacklightShown = (int)scale;
+	if (scale == 0 && vinfo.v_baseaddr != 0 && vinfo.v_depth == 32) {
+		size_t rowBytes = (size_t)vinfo.v_width * 4;
+		for (uint32_t y = 0; y < (uint32_t)vinfo.v_height; y++) {
+			memset((void *)(vinfo.v_baseaddr + (size_t)y * vinfo.v_rowbytes), 0, rowBytes);
+		}
+		return;
+	}
+	if (gActiveFB != NULL && gHaveLastSwap) {
+		gActiveFB->present(gLastSwap);
+	}
+}
+
 extern "C" void
 MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
 {

@@ -23,7 +23,7 @@
 | 模块 | 状态 | 说明 |
 |---|---|---|
 | 启动与显示 | ✅ 已启动 | 内核与 Darwin 120Hz 桌面可正常启动显示 |
-| 自动熄屏（背光电源） | ⚪ 未完成 | `hw.backlight.power` 面板背光/DSI 熄屏电源驱动待补 |
+| 亮度调节与软件熄屏 | 🟡 设置调光与熄屏已通 | `MiniIOMobileFramebuffer` 新增 `hw.backlight.{level,power,shown}`（满亮零开销、熄屏全黑）及 `RequestPowerChange` 接收；`inject.c`/`inject_sb.c`/`inject_tweaks.c` 接管 `BrightnessSystem`（含 `DisplayBrightnessFactorWithFade`）与 `BKSDisplayBrightness*`；`t76` 实测「设置 → 显示与亮度」滑块调光实时生效，锁屏信号 `RequestPowerChange 0 0` 正常到达（控制中心滑块手势与 DSI `0x51` 硬件真背光待补） |
 | 图形（GPU） | ✅ 硬件加速可用 | Adreno 660 与 Mesa/GLES 正常渲染，已启用 IFPC 帧间断电（`adreno_ifpc=1`） |
 | 触摸 | ✅ 点按与滑动可用 | ST FTM5 多点触控、滑动、控制中心与捏合变焦可用；边缘多任务手势待打磨 |
 | CPU 调频与休眠 | ✅ 调频 + PSCI C4 已通 | DVFS 调频可用，`psci_idle=1` 实测 `cpu1..6`（`phys=0x600..0x100`）`684,664` 次（`t27`）/`567,309` 次（`t45`）`0x40000004` 断电休眠（`err=0 last=0`）；`phys=0x000` 由 `xnuloader` 保留给 loader（USB/日志） |

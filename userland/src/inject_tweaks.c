@@ -923,3 +923,66 @@ hakios_tweaks_init(void)
 	const char *name = executable_name();
 	if (name && strcmp(name, "Preferences") == 0) install_cellular_settings();
 }
+
+/* ---- Settings -> Display & Brightness slider -> hw.backlight.level ---- */
+#include <sys/sysctl.h>
+extern Boolean BKSDisplayBrightnessIsBrightnessLevelControlAvailable(void);
+extern float BKSDisplayBrightnessGetCurrent(void);
+extern void BKSDisplayBrightnessSet(float level, int commit);
+extern void BKSDisplayBrightnessSetWithImplicitTransaction(float level, int commit);
+
+static int
+hakios_tw_bl_get_int(const char *name)
+{
+	int v = -1;
+	size_t sz = sizeof(v);
+	return sysctlbyname(name, &v, &sz, NULL, 0) == 0 ? v : -1;
+}
+
+static Boolean
+hakios_tw_bks_avail(void)
+{
+	return hakios_tw_bl_get_int("hw.backlight.power") >= 0 ? 1 : BKSDisplayBrightnessIsBrightnessLevelControlAvailable();
+}
+
+static float
+hakios_tw_bks_get(void)
+{
+	int level = hakios_tw_bl_get_int("hw.backlight.level");
+	return level >= 0 ? (float)level / 1000.0f : BKSDisplayBrightnessGetCurrent();
+}
+
+static void
+hakios_tw_bks_set_impl(float f, int commit, void (*orig)(float, int))
+{
+	if (hakios_tw_bl_get_int("hw.backlight.power") >= 0 && f == f) {
+		int level;
+		if (f < 0.0f) f = 0.0f;
+		if (f > 1.0f) f = 1.0f;
+		level = (int)(f * 1000.0f + 0.5f);
+		(void)sysctlbyname("hw.backlight.level", NULL, NULL, &level, sizeof(level));
+	}
+	if (orig != NULL) orig(f, commit);
+}
+
+static void
+hakios_tw_bks_set(float f, int commit)
+{
+	hakios_tw_bks_set_impl(f, commit, BKSDisplayBrightnessSet);
+}
+
+static void
+hakios_tw_bks_set_imp(float f, int commit)
+{
+	hakios_tw_bks_set_impl(f, commit, BKSDisplayBrightnessSetWithImplicitTransaction);
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+	const void *replacement;
+	const void *replacee;
+} hakios_tw_bks_interpose[] = {
+	{ (const void *)hakios_tw_bks_avail, (const void *)BKSDisplayBrightnessIsBrightnessLevelControlAvailable },
+	{ (const void *)hakios_tw_bks_get, (const void *)BKSDisplayBrightnessGetCurrent },
+	{ (const void *)hakios_tw_bks_set, (const void *)BKSDisplayBrightnessSet },
+	{ (const void *)hakios_tw_bks_set_imp, (const void *)BKSDisplayBrightnessSetWithImplicitTransaction },
+};

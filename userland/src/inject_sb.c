@@ -1918,6 +1918,273 @@ open_settings(const char *page, size_t length)
 	if (url) CFRelease(url);
 }
 
+/* ---- software backlight & auto-off (hw.backlight.{level,power}) ------------------------------- */
+
+static BOOL (*original_bsc_set_property)(id self, SEL sel, id value, id key);
+static id   (*original_bsc_copy_property)(id self, SEL sel, id key);
+static void (*original_sb_animate_backlight)(id self, SEL sel, float factor, double duration, long long source, id completion);
+static void (*original_sb_set_backlight_state)(id self, SEL sel, long long state, long long source, BOOL animated, id completion);
+static int  g_bl_last_level = -1;
+static int  g_bl_last_power = -1;
+static int  g_bl_available = -1;
+static unsigned g_bl_logs;
+
+static void
+bl_write_int(const char *name, int value)
+{
+	(void)sysctlbyname(name, NULL, NULL, &value, sizeof(value));
+}
+
+static bool
+bl_available(void)
+{
+	if (g_bl_available < 0) {
+		g_bl_available = (sysctl_int("hw.backlight.power") >= 0) ? 1 : 0;
+	}
+	return g_bl_available == 1;
+}
+
+static bool
+bl_key_is(id key, CFStringRef want)
+{
+	return key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFEqual((CFTypeRef)key, want);
+}
+
+static bool
+bl_number_of(CFTypeRef value, double *out)
+{
+	if (value == NULL) {
+		return false;
+	}
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+		*out = CFBooleanGetValue((CFBooleanRef)value) ? 1.0 : 0.0;
+		return true;
+	}
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		return CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, out);
+	}
+	return false;
+}
+
+static bool
+bl_brightness_of(CFTypeRef value, double *out)
+{
+	if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		return bl_number_of(CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness")), out);
+	}
+	return bl_number_of(value, out);
+}
+
+static BOOL
+bsc_set_property(id self, SEL sel, id value, id key)
+{
+	if (bl_available() && bl_key_is(key, CFSTR("DisplayBrightness"))) {
+		double f = 0.0;
+
+		if (bl_brightness_of((CFTypeRef)value, &f) && f == f) {
+			int level;
+
+			if (f < 0.0) f = 0.0;
+			if (f > 1.0) f = 1.0;
+			level = (int)(f * 1000.0 + 0.5);
+			if (level != g_bl_last_level) {
+				g_bl_last_level = level;
+				bl_write_int("hw.backlight.level", level);
+				if (g_bl_logs < 6) {
+					g_bl_logs++;
+					say("hakios: backlight: SB set DisplayBrightness level=%d dict=%d\n",
+					    level, value != NULL && CFGetTypeID((CFTypeRef)value) == CFDictionaryGetTypeID());
+				}
+			}
+		}
+		if (original_bsc_set_property != NULL) {
+			(void)original_bsc_set_property(self, sel, value, key);
+		}
+		return YES;
+	}
+	return original_bsc_set_property != NULL ? original_bsc_set_property(self, sel, value, key) : NO;
+}
+
+static id
+bsc_copy_property(id self, SEL sel, id key)
+{
+	id orig = original_bsc_copy_property != NULL ? original_bsc_copy_property(self, sel, key) : NULL;
+
+	if (bl_available() && bl_key_is(key, CFSTR("DisplayBrightness"))) {
+		int level = sysctl_int("hw.backlight.level");
+
+		if (level >= 0) {
+			float f = (float)level / 1000.0f;
+			CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &f);
+
+			if (num != NULL) {
+				if (orig != NULL && CFGetTypeID((CFTypeRef)orig) == CFDictionaryGetTypeID()) {
+					CFMutableDictionaryRef dict = CFDictionaryCreateMutableCopy(
+					    kCFAllocatorDefault, 0, (CFDictionaryRef)orig);
+					CFRelease((CFTypeRef)orig);
+					if (dict != NULL) {
+						CFDictionarySetValue(dict, CFSTR("Brightness"), num);
+						CFRelease(num);
+						return (id)dict;
+					}
+				}
+				if (orig != NULL) {
+					CFRelease((CFTypeRef)orig);
+				}
+				return (id)num;
+			}
+		}
+	}
+	return orig;
+}
+
+static void
+bl_set_power(int power)
+{
+	if (bl_available() && power != g_bl_last_power) {
+		g_bl_last_power = power;
+		bl_write_int("hw.backlight.power", power);
+	}
+}
+
+static void
+sb_animate_backlight(id self, SEL sel, float factor, double duration, long long source, id completion)
+{
+	int power = (factor <= 0.001f) ? 0 : (factor < 0.25f ? 2 : 1);
+
+	bl_set_power(power);
+	if (original_sb_animate_backlight != NULL) {
+		original_sb_animate_backlight(self, sel, factor, duration, source, completion);
+	}
+}
+
+static void
+sb_set_backlight_state(id self, SEL sel, long long state, long long source, BOOL animated, id completion)
+{
+	int power = (state == 0) ? 0 : (state == 3 ? 2 : 1);
+
+	bl_set_power(power);
+	if (original_sb_set_backlight_state != NULL) {
+		original_sb_set_backlight_state(self, sel, state, source, animated, completion);
+	}
+}
+
+/* Interpose BackBoardServices display brightness C APIs (used by Control Center & Settings). */
+extern BOOL BKSDisplayBrightnessIsBrightnessLevelControlAvailable(void);
+extern float BKSDisplayBrightnessGetCurrent(void);
+extern void BKSDisplayBrightnessSet(float level, int commit);
+extern void BKSDisplayBrightnessSetWithImplicitTransaction(float level, int commit);
+
+static BOOL
+hakios_bks_brightness_available(void)
+{
+	return bl_available() ? YES : BKSDisplayBrightnessIsBrightnessLevelControlAvailable();
+}
+
+static float
+hakios_bks_brightness_get(void)
+{
+	int level = sysctl_int("hw.backlight.level");
+
+	if (level >= 0) {
+		return (float)level / 1000.0f;
+	}
+	return BKSDisplayBrightnessGetCurrent();
+}
+
+static void
+hakios_bks_brightness_set_common(float f, int commit, void (*orig)(float, int))
+{
+	if (bl_available() && f == f) {
+		int level;
+
+		if (f < 0.0f) f = 0.0f;
+		if (f > 1.0f) f = 1.0f;
+		level = (int)(f * 1000.0f + 0.5f);
+		if (level != g_bl_last_level) {
+			g_bl_last_level = level;
+			bl_write_int("hw.backlight.level", level);
+			if (g_bl_logs < 8) {
+				g_bl_logs++;
+				say("hakios: backlight: BKSDisplayBrightnessSet level=%d commit=%d\n", level, commit);
+			}
+		}
+		if (orig != NULL) {
+			orig(f, commit);
+		}
+		return;
+	}
+	if (orig != NULL) {
+		orig(f, commit);
+	}
+}
+
+static void
+hakios_bks_brightness_set(float level, int commit)
+{
+	hakios_bks_brightness_set_common(level, commit, BKSDisplayBrightnessSet);
+}
+
+static void
+hakios_bks_brightness_set_implicit(float level, int commit)
+{
+	hakios_bks_brightness_set_common(level, commit, BKSDisplayBrightnessSetWithImplicitTransaction);
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+	const void *replacement;
+	const void *replacee;
+} hakios_bks_interpose[] = {
+	{ (const void *)hakios_bks_brightness_available, (const void *)BKSDisplayBrightnessIsBrightnessLevelControlAvailable },
+	{ (const void *)hakios_bks_brightness_get, (const void *)BKSDisplayBrightnessGetCurrent },
+	{ (const void *)hakios_bks_brightness_set, (const void *)BKSDisplayBrightnessSet },
+	{ (const void *)hakios_bks_brightness_set_implicit, (const void *)BKSDisplayBrightnessSetWithImplicitTransaction },
+};
+
+static void
+backlight_hook(void)
+{
+	Class bsc = objc_getClass("BrightnessSystemClient");
+	Class sbc = objc_getClass("SBBacklightController");
+	Method m;
+	bool bsc_set = false, bsc_get = false, sb_anim = false, sb_state = false;
+
+	if (!bl_available()) {
+		return;
+	}
+	if (bsc != NULL) {
+		m = class_getInstanceMethod(bsc, sel_registerName("setProperty:forKey:"));
+		if (m != NULL) {
+			original_bsc_set_property = (BOOL (*)(id, SEL, id, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)bsc_set_property);
+			bsc_set = true;
+		}
+		m = class_getInstanceMethod(bsc, sel_registerName("copyPropertyForKey:"));
+		if (m != NULL) {
+			original_bsc_copy_property = (id (*)(id, SEL, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)bsc_copy_property);
+			bsc_get = true;
+		}
+	}
+	if (sbc != NULL) {
+		m = class_getInstanceMethod(sbc, sel_registerName("_animateBacklightToFactor:duration:source:completion:"));
+		if (m != NULL) {
+			original_sb_animate_backlight = (void (*)(id, SEL, float, double, long long, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)sb_animate_backlight);
+			sb_anim = true;
+		}
+		m = class_getInstanceMethod(sbc, sel_registerName("setBacklightState:source:animated:completion:"));
+		if (m != NULL) {
+			original_sb_set_backlight_state = (void (*)(id, SEL, long long, long long, BOOL, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)sb_set_backlight_state);
+			sb_state = true;
+		}
+	}
+	say("hakios: backlight: bsc_set=%d bsc_get=%d sb_anim=%d sb_state=%d\n",
+	    bsc_set, bsc_get, sb_anim, sb_state);
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -2030,6 +2297,7 @@ hakios_springboard_init(void)
 	cellular_hook();
 	wifi_hook();
 	status_bar_hook();
+	backlight_hook();
 	say("hakios: battery UI: shows%% %s, set-shows%% %s, bolt %s, chargePercent %s, setChargePercent %s, lockscreen ring %s\n",
 	    original_battery_view_shows_percentage ? "ok" : "NO",
 	    original_battery_view_set_shows_percentage ? "ok" : "NO",
