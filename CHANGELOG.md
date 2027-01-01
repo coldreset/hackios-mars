@@ -1,5 +1,11 @@
 ## 2027-01-01
 
+- audio/camera (`t112`–`t115`, **fixed choppy/dropped audio in recorded videos**):
+  - Fixed three root causes in `userland/src/inject_media.c`'s `BWAudioSourceNode` handler:
+    1. Eliminated dual-stream interleaving where `~20%` `minor 0` (`HakiosAudio.driver`) live buffers and `~80%` oversized silence-timer buffers alternated two separate mic cursors and PTS timelines every `~85 ms` (`t114`: `good=158, r=601, el=16549 ms, au=12810 ms, snap=1`); all `AudioSource` buffers now route through one unified `/dev/hakios-mic-tap` stream with one strictly monotonic `g_synth_pts`.
+    2. Replaced the `21.000 ms` rate gate (`1.5%` faster than `940/44100 = 21.315 ms`) and direct reads with a drift-free `pkt_ns` deadline and a `16384`-frame `48 kHz` local FIFO pulling `1920`-frame chunks (`TAP_PREBUF=3840`, `TAP_TRIM=7680`, aligned with `hakios.mic_ring.h` `KEEP=1920` so reads never unprime/zero-pad).
+    3. Replaced per-packet nearest-neighbor resampling with phase-continuous linear interpolation (`48 kHz -> sr`).
+  - Rebuilt `libhakios.media.dylib` with OpenH264 (`721K`) and verified live on `mars` (`t115`, pure RAM, `root-t115.apfs`, `XL_FOLLOW=10 XL_FOLLOW_KEEP=1`): **`el=19229 ms` vs `au=19204 ms` (`0.13%` delta)**, **`dry=0`, `trim=0`, `snap=0`, `maxg=47 ms`**, kernel `mic`: `0 skipped / 0 dry` over `100.3 s`, `mars-sound`: `0 underflows`, smooth continuous playback confirmed.
 - backlight/display (`t108`–`t111`, **fixed Control Center brightness slider**):
   - Added lazy `objc_addLoadImageFunc` registration for `BrightnessSystem` (`backboardd`, `userland/src/inject.c`) and for `BrightnessSystemClient`, `SBBacklightController`, and `CCUIDisplayModuleViewController` (`SpringBoard`, `userland/src/inject_sb.c`).
   - Targeted `CCUIDisplayModuleViewController` directly (replacing an earlier `CCUIDisplayBackgroundViewController` mismatch) with type-encoding-checked hooks on `_canAdjustBrightness` (`YES` when `hw.backlight.power` is present), `_updateBrightnessControlAvailability` (ensures `sliderView` stays enabled/interactive), `currentBrightness` (`hw.backlight.level / 1000`), and `_sliderEditingDidBegin:` / `_sliderEditingDidEnd:` / `_sliderValueDidChange:` (writes `hw.backlight.level` directly, bypassing dyld shared-cache calls that skip `__DATA,__interpose`).

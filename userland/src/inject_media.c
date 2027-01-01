@@ -427,7 +427,8 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 	if (cname != NULL && strstr(cname, "AudioSource") != NULL) {
 		{
 			static CMTime g_synth_pts = { 0, 0, 0, 0 };
-			static unsigned n_synth;
+			static unsigned n_synth, g_good_cnt, g_pts_snap;
+			static uint64_t g_tap_t0_ns, g_tap_prev_ns, g_tap_max_gap_ms, g_tap_audio_ns;
 			CMItemCount ns = CMSampleBufferGetNumSamples(sb);
 			CMTime orig_pt = CMSampleBufferGetPresentationTimeStamp(sb);
 			CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
@@ -435,24 +436,19 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 			double hn = CMTIME_IS_NUMERIC(host_now) ? CMTimeGetSeconds(host_now) : -1.0;
 			bool bad = (ns <= 0 || ns > 4096 || (hn >= 0.0 && (op < 0.0 || op < hn - 1.0 || op > hn + 1.0)));
 			if (!bad) {
-				static bool g_audio_good_logged;
-				if (!g_audio_good_logged) {
-					g_audio_good_logged = true;
-					say("hakios: mediaserverd: AudioSource live buffer ns=%ld pts=%.3f host=%.3f\n",
-					    (long)ns, op, hn);
+				g_good_cnt++;
+				if (g_good_cnt == 1 || g_good_cnt % 200 == 0) {
+					say("hakios: mediaserverd: AudioSource unified live #%u ns=%ld pts=%.3f host=%.3f\n",
+					    g_good_cnt, (long)ns, op, hn);
 				}
-				CMTime dur = CMSampleBufferGetDuration(sb);
-				if (CMTIME_IS_NUMERIC(orig_pt) && CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.0) {
-					g_synth_pts = CMTimeAdd(orig_pt, dur);
-				}
-				g_last_aemit_ns = hakios_now_ns();
-			} else {
-				uint64_t now = hakios_now_ns();
-				if (g_last_aemit_ns != 0 && now - g_last_aemit_ns < 21000000ULL) {
-					g_aemit_dropped++;
-					return;
-				}
-				g_last_aemit_ns = now;
+			}
+			/*
+			 * Always feed ONE unified stream from /dev/hakios-mic-tap with ONE monotonic PTS.
+			 * On mars, BWAudioSourceNode interleaves ~20% 940-sample minor-0 buffers with ~80%
+			 * oversized silence-timer buffers; passing both streams through mixed two different
+			 * mic cursors and jumped PTS back and forth every ~85 ms (t114: good=158, r=601).
+			 */
+			{
 				CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
 				const AudioStreamBasicDescription *asbd = fd != NULL ? CMAudioFormatDescriptionGetStreamBasicDescription(fd) : NULL;
 				if (fd == NULL || asbd == NULL || asbd->mFormatID != 0x6c70636d || asbd->mBytesPerFrame == 0) {
@@ -462,7 +458,25 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 				CMItemCount clean_ns = (sr >= 47000) ? 1024 : 940;
 				size_t bpf = (size_t)asbd->mBytesPerFrame;
 				size_t blen = (size_t)clean_ns * bpf;
-				if (g_synth_pts.timescale == 0 || (hn >= 0.0 && fabs(CMTimeGetSeconds(g_synth_pts) - hn) > 0.5)) {
+				uint64_t pkt_ns = ((uint64_t)clean_ns * 1000000000ULL) / (uint64_t)sr;
+				uint64_t now = hakios_now_ns();
+				static uint64_t g_next_aemit_ns;
+				if (g_next_aemit_ns != 0 && now + 500000ULL < g_next_aemit_ns) {
+					g_aemit_dropped++;
+					return;
+				}
+				if (g_next_aemit_ns == 0 || now > g_next_aemit_ns + 100000000ULL) {
+					g_next_aemit_ns = now + pkt_ns;
+				} else {
+					g_next_aemit_ns += pkt_ns;
+				}
+				g_last_aemit_ns = now;
+				if (g_synth_pts.timescale == 0 || (hn >= 0.0 && fabs(CMTimeGetSeconds(g_synth_pts) - hn) > 3.0)) {
+					if (g_synth_pts.timescale != 0) {
+						g_pts_snap++;
+						say("hakios: mediaserverd: pts snap #%u old=%.3f hn=%.3f\n",
+						    g_pts_snap, CMTimeGetSeconds(g_synth_pts), hn);
+					}
 					g_synth_pts = host_now;
 				}
 				CMBlockBufferRef bb = NULL;
@@ -471,20 +485,39 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 					return;
 				}
 				{
+					enum { TAP_CAP = 16384, TAP_CHUNK = 1920, TAP_PREBUF = 3840, TAP_TRIM = 7680 };
 					static int g_mictap_fd = -1;
 					static uint64_t g_mictap_last_ns;
-					static unsigned g_mictap_reads, g_mictap_nz;
+					static unsigned g_mictap_reads, g_mictap_nz, g_mictap_dry, g_mictap_trim;
 					static uint32_t g_mictap_peak;
-					static bool g_mictap_err;
+					static bool g_mictap_err, g_mictap_primed;
+					static int16_t g_tap_fifo[TAP_CAP];
+					static size_t g_tap_r, g_tap_w, g_tap_avail;
+					static double g_tap_phase;
 					if (g_mictap_fd >= 0 && g_mictap_last_ns != 0 && now - g_mictap_last_ns > 1500000000ULL) {
 						close(g_mictap_fd);
 						g_mictap_fd = -1;
 						g_mictap_err = false;
+						g_mictap_primed = false;
+						g_tap_r = g_tap_w = g_tap_avail = 0;
+						g_tap_phase = 0.0;
+						g_tap_t0_ns = g_tap_prev_ns = g_tap_max_gap_ms = g_tap_audio_ns = 0;
 					}
+					if (g_tap_t0_ns == 0) {
+						g_tap_t0_ns = now;
+					} else if (g_tap_prev_ns != 0) {
+						uint64_t gap_ms = (now - g_tap_prev_ns) / 1000000ULL;
+						if (gap_ms > g_tap_max_gap_ms) g_tap_max_gap_ms = gap_ms;
+					}
+					g_tap_prev_ns = now;
+					g_tap_audio_ns += pkt_ns;
 					if (g_mictap_fd < 0 && !g_mictap_err) {
 						g_mictap_fd = open("/dev/hakios-mic-tap", O_RDONLY | O_NONBLOCK);
 						if (g_mictap_fd < 0) g_mictap_fd = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
 						if (g_mictap_fd >= 0) {
+							g_mictap_primed = false;
+							g_tap_r = g_tap_w = g_tap_avail = 0;
+							g_tap_phase = 0.0;
 							say("hakios: mediaserverd: video audio reading live mic PCM (fd=%d sr=%d ch=%u bpf=%zu)\n",
 							    g_mictap_fd, sr, (unsigned)asbd->mChannelsPerFrame, bpf);
 						} else {
@@ -498,44 +531,89 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 					if (CMBlockBufferGetDataPointer(bb, 0, NULL, &avail, &dst) == 0 && dst != NULL && avail >= blen) {
 						memset(dst, 0, blen);
 						if (g_mictap_fd >= 0 && asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) {
-							int16_t raw[2048];
-							/* Read ~clean_ns scaled from 48 kHz mono int16 mic stream. */
-							size_t want_src = (size_t)(((uint64_t)clean_ns * 48000ULL + (uint64_t)sr / 2) / (uint64_t)sr);
-							if (want_src > 2048) want_src = 2048;
-							ssize_t got_b = read(g_mictap_fd, raw, want_src * sizeof(int16_t));
-							size_t got_n = got_b > 0 ? (size_t)got_b / sizeof(int16_t) : 0;
-							if (got_n > 0) {
+							/* Pull 1920-frame chunks matching hakios.mic_ring.h KEEP so reader never trips dry/unprime. */
+							int16_t raw[TAP_CHUNK];
+							ssize_t last_got_b = 0;
+							for (int pulls = 0; pulls < 4 && g_tap_avail + TAP_CHUNK <= TAP_CAP && (!g_mictap_primed || g_tap_avail < TAP_PREBUF); pulls++) {
+								ssize_t got_b = read(g_mictap_fd, raw, sizeof(raw));
+								last_got_b = got_b;
+								size_t got_n = got_b > 0 ? (size_t)got_b / sizeof(int16_t) : 0;
+								if (got_n == 0) {
+									break;
+								}
+								for (size_t k = 0; k < got_n; k++) {
+									g_tap_fifo[g_tap_w] = raw[k];
+									g_tap_w = (g_tap_w + 1u) % TAP_CAP;
+								}
+								g_tap_avail += got_n;
+							}
+							if (g_tap_avail > TAP_TRIM) {
+								size_t drop = g_tap_avail - TAP_PREBUF;
+								g_tap_r = (g_tap_r + drop) % TAP_CAP;
+								g_tap_avail -= drop;
+								g_mictap_trim += (unsigned)drop;
+							}
+							if (!g_mictap_primed && g_tap_avail >= TAP_PREBUF) {
+								g_mictap_primed = true;
+							}
+							double step = 48000.0 / (double)sr;
+							size_t need = (size_t)(g_tap_phase + step * (double)clean_ns) + 1u;
+							if (g_mictap_primed && g_tap_avail >= 2u) {
+								if (g_tap_avail < need) {
+									g_mictap_dry++;
+								}
 								g_mictap_nz++;
 								bool is_float = (asbd->mFormatFlags & 1u) != 0;
 								bool is_be = (asbd->mFormatFlags & 2u) != 0;
 								unsigned ch = (unsigned)asbd->mChannelsPerFrame;
-								if (!is_be && !is_float && asbd->mBitsPerChannel == 16 && bpf == ch * 2) {
-									int16_t *out = (int16_t *)dst;
-									for (CMItemCount i = 0; i < clean_ns; i++) {
-										size_t si = (size_t)(((uint64_t)i * 48000ULL) / (uint64_t)sr);
-										int16_t smp = (si < got_n) ? raw[si] : 0;
-										uint32_t a = (uint32_t)(smp < 0 ? -smp : smp);
-										if (a > g_mictap_peak) g_mictap_peak = a;
-										out[i * ch] = smp;
-										if (ch == 2) out[i * ch + 1] = smp;
+								int16_t *out16 = (!is_be && !is_float && asbd->mBitsPerChannel == 16 && bpf == ch * 2) ? (int16_t *)dst : NULL;
+								float *outf = (!is_be && is_float && asbd->mBitsPerChannel == 32 && bpf == ch * 4) ? (float *)dst : NULL;
+								static int16_t g_tap_last_smp;
+								for (CMItemCount i = 0; i < clean_ns; i++) {
+									size_t idx = (size_t)g_tap_phase;
+									int16_t smp;
+									if (idx + 1u < g_tap_avail) {
+										double frac = g_tap_phase - (double)idx;
+										int16_t s0 = g_tap_fifo[(g_tap_r + idx) % TAP_CAP];
+										int16_t s1 = g_tap_fifo[(g_tap_r + idx + 1u) % TAP_CAP];
+										double v = (double)s0 + ((double)s1 - (double)s0) * frac;
+										if (v > 32767.0) v = 32767.0;
+										if (v < -32768.0) v = -32768.0;
+										smp = (int16_t)v;
+										g_tap_last_smp = smp;
+										g_tap_phase += step;
+									} else {
+										smp = g_tap_last_smp;
+										g_tap_last_smp = (int16_t)((g_tap_last_smp * 7) / 8);
 									}
-								} else if (!is_be && is_float && asbd->mBitsPerChannel == 32 && bpf == ch * 4) {
-									float *out = (float *)dst;
-									for (CMItemCount i = 0; i < clean_ns; i++) {
-										size_t si = (size_t)(((uint64_t)i * 48000ULL) / (uint64_t)sr);
-										int16_t smp = (si < got_n) ? raw[si] : 0;
-										uint32_t a = (uint32_t)(smp < 0 ? -smp : smp);
-										if (a > g_mictap_peak) g_mictap_peak = a;
+									uint32_t a = (uint32_t)(smp < 0 ? -smp : smp);
+									if (a > g_mictap_peak) g_mictap_peak = a;
+									if (out16 != NULL) {
+										out16[i * ch] = smp;
+										if (ch == 2) out16[i * ch + 1] = smp;
+									} else if (outf != NULL) {
 										float fv = (float)smp / 32768.0f;
-										out[i * ch] = fv;
-										if (ch == 2) out[i * ch + 1] = fv;
+										outf[i * ch] = fv;
+										if (ch == 2) outf[i * ch + 1] = fv;
 									}
 								}
+								size_t adv = (size_t)g_tap_phase;
+								if (adv >= g_tap_avail) adv = g_tap_avail - 1u;
+								g_tap_r = (g_tap_r + adv) % TAP_CAP;
+								g_tap_avail -= adv;
+								g_tap_phase -= (double)adv;
+								if (g_tap_phase < 0.0) g_tap_phase = 0.0;
+							} else if (g_mictap_primed) {
+								g_mictap_dry++;
+								g_mictap_primed = false;
 							}
 							g_mictap_reads++;
 							if (g_mictap_reads % 100 == 1) {
-								say("hakios: mediaserverd: video mic stats reads=%u nz=%u peak=%u last_bytes=%zd\n",
-								    g_mictap_reads, g_mictap_nz, g_mictap_peak, got_b);
+								unsigned el_ms = g_tap_t0_ns ? (unsigned)((now - g_tap_t0_ns) / 1000000ULL) : 0;
+								unsigned au_ms = (unsigned)(g_tap_audio_ns / 1000000ULL);
+								say("hakios: mediaserverd: video mic stats r=%u nz=%u dry=%u trim=%u fifo=%zu pk=%u el=%u au=%u maxg=%llu snap=%u good=%u drop=%u\n",
+								    g_mictap_reads, g_mictap_nz, g_mictap_dry, g_mictap_trim, g_tap_avail, g_mictap_peak,
+								    el_ms, au_ms, (unsigned long long)g_tap_max_gap_ms, g_pts_snap, g_good_cnt, g_aemit_dropped);
 							}
 						}
 					} else {
