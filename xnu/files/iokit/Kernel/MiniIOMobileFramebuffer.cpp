@@ -317,6 +317,251 @@ micros(uint64_t absolute)
  * does not come back with the phone's log), in a thread of its own; off by default.
  */
 static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
+static TUNABLE(uint32_t, gBlDcs, "bl_dcs", 0);
+
+/*
+ * Opt-in read-only probe for Mars (SM8350 / K2_0A_MP) DSI0 backlight path (bl_dcs=1).
+ * Verified offsets: GCC_DISP_AHB=0x00127004, DISPCC_MDSS_CORE_GDSCR=0x0af03000,
+ * DISPCC_MDSS_AHB_CBCR=0x0af02080, DSI0_CTRL=0x0ae94000. Zero hardware writes.
+ */
+#define MARS_GCC_DISP_AHB_PAGE  0x00127000UL
+#define MARS_GCC_DISP_AHB_OFF   0x004
+#define MARS_DISPCC_PAGE        0x0af00000UL
+#define MARS_DISPCC_AHB_OFF     0x2080
+#define MARS_DISPCC_GDSCR_OFF   0x3000
+#define MARS_DSI0_PAGE          0x0ae94000UL
+#define MARS_DSI_HW_VERSION     0x000
+#define MARS_DSI_CTRL           0x004
+#define MARS_DSI_STATUS         0x008
+#define MARS_DSI_CMD_DMA_CTRL   0x03c
+#define MARS_DSI_DMA_BASE       0x048
+#define MARS_DSI_DMA_LEN        0x04c
+#define MARS_DSI_TRIG_CTRL      0x084
+#define MARS_DSI_INT_CTRL       0x110
+#define MARS_DSI_TPG_CTRL       0x15c
+#define MARS_CLK_OFF            (1u << 31)
+#define MARS_GDSC_PWR_ON        (1u << 31)
+#define MARS_DSI_MDP_BUSY       (1u << 2)
+#define MARS_DSI_DMA_DONE       (1u << 0)
+#define MARS_DSI_INT_ERROR      (1u << 24)
+#define MARS_DSI_DMA_TRIGGER    0x090
+#define MARS_DSI_DMA_CTRL_LP    (1u << 26)
+#define MARS_DSI_DMA_CTRL_EMB   (1u << 28)
+#define MARS_DSI_DMA_CTRL_BCAST (3u << 30)
+#define MARS_DSI_TPG_FIFO_MODE  ((1u << 1) | (1u << 2) | (3u << 16))
+#define MARS_DSI_TPG_FIFO_VAL   0x17c
+#define MARS_DSI_TPG_FIFO_RST   0x1ec
+#define MARS_DSI_INT_STATUS_MSK (0x1u | 0x100u | 0x400u | 0x1000u | 0x4000u | 0x10000u | 0x100000u | 0x1000000u)
+#define MARS_BL_RAW_MIN         4u
+#define MARS_BL_RAW_MAX         2047u
+
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+static IOLock * gBlDcsLock;
+static vm_offset_t gBlGccPage;
+static vm_offset_t gBlDispccPage;
+static vm_offset_t gBlDsiPage;
+static uint32_t gBlOrigDmaCtrl;
+static bool gBlDcsActive;
+static bool gBlDcsDisabled;
+static uint32_t gBlDcsSends;
+static uint32_t gBlDcsFails;
+static uint32_t gBlDcsConsecFails;
+static uint32_t gBlDcsLastRaw = 0xffffffffu;
+static uint32_t gBlDcsLogs;
+
+static bool
+blDcsReachable(void)
+{
+	if (gBlGccPage == 0 || gBlDispccPage == 0 || gBlDsiPage == 0) {
+		return false;
+	}
+	if (*(volatile uint32_t *)(gBlGccPage + MARS_GCC_DISP_AHB_OFF) & MARS_CLK_OFF) {
+		return false;
+	}
+	if (!(*(volatile uint32_t *)(gBlDispccPage + MARS_DISPCC_GDSCR_OFF) & MARS_GDSC_PWR_ON)) {
+		return false;
+	}
+	if (*(volatile uint32_t *)(gBlDispccPage + MARS_DISPCC_AHB_OFF) & MARS_CLK_OFF) {
+		return false;
+	}
+	if (!(*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_CTRL) & 1u)) {
+		return false;
+	}
+	return true;
+}
+
+static uint32_t
+blDcsRawFor(int power, int level)
+{
+	if (power <= 0) {
+		return 0;
+	}
+	int eff = level;
+	if (eff < 0) eff = 0;
+	if (eff > 1000) eff = 1000;
+	if (power == 2 && eff > 150) {
+		eff = 150;
+	}
+	uint32_t lo = 16u;
+	return lo + ((uint32_t)eff * (MARS_BL_RAW_MAX - lo)) / 1000u;
+}
+
+static bool
+blDcsSendRaw(uint32_t raw)
+{
+	if (!gBlDcsActive || gBlDcsDisabled || gBlDsiPage == 0) {
+		return false;
+	}
+	if (raw == gBlDcsLastRaw) {
+		return true;
+	}
+	IOLockLock(gBlDcsLock);
+	if (!blDcsReachable()) {
+		gBlDcsFails++;
+		gBlDcsConsecFails++;
+		IOLockUnlock(gBlDcsLock);
+		return false;
+	}
+	/* K2_0A_MP: DCS long write 0x39, 0x51 + 2-byte MSB-first brightness (no DRAM/SMMU needed via TPG FIFO). */
+	uint32_t word0 = 0xc0390003u;
+	uint32_t word1 = 0xff000051u | (((raw >> 8) & 0xffu) << 8) | ((raw & 0xffu) << 16);
+
+	int busy_w = 0;
+	while (busy_w < 400 && (*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_STATUS) & MARS_DSI_MDP_BUSY)) {
+		IODelay(50);
+		busy_w++;
+	}
+	uint32_t ic = *(volatile uint32_t *)(gBlDsiPage + MARS_DSI_INT_CTRL);
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_INT_CTRL) = (ic & ~MARS_DSI_INT_STATUS_MSK) | MARS_DSI_DMA_DONE | MARS_DSI_INT_ERROR;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_CTRL) = 0;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_FIFO_RST) = 1;
+	IODelay(1);
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_FIFO_RST) = 0;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_CTRL) = MARS_DSI_TPG_FIFO_MODE;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_FIFO_VAL) = word0;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_FIFO_VAL) = word1;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_CMD_DMA_CTRL) =
+	    (gBlOrigDmaCtrl & ~(MARS_DSI_DMA_CTRL_BCAST | MARS_DSI_DMA_CTRL_LP)) | MARS_DSI_DMA_CTRL_EMB;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_DMA_LEN) = 8;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_DMA_TRIGGER) = 1;
+
+	int done_w = 0;
+	while (done_w < 1000 && !(*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_INT_CTRL) & MARS_DSI_DMA_DONE)) {
+		IODelay(20);
+		done_w++;
+	}
+	uint32_t ic2 = *(volatile uint32_t *)(gBlDsiPage + MARS_DSI_INT_CTRL);
+	uint32_t st2 = *(volatile uint32_t *)(gBlDsiPage + MARS_DSI_STATUS);
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_CTRL) = 0;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_FIFO_RST) = 1;
+	IODelay(1);
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_TPG_FIFO_RST) = 0;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_CMD_DMA_CTRL) = gBlOrigDmaCtrl;
+	*(volatile uint32_t *)(gBlDsiPage + MARS_DSI_INT_CTRL) = (ic2 & ~MARS_DSI_INT_STATUS_MSK) | MARS_DSI_DMA_DONE;
+
+	bool ok = (done_w < 1000) && ((ic2 & MARS_DSI_INT_ERROR) == 0);
+	if (ok) {
+		gBlDcsSends++;
+		gBlDcsConsecFails = 0;
+		gBlDcsLastRaw = raw;
+	} else {
+		gBlDcsFails++;
+		gBlDcsConsecFails++;
+		if (gBlDcsConsecFails >= 3) {
+			gBlDcsDisabled = true;
+			gBlDcsActive = false;
+			IOLog("backlight-dcs: 3 consecutive errors/timeouts, falling back to soft\n");
+		}
+	}
+	if (gBlDcsLogs < 6) {
+		gBlDcsLogs++;
+		IOLog("backlight-dcs: tpg raw=%u lvl=%d pwr=%d ok=%d bw=%d dw=%d int=%#x st=%#x\n",
+		    raw, gBacklightLevel, gBacklightPower, ok ? 1 : 0, busy_w, done_w, ic2, st2);
+	}
+	IOLockUnlock(gBlDcsLock);
+	return ok;
+}
+
+static bool
+blDcsInitDma(void)
+{
+	if (!blDcsReachable()) {
+		IOLog("backlight-dcs: init: DSI0 unreachable\n");
+		return false;
+	}
+	uint32_t ver = *(volatile uint32_t *)(gBlDsiPage + MARS_DSI_HW_VERSION);
+	uint32_t ctrl = *(volatile uint32_t *)(gBlDsiPage + MARS_DSI_CTRL);
+	if ((ver >> 28) != 2 || ((ver >> 16) & 0xfffu) < 2 || !(ctrl & 1u)) {
+		IOLog("backlight-dcs: init: unsupported ver=%#x ctrl=%#x\n", ver, ctrl);
+		return false;
+	}
+	gBlOrigDmaCtrl = *(volatile uint32_t *)(gBlDsiPage + MARS_DSI_CMD_DMA_CTRL);
+	gBlDcsLock = IOLockAlloc();
+	gBlDcsActive = true;
+	IOLog("backlight-dcs: ready (K2_0A_MP TPG FIFO DCS 0x51 2B MSB) ver=%#x ctrl=%#x dmac=%#x\n",
+	    ver, ctrl, gBlOrigDmaCtrl);
+	return true;
+}
+
+static void
+blDcsProbeOnce(vm_offset_t gcc_page, vm_offset_t dispcc_page, vm_offset_t dsi_page, int round)
+{
+	uint32_t gcc_ahb = *(volatile uint32_t *)(gcc_page + MARS_GCC_DISP_AHB_OFF);
+	if (gcc_ahb & MARS_CLK_OFF) {
+		IOLog("backlight-dcs[%d]: gcc_disp_ahb=%#x (CLK_OFF): stopping, dispcc/dsi NOT touched\n", round, gcc_ahb);
+		return;
+	}
+	uint32_t gdscr = *(volatile uint32_t *)(dispcc_page + MARS_DISPCC_GDSCR_OFF);
+	uint32_t disp_ahb = *(volatile uint32_t *)(dispcc_page + MARS_DISPCC_AHB_OFF);
+	if (!(gdscr & MARS_GDSC_PWR_ON) || (disp_ahb & MARS_CLK_OFF)) {
+		IOLog("backlight-dcs[%d]: gcc_disp_ahb=%#x dispcc_gdscr=%#x dispcc_ahb=%#x (unreachable): dsi NOT touched\n",
+		    round, gcc_ahb, gdscr, disp_ahb);
+		return;
+	}
+	uint32_t ver = *(volatile uint32_t *)(dsi_page + MARS_DSI_HW_VERSION);
+	uint32_t ctrl = *(volatile uint32_t *)(dsi_page + MARS_DSI_CTRL);
+	uint32_t st = *(volatile uint32_t *)(dsi_page + MARS_DSI_STATUS);
+	uint32_t dma_ctrl = *(volatile uint32_t *)(dsi_page + MARS_DSI_CMD_DMA_CTRL);
+	uint32_t dma_base = *(volatile uint32_t *)(dsi_page + MARS_DSI_DMA_BASE);
+	uint32_t dma_len = *(volatile uint32_t *)(dsi_page + MARS_DSI_DMA_LEN);
+	uint32_t trig = *(volatile uint32_t *)(dsi_page + MARS_DSI_TRIG_CTRL);
+	uint32_t intr = *(volatile uint32_t *)(dsi_page + MARS_DSI_INT_CTRL);
+	uint32_t tpg = *(volatile uint32_t *)(dsi_page + MARS_DSI_TPG_CTRL);
+	IOLog("backlight-dcs[%d]: gcc=%#x gdscr=%#x ahb=%#x ver=%u.%u(%#x) ctrl=%#x(%s%s%s) st=%#x dmac=%#x dmab=%#x dmal=%#x trig=%#x int=%#x tpg=%#x\n",
+	    round, gcc_ahb, gdscr, disp_ahb, ver >> 28, (ver >> 16) & 0xfff, ver, ctrl,
+	    (ctrl & 1u) ? "on" : "OFF", (ctrl & 2u) ? ",vid" : "", (ctrl & 4u) ? ",cmd" : "",
+	    st, dma_ctrl, dma_base, dma_len, trig, intr, tpg);
+}
+
+static void
+blDcsProbe(__unused void * arg, __unused wait_result_t wr)
+{
+	gBlGccPage = ml_io_map(MARS_GCC_DISP_AHB_PAGE, 0x1000);
+	gBlDispccPage = ml_io_map(MARS_DISPCC_PAGE, 0x4000);
+	gBlDsiPage = ml_io_map(MARS_DSI0_PAGE, 0x1000);
+	if (gBlGccPage == 0 || gBlDispccPage == 0 || gBlDsiPage == 0) {
+		IOLog("backlight-dcs: ml_io_map failed gcc=%#lx dispcc=%#lx dsi=%#lx\n",
+		    (unsigned long)gBlGccPage, (unsigned long)gBlDispccPage, (unsigned long)gBlDsiPage);
+		return;
+	}
+	if (gBlDcs >= 2) {
+		IOSleep(5000);
+		if (blDcsInitDma()) {
+			blDcsSendRaw(blDcsRawFor(gBacklightPower, gBacklightLevel));
+			gBacklightScale = 256;
+		}
+		IOSleep(50000);
+		IOLog("backlight-dcs: summary active=%d sends=%u fails=%u last_raw=%u lvl=%d pwr=%d\n",
+		    gBlDcsActive ? 1 : 0, gBlDcsSends, gBlDcsFails, gBlDcsLastRaw, gBacklightLevel, gBacklightPower);
+		return;
+	}
+	IOSleep(50000);
+	blDcsProbeOnce(gBlGccPage, gBlDispccPage, gBlDsiPage, 1);
+	IOSleep(25000);
+	blDcsProbeOnce(gBlGccPage, gBlDispccPage, gBlDsiPage, 2);
+}
 #define DPU_INTF1_PAGE          0x0ae34000UL            /* the 16 KB page INTF_1 is in */
 #define DPU_INTF1_OFFSET        0x2000
 #define INTF_TIMING_ENGINE_EN   0x000
@@ -602,6 +847,9 @@ IOMobileFramebuffer::start(IOService * provider)
 		return false;
 	}
 	if (gMeasure && kernel_thread_start(measurePanel, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+	if (gBlDcs >= 1 && kernel_thread_start(blDcsProbe, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 	fLock = IOLockAlloc();
@@ -1954,8 +2202,13 @@ backlight_apply_now(void)
 {
 	uint32_t scale = backlight_compute_scale(gBacklightPower, gBacklightLevel);
 
-	gBacklightScale = scale;
 	gBacklightShown = (int)scale;
+	if (gBlDcsActive && blDcsSendRaw(blDcsRawFor(gBacklightPower, gBacklightLevel))) {
+		/* Real panel hardware controls luminance; leave framebuffer pixels unscaled (zero copy overhead). */
+		gBacklightScale = 256;
+		return;
+	}
+	gBacklightScale = scale;
 	if (scale == 0 && vinfo.v_baseaddr != 0 && vinfo.v_depth == 32) {
 		size_t rowBytes = (size_t)vinfo.v_width * 4;
 		for (uint32_t y = 0; y < (uint32_t)vinfo.v_height; y++) {

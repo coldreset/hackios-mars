@@ -1,5 +1,9 @@
 ## 2027-01-01
 
+- backlight/display (`t116`–`t119`, **native `K2_0A_MP` AMOLED hardware DCS `0x51` backlight via zero-DRAM TPG FIFO**):
+  - Added opt-in **`bl_dcs=1`** (pure read-only `GCC`/`DISPCC`/`DSI0` probe) and **`bl_dcs=2`** (hardware `MIPI DCS 0x51` 2-byte MSB-first long write via `DSI0` TPG command FIFO `0x15c`/`0x17c`/`0x1ec`, `raw=16..2047` when lit / `0` when off) in `xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp` (default `0`).
+  - Uses verified SM8350 / live-DT `mars` offsets (`GCC_DISP_AHB=0x00127004`, `DISPCC_MDSS_AHB=0x0af02080`, `DISPCC_MDSS_GDSCR=0x0af03000`, `DSI0=0x0ae94000`, `bl-max-level=2047`, `bl-inverted-dbv`), requires zero `<4 GB` DRAM/SMMU allocation (avoiding `modem_region`), keeps `gBacklightScale=256` (zero software pixel-scaling overhead) when active, and falls back to `soft` after 3 consecutive errors/timeouts.
+  - Verified live on `mars` (`t116` read-only: `gcc=0x1 gdscr=0xf822f000 ahb=0 ver=2.5 ctrl=0x1f5(on,cmd) dmac=0x14000000`; `t119` `bl_dcs=2`: **`761/761` sends `ok=1`, `dw=0` (<20 us), `fails=0`, `int=0x501`**), real AMOLED luminance confirmed changing smoothly from Control Center slider.
 - audio/camera (`t112`–`t115`, **fixed choppy/dropped audio in recorded videos**):
   - Fixed three root causes in `userland/src/inject_media.c`'s `BWAudioSourceNode` handler:
     1. Eliminated dual-stream interleaving where `~20%` `minor 0` (`HakiosAudio.driver`) live buffers and `~80%` oversized silence-timer buffers alternated two separate mic cursors and PTS timelines every `~85 ms` (`t114`: `good=158, r=601, el=16549 ms, au=12810 ms, snap=1`); all `AudioSource` buffers now route through one unified `/dev/hakios-mic-tap` stream with one strictly monotonic `g_synth_pts`.
