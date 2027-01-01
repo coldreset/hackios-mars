@@ -1,5 +1,8 @@
 ## 2027-01-01
 
+- modem (`t106`–`t107`, **eliminated `CommCenter` 12 s `RESET(4)` loop**):
+  - Added ring-buffer-immune `wds-prof summary` (`WDS 0x27/0x28/0x30`) in `drivers/modem/hakios.mars_qbb_reference.cpp` and `drivers/modem/hakios.mpss.c`, pinpointing repeated `WDS 0x28` (`3GPP2` `p1/255` -> `err 0x51`) and `WDS 0x30` (`err 0xf`) failures alongside dynamic `5:CTNET` profile appearance.
+  - Intercepted `WDS 0x28` (strictly when `profile_type=1, profile_idx=255`) and `WDS 0x30` in `CBQ_TO_MODEM` returning `QMI OK`. Verified on `mars` (`t107`, pure RAM, `root-t99.apfs`, `XL_SECS=140`): **`reset_blk` dropped `11 -> 1`**, **`activations` dropped `11 -> 2`** (flat `90s..130s`, `dropped 0/0`, `board calls 63 -> 18`), and **`pdp_ip0` (`mux=1`) came up cleanly (`active families 1`)**.
 - modem (`t102`–`t105`, `CBQ_TO_MODEM` Apple-private `0x55xx` interception, `profile 2 "IMS"` `s20=e0`, `ND` claim & `DCM IND 0x20` verified):
   - Added `CBQ_TO_MODEM` interception in `drivers/modem/hakios.mars_qbb_reference.cpp` for Apple-private `NAS 0x5556/0x5557/0x5562/0x5566/0x5567`, `WDS 0x5564`, and `DMS 0x5557/0x555c` (returning `QMI OK`), eliminating all `err 0x47` (`pnp.qmi` / `Baseband rejected`) and `err 0x39` replies (`t105`).
   - Added post-`IND 0x20` `IMSS 0x8f` (`26/27=5, 23=0, {10:1,11:0,14:1}`) + `1s/3s/6s/10s` `IMSA 0x20/0x21` polling, early `WDS` trigger on service arrival, and `cc-reset` / `ims-ev post` shutdown summaries in `drivers/modem/hakios.mpss.c`.

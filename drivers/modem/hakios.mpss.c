@@ -10813,6 +10813,8 @@ hakios_mpss_stop(void)
 			uint32_t _rblk = 0, _acts = 0;
 			hakios_qbb_get_reset_stats(&_rblk, &_acts);
 			tell("mpss: cc-reset summary: reset_blk=%u activations=%u\n", _rblk, _acts);
+			extern const char *hakios_qbb_get_wds_prof_log(void);
+			tell("mpss: wds-prof summary: [%s]\n", hakios_qbb_get_wds_prof_log());
 		}
 		tell("mpss: the modem is off: it had been up%s (node %u, %u services; NAS %s, %s, %u bars), it %s, and TrustZone %s\n",
 		    linked ? " and linked" : ", NOT LINKED", node, services, nas.connected ? "there" : "NOT THERE", nas.state.registered ?

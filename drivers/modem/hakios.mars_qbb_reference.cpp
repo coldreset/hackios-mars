@@ -174,6 +174,8 @@ static uint32_t bb_dms_reset_blk;
 
 struct bb_wds_ev { uint16_t sec, msg, txn, err; uint8_t dir, svc, type; };
 static struct bb_wds_ev bb_wds_evs[32];
+static char bb_wds_prof_log[256];
+static uint32_t bb_wds_prof_at, bb_wds_prof_n;
 static uint32_t bb_wds_ev_n;
 static uint32_t bb_wds_start_n, bb_wds_bind_n, bb_wda_n, bb_dpm_n;
 
@@ -437,6 +439,21 @@ static void bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32
       bb_ns_sig_radio = best_radio;
       bb_ns_bars = (bb_ns_reg == 1) ? bb_ns_bars_for(best_dbm) : 0;
     }
+  }
+  if (service == 1u && (message == 0x27u || message == 0x28u || message == 0x30u) &&
+      (type == 0u || type == 2u) && bb_wds_prof_n < 12u && bb_wds_prof_at + 28u < sizeof(bb_wds_prof_log)) {
+    const uint8_t *v = nullptr; uint16_t vl = 0;
+    int pt = -1, pi = -1;
+    char apn[20] = "";
+    if (bb_qmi_tlv(sdu, n, 0x01u, &v, &vl) && vl >= 2u) { pt = (int)v[0]; pi = (int)v[1]; }
+    if (bb_qmi_tlv(sdu, n, 0x14u, &v, &vl) && vl > 0u && vl < sizeof(apn)) {
+      memcpy(apn, v, vl); apn[vl] = 0;
+    }
+    int w = snprintf(bb_wds_prof_log + bb_wds_prof_at, sizeof(bb_wds_prof_log) - bb_wds_prof_at,
+        "%s%c%x:p%d/%d:e%x:%s", bb_wds_prof_n ? "," : "", type == 0u ? 'H' : 'R',
+        message, pt, pi, error, apn[0] ? apn : "-");
+    if (w > 0) bb_wds_prof_at += (uint32_t)w;
+    bb_wds_prof_n++;
   }
   printf("COACHZ qmi: %s ch %u svc 0x%x cid %u type %u msg 0x%x txn %u len %u err 0x%x n %u t %u\n",
          dir, channel, service, cid, type, message, txn, n, error, count, bb_now_ms());
@@ -842,8 +859,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     }
     if (r.len >= 7u) {
       const uint32_t _m = (uint32_t)(data[CBQ_HDR + 3] | (data[CBQ_HDR + 4] << 8));
+      bool _w28_3gpp2_255 = false;
+      if (r.service == 0x01u && _m == 0x28u) {
+        const uint8_t *_tv = nullptr; uint16_t _tl = 0;
+        if (bb_qmi_tlv(data + CBQ_HDR, r.len, 0x01u, &_tv, &_tl) && _tl >= 2u && _tv[0] == 1u && _tv[1] == 255u) {
+          _w28_3gpp2_255 = true;
+        }
+      }
       if ((r.service == 0x03u && (_m == 0x5556u || _m == 0x5557u || _m == 0x5562u || _m == 0x5566u || _m == 0x5567u)) ||
-          (r.service == 0x01u && _m == 0x5564u) ||
+          (r.service == 0x01u && (_m == 0x5564u || _m == 0x30u || _w28_3gpp2_255)) ||
           (r.service == 0x02u && (_m == 0x5557u || _m == 0x555cu))) {
         const uint32_t n = cbq_private_answer(data + CBQ_HDR, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
         if (n) bb_push(channel, bb_out, n);
@@ -2261,6 +2285,12 @@ hakios_qbb_get_reset_stats(uint32_t *reset_blk, uint32_t *activations)
 {
   if (reset_blk) *reset_blk = bb_dms_reset_blk;
   if (activations) *activations = bb_activations;
+}
+
+extern "C" const char *
+hakios_qbb_get_wds_prof_log(void)
+{
+  return bb_wds_prof_log[0] ? bb_wds_prof_log : "none";
 }
 
 extern "C" void
