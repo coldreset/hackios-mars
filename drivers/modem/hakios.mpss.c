@@ -6205,6 +6205,12 @@ static uint16_t ims_ev_txn = 0x700;
 static int ims_ev_imss_arr, ims_ev_imss_bind = -1;
 static uint32_t ims_ev_imss_8f_ok, ims_ev_imss_8f_err;
 static int ims_ev_imsa_arr, ims_ev_imsa_bind = -1, ims_ev_imsa_ind = -1, ims_ev_imsa_st = -1;
+static int ims_ev_post_imss = -1;
+static uint32_t ims_ev_imsa_s16, ims_ev_imsa_s17;
+static char ims_ev_imsa_rsp_log[192];
+static size_t ims_ev_imsa_rsp_at;
+static uint32_t ims_ev_imsa_rsp_n;
+static int ims_ev_imsa_st_max = -1;
 static uint32_t ims_ev_imsa_ind_n;
 static char ims_ev_imsa_log[192];
 static size_t ims_ev_imsa_at;
@@ -6318,8 +6324,8 @@ ims_ev_imsa_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t
 	if (m[0] == 4) {
 		ims_ev_imsa_ind_n++;
 		int st = -1;
-		if (msg == 0x23 && (v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl >= 1) { st = (int)v[0]; ims_ev_imsa_st = st; }
-		if (msg == 0x23 && (v = imsd_dcm_tlv(m, len, 0x11, &vl)) != NULL && vl >= 4) { st = (int)(v[0] | ((uint32_t)v[1] << 8)); ims_ev_imsa_st = st; }
+		if (msg == 0x23 && (v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl >= 1) { st = (int)v[0]; ims_ev_imsa_st = st; if (st > ims_ev_imsa_st_max) ims_ev_imsa_st_max = st; }
+		if (msg == 0x23 && (v = imsd_dcm_tlv(m, len, 0x11, &vl)) != NULL && vl >= 4) { st = (int)(v[0] | ((uint32_t)v[1] << 8)); ims_ev_imsa_st = st; if (st > ims_ev_imsa_st_max) ims_ev_imsa_st_max = st; }
 		if (msg == 0x24 && (v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 1) { st = (int)v[0]; ims_ev_imsa_st = st; }
 		if (ims_ev_imsa_logged < 16 && ims_ev_imsa_at + 12 < sizeof(ims_ev_imsa_log)) {
 			ims_ev_imsa_at += (size_t)snprintf(ims_ev_imsa_log + ims_ev_imsa_at, sizeof(ims_ev_imsa_log) - ims_ev_imsa_at,
@@ -6347,8 +6353,27 @@ ims_ev_imsa_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t
 			ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x20, NULL, 0);
 		}
 	} else if (msg == 0x20) {
-		if ((v = imsd_dcm_tlv(m, len, 0x12, &vl)) != NULL && vl >= 4) ims_ev_imsa_st = (int)(v[0] | ((uint32_t)v[1] << 8));
-		else if ((v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 1) ims_ev_imsa_st = (int)v[0];
+		int st = -1, e11 = -1;
+		if ((v = imsd_dcm_tlv(m, len, 0x12, &vl)) != NULL && vl >= 4) st = (int)(v[0] | ((uint32_t)v[1] << 8));
+		else if ((v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 1) st = (int)v[0];
+		if ((v = imsd_dcm_tlv(m, len, 0x11, &vl)) != NULL && vl >= 2) e11 = (int)(v[0] | ((uint16_t)v[1] << 8));
+		if (st >= 0) {
+			ims_ev_imsa_st = st;
+			if (st > ims_ev_imsa_st_max) ims_ev_imsa_st_max = st;
+		}
+		if (ims_ev_imsa_rsp_n < 12 && ims_ev_imsa_rsp_at + 18 < sizeof(ims_ev_imsa_rsp_log)) {
+			ims_ev_imsa_rsp_at += (size_t)snprintf(ims_ev_imsa_rsp_log + ims_ev_imsa_rsp_at,
+			    sizeof(ims_ev_imsa_rsp_log) - ims_ev_imsa_rsp_at,
+			    "%sr20:%d/e%x", ims_ev_imsa_rsp_n ? "," : "", st, (unsigned)e11);
+			ims_ev_imsa_rsp_n++;
+		}
+	} else if (msg == 0x21) {
+		if ((v = imsd_dcm_tlv(m, len, 0x16, &vl)) != NULL && vl >= 4) {
+			ims_ev_imsa_s16 = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+		}
+		if ((v = imsd_dcm_tlv(m, len, 0x17, &vl)) != NULL && vl >= 4) {
+			ims_ev_imsa_s17 = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+		}
 	}
 }
 
@@ -6511,9 +6536,27 @@ ims_ev_nd_thread(void *param, wait_result_t wr)
 	ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
 	delay_for_interval(300, NSEC_PER_MSEC);
 	ims_ev_send_dcm_ind(ims_ev_nd_addr);
-	if (ims_ev_imsa_port != NULL && ims_ev_imsa_peer != 0) {
-		ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x20, NULL, 0);
-		ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x21, NULL, 0);
+	/* Match ios-hyper-gsi:10624 imss_settings_send() right after IMS PDN comes up */
+	if (ims_ev_imss_port != NULL && ims_ev_imss_peer != 0) {
+		static const uint8_t s26[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 5, 0, 0, 0 };
+		static const uint8_t s27[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 5, 0, 0, 0 };
+		static const uint8_t s23[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 1, 0, 0 };
+		static const uint8_t svc[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 0, 0x14, 1, 0, 1 };
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s26, sizeof(s26));
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s27, sizeof(s27));
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s23, sizeof(s23));
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, svc, sizeof(svc));
+		ims_ev_post_imss = 1;
+	} else {
+		ims_ev_post_imss = 0;
+	}
+	static const uint32_t delays_ms[] = { 1000, 2000, 3000, 4000 };
+	for (unsigned i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++) {
+		delay_for_interval(delays_ms[i], NSEC_PER_MSEC);
+		if (ims_ev_imsa_port != NULL && ims_ev_imsa_peer != 0) {
+			ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x20, NULL, 0);
+			ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x21, NULL, 0);
+		}
 	}
 	thread_terminate(current_thread());
 }
@@ -6658,7 +6701,7 @@ ims_ev_wds_try_dial(void)
 static void
 ims_ev_wds_trigger(void)
 {
-	if (!ims_ev_enabled || ims_ev_wds_started || ims_ev_wds_port == NULL || ims_ev_wds_peer == 0) {
+	if (!ims_ev_enabled || (ims_ev_wds_started && ims_ev_wds_a2 <= 0) || ims_ev_wds_port == NULL || ims_ev_wds_peer == 0) {
 		return;
 	}
 	ims_ev_wds_started = true;
@@ -6677,6 +6720,8 @@ ims_ev_wds_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t ins
 	ims_ev_wds_arr = 1;
 	ims_ev_wds_node = node;
 	ims_ev_wds_peer = port;
+	if (ims_ev_wds_a2 != 0) ims_ev_wds_started = false;
+	ims_ev_wds_trigger();
 }
 
 static bool
@@ -10758,9 +10803,16 @@ hakios_mpss_stop(void)
 				tell("mpss: ims-ev profiles: [%s]\n", ims_ev_profiles[0] ? ims_ev_profiles : "none");
 				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d ind=%d\n",
 				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg, ims_ev_ind_sent);
+				tell("mpss: ims-ev post: imss8f=%d st_max=%d s16=%u s17=%u rsps=[%s]\n",
+				    ims_ev_post_imss, ims_ev_imsa_st_max, ims_ev_imsa_s16, ims_ev_imsa_s17,
+				    ims_ev_imsa_rsp_log[0] ? ims_ev_imsa_rsp_log : "none");
 			}
 			tell("mpss: wds-ims summary: r0=%d srad=%d b=e%x f=e%x s=e%x h=%#x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d\n",
 			    _r0, _srad, _wb, _wf, _ws, _wh, _rsn, _vt, _vc, _gs, _ip4, _ip6, _pc, _mtu);
+			extern void hakios_qbb_get_reset_stats(uint32_t *reset_blk, uint32_t *activations);
+			uint32_t _rblk = 0, _acts = 0;
+			hakios_qbb_get_reset_stats(&_rblk, &_acts);
+			tell("mpss: cc-reset summary: reset_blk=%u activations=%u\n", _rblk, _acts);
 		}
 		tell("mpss: the modem is off: it had been up%s (node %u, %u services; NAS %s, %s, %u bars), it %s, and TrustZone %s\n",
 		    linked ? " and linked" : ", NOT LINKED", node, services, nas.connected ? "there" : "NOT THERE", nas.state.registered ?

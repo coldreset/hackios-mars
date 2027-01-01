@@ -840,6 +840,16 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (n) bb_push(channel, bb_out, n);
       break;
     }
+    if (r.len >= 7u) {
+      const uint32_t _m = (uint32_t)(data[CBQ_HDR + 3] | (data[CBQ_HDR + 4] << 8));
+      if ((r.service == 0x03u && (_m == 0x5556u || _m == 0x5557u || _m == 0x5562u || _m == 0x5566u || _m == 0x5567u)) ||
+          (r.service == 0x01u && _m == 0x5564u) ||
+          (r.service == 0x02u && (_m == 0x5557u || _m == 0x555cu))) {
+        const uint32_t n = cbq_private_answer(data + CBQ_HDR, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+        if (n) bb_push(channel, bb_out, n);
+        break;
+      }
+    }
     bb_to_modem(r, data + CBQ_HDR);
     break;
   case CBQ_PRIVATE: {
@@ -2245,6 +2255,13 @@ extern "C" void coachz_baseband_report(unsigned second)
   if (pub_nas) hakios_mpss_set_native_nas(p_reg, p_mcc, p_mnc, p_op, p_radio, p_dbm, p_bars);
 }
 
+
+extern "C" void
+hakios_qbb_get_reset_stats(uint32_t *reset_blk, uint32_t *activations)
+{
+  if (reset_blk) *reset_blk = bb_dms_reset_blk;
+  if (activations) *activations = bb_activations;
+}
 
 extern "C" void
 hakios_qbb_get_wds_ims_summary(int *r0, int *srad, int *b, int *f, int *s,

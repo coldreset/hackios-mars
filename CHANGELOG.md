@@ -1,3 +1,11 @@
+## 2027-01-01
+
+- modem (`t102`–`t105`, `CBQ_TO_MODEM` Apple-private `0x55xx` interception, `profile 2 "IMS"` `s20=e0`, `ND` claim & `DCM IND 0x20` verified):
+  - Added `CBQ_TO_MODEM` interception in `drivers/modem/hakios.mars_qbb_reference.cpp` for Apple-private `NAS 0x5556/0x5557/0x5562/0x5566/0x5567`, `WDS 0x5564`, and `DMS 0x5557/0x555c` (returning `QMI OK`), eliminating all `err 0x47` (`pnp.qmi` / `Baseband rejected`) and `err 0x39` replies (`t105`).
+  - Added post-`IND 0x20` `IMSS 0x8f` (`26/27=5, 23=0, {10:1,11:0,14:1}`) + `1s/3s/6s/10s` `IMSA 0x20/0x21` polling, early `WDS` trigger on service arrival, and `cc-reset` / `ims-ev post` shutdown summaries in `drivers/modem/hakios.mpss.c`.
+  - **Verified full `modem_ims_ev=1` IMS PDN + ND claim + `DCM IND 0x20` loop on `mars` (`t103`)**: `a2=e0 -> af=e0 -> f=e0 -> s20=e0 (tries=1, profile 2 "IMS") -> gs=e0 -> ip6=1 mtu=1432 -> nd=(ready=1 dl=1 rs=1 dg=1 ind=0)`, with `reset_blk` dropping `11 -> 4` and `activations` `11 -> 6`.
+  - Confirmed 14/14 correlation across `t91`–`t105`: `profile 6 = CTNET` appears live between `WDS` arrival (`6:e51`) and `MCFG` (`6:CTNET:t3:e0`), coinciding with `pdp=0 (0x33)` and `s20=ee (9/1)`.
+
 ## 2026-12-31
 
 - modem (`modem_ims_ev=1` event-driven `IMSS/IMSA/WDS` state machine & 3GPP profile scan, `t88`–`t96`, default off):
