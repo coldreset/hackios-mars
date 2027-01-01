@@ -6224,6 +6224,100 @@ static int ims_ev_wds_2b = -1, ims_ev_wds_20 = -1, ims_ev_wds_rsn = -1, ims_ev_w
 static int ims_ev_wds_2d = -1, ims_ev_wds_ip6, ims_ev_wds_mtu;
 static bool ims_ev_wds_started;
 static bool ims_ev_wds_20_inflight;
+static char ims_ev_imsa_err_msg[96];
+static char ims_ev_imsa_20_raw[96];
+static int ims_ev_ipa_37_sent = -1;
+static int ims_ev_ipa_37_err = -1;
+static uint16_t ims_ev_ipa_37_txn = 0x555;
+static int ims_ev_ipa_4e_sent = -1;
+static int ims_ev_ipa_4e_err = -1;
+static char ims_ev_s20_log[160];
+static size_t ims_ev_s20_at;
+static bool ims_ev_full;
+static int ims_ev_imss_full_ok, ims_ev_imss_full_err;
+static uint16_t ims_ev_imss_full_err_msg;
+static bool ims_ev_kick_en;
+static volatile int ims_ev_kick_done;
+static bool ims_ev_dms_rst_en;
+static struct hakios_qrtr_port *ims_ev_dms_port;
+static uint32_t ims_ev_dms_node, ims_ev_dms_peer;
+static int ims_ev_dms_lpm_err = -1, ims_ev_dms_on_err = -1;
+static int ims_ev_dms_step;
+static struct hakios_qrtr_port *ims_ev_nas_port;
+static uint32_t ims_ev_nas_node, ims_ev_nas_peer;
+static int ims_ev_nas2e_sent = -1, ims_ev_nas2e_err = -1;
+static int ims_ev_imsa_ind2_sent;
+/* QMI IPA 0x37 TLVs as HyperOS sent them (logs/android-ims/imscap5.txt, 68.706985 s), 1042 bytes */
+static const uint8_t ipa_filter_ex_android[1042] = {
+	0x10, 0x0f, 0x04, 0x06, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
+	0x00, 0x00, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00, 0xe0,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
+	0x0c, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00,
+	0x00, 0x00, 0x02, 0x80, 0x00, 0x00, 0x01, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x00, 0x00,
+	0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x08,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x18, 0xff, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x01, 0xff,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x01, 0x18, 0xff, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x01, 0x18, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+	0x00, 0x00, 0x00, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x01,
+};
+
+
 static uint32_t ims_ev_wds_tries;
 static uint64_t ims_ev_wds_last_ms;
 static bool ims_ev_enabled;
@@ -6288,10 +6382,25 @@ ims_ev_imss_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t
 			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s2c, sizeof(s2c));
 			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, svc, sizeof(svc));
 			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s23, sizeof(s23));
+			if (ims_ev_full) {
+				static const uint8_t cfg[] = { 0x01, 2, 0, 0x8f, 0 };
+				static const uint8_t ind[] = { 0x11, 1, 0, 1, 0x1f, 1, 0, 1, 0x2d, 1, 0, 1, 0x31, 1, 0, 1 };
+				static const char dev[] = "Xiaomi_M2102K1AC_mars";
+				uint8_t dev_tlv[3 + sizeof(dev) - 1] = { 0x01, (uint8_t)(sizeof(dev) - 1), 0 };
+				memcpy(dev_tlv + 3, dev, sizeof(dev) - 1);
+				ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x1e, NULL, 0);
+				ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x1f, cfg, sizeof(cfg));
+				ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x2a, ind, sizeof(ind));
+				ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x90, NULL, 0);
+				ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x89, dev_tlv, sizeof(dev_tlv));
+			}
 		}
 	} else if (msg == 0x8f) {
 		if (err == 0) ims_ev_imss_8f_ok++;
 		else ims_ev_imss_8f_err++;
+	} else if (msg == 0x1e || msg == 0x1f || msg == 0x2a || msg == 0x90 || msg == 0x89 || msg == 0xb8) {
+		if (err == 0) ims_ev_imss_full_ok++;
+		else { ims_ev_imss_full_err++; if (!ims_ev_imss_full_err_msg) ims_ev_imss_full_err_msg = msg; }
 	}
 }
 
@@ -6345,10 +6454,16 @@ ims_ev_imsa_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t
 			static const uint8_t ind[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1, 0x12, 1, 0, 1, 0x13, 1, 0, 1,
 			    0x19, 1, 0, 1, 0x1b, 1, 0, 1, 0x1e, 1, 0, 1, 0x1f, 1, 0, 1, 0x23, 1, 0, 1, 0x25, 1, 0, 1 };
 			ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x22, ind, sizeof(ind));
+			if (ims_ev_full) {
+				static const uint8_t ind2[] = { 0x18, 1, 0, 1 };
+				ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x22, ind2, sizeof(ind2));
+				ims_ev_imsa_ind2_sent = 1;
+			}
 		}
 	} else if (msg == 0x22) {
+		bool first = (ims_ev_imsa_ind != 0);
 		ims_ev_imsa_ind = err;
-		if (err == 0) {
+		if (err == 0 && first) {
 			ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x21, NULL, 0);
 			ims_ev_send(ims_ev_imsa_port, ims_ev_imsa_node, ims_ev_imsa_peer, 0x20, NULL, 0);
 		}
@@ -6357,6 +6472,19 @@ ims_ev_imsa_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t
 		if ((v = imsd_dcm_tlv(m, len, 0x12, &vl)) != NULL && vl >= 4) st = (int)(v[0] | ((uint32_t)v[1] << 8));
 		else if ((v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 1) st = (int)v[0];
 		if ((v = imsd_dcm_tlv(m, len, 0x11, &vl)) != NULL && vl >= 2) e11 = (int)(v[0] | ((uint16_t)v[1] << 8));
+		if (ims_ev_imsa_err_msg[0] == '\0' && (v = imsd_dcm_tlv(m, len, 0x13, &vl)) != NULL && vl > 0) {
+			size_t k = 0;
+			for (size_t i = 0; i < vl && k + 1 < sizeof(ims_ev_imsa_err_msg); i++) {
+				ims_ev_imsa_err_msg[k++] = (v[i] >= 32 && v[i] < 127) ? (char)v[i] : '.';
+			}
+			ims_ev_imsa_err_msg[k] = '\0';
+		}
+		if (e11 > 0 && ims_ev_imsa_20_raw[0] == '\0') {
+			size_t n = len > 32 ? 32 : len, at = 0;
+			for (size_t i = 0; i < n && at + 3 < sizeof(ims_ev_imsa_20_raw); i++) {
+				at += (size_t)snprintf(ims_ev_imsa_20_raw + at, sizeof(ims_ev_imsa_20_raw) - at, "%02x", m[i]);
+			}
+		}
 		if (st >= 0) {
 			ims_ev_imsa_st = st;
 			if (st > ims_ev_imsa_st_max) ims_ev_imsa_st_max = st;
@@ -6514,6 +6642,9 @@ ims_ev_nd_dad(const uint8_t *target)
 	return ims_ev_nd_send(none, group, icmp, sizeof(icmp));
 }
 
+static struct hakios_qrtr_port *ipa_client_port;
+static uint32_t ipa_modem_node, ipa_modem_port;
+
 static void
 ims_ev_nd_thread(void *param, wait_result_t wr)
 {
@@ -6525,16 +6656,55 @@ ims_ev_nd_thread(void *param, wait_result_t wr)
 	local[0] = 0xfe;
 	local[1] = 0x80;
 	memcpy(local + 8, ims_ev_nd_addr + 8, 8);
-	if (!hakios_ipa_data_ready()) {
-		ims_ev_nd_ready = 0;
-		thread_terminate(current_thread());
-		return;
+	uint32_t do_37 = 0;
+	(void)PE_parse_boot_argn("modem_ipa_0x37", &do_37, sizeof(do_37));
+	if (do_37 && ipa_client_port != NULL && ipa_modem_port != 0) {
+		static uint8_t pkt37[7 + sizeof(ipa_filter_ex_android)];
+		uint16_t tx = ims_ev_ipa_37_txn++;
+		pkt37[0] = 0;
+		pkt37[1] = (uint8_t)tx;
+		pkt37[2] = (uint8_t)(tx >> 8);
+		pkt37[3] = 0x37;
+		pkt37[4] = 0x00;
+		pkt37[5] = (uint8_t)sizeof(ipa_filter_ex_android);
+		pkt37[6] = (uint8_t)(sizeof(ipa_filter_ex_android) >> 8);
+		memcpy(pkt37 + 7, ipa_filter_ex_android, sizeof(ipa_filter_ex_android));
+		ims_ev_ipa_37_sent = qrtr_send(ipa_client_port, ipa_modem_node, ipa_modem_port, pkt37, sizeof(pkt37));
+		delay_for_interval(200, NSEC_PER_MSEC);
+	} else if (do_37) {
+		ims_ev_ipa_37_sent = -2;
 	}
-	ims_ev_nd_ready = 1;
-	ims_ev_nd_dl = ims_ev_nd_dad(local) ? 1 : 0;
-	ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
-	ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
-	delay_for_interval(300, NSEC_PER_MSEC);
+	uint32_t do_nd = 1;
+	(void)PE_parse_boot_argn("modem_ims_nd", &do_nd, sizeof(do_nd));
+	if (do_nd == 1) {
+		if (!hakios_ipa_data_ready()) {
+			ims_ev_nd_ready = 0;
+			thread_terminate(current_thread());
+			return;
+		}
+		ims_ev_nd_ready = 1;
+		ims_ev_nd_dl = ims_ev_nd_dad(local) ? 1 : 0;
+		ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
+		ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
+		delay_for_interval(300, NSEC_PER_MSEC);
+	} else if (do_nd == 2) {
+		delay_for_interval(3000, NSEC_PER_MSEC);
+		if (!hakios_ipa_data_ready()) {
+			ims_ev_nd_ready = 0;
+			thread_terminate(current_thread());
+			return;
+		}
+		ims_ev_nd_ready = 2;
+		ims_ev_nd_dl = -3;
+		ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
+		ims_ev_nd_dg = -3;
+		delay_for_interval(300, NSEC_PER_MSEC);
+	} else {
+		ims_ev_nd_ready = 0;
+		ims_ev_nd_dl = -2;
+		ims_ev_nd_rs = -2;
+		ims_ev_nd_dg = -2;
+	}
 	ims_ev_send_dcm_ind(ims_ev_nd_addr);
 	/* Match ios-hyper-gsi:10624 imss_settings_send() right after IMS PDN comes up */
 	if (ims_ev_imss_port != NULL && ims_ev_imss_peer != 0) {
@@ -6549,6 +6719,13 @@ ims_ev_nd_thread(void *param, wait_result_t wr)
 		ims_ev_post_imss = 1;
 	} else {
 		ims_ev_post_imss = 0;
+	}
+	if (ims_ev_full && ims_ev_nas_port != NULL && ims_ev_nas_peer != 0) {
+		static const uint8_t n2e[] = { 0x2e, 4, 0, 1, 0, 0, 0 };
+		ims_ev_send(ims_ev_nas_port, ims_ev_nas_node, ims_ev_nas_peer, 0x33, n2e, sizeof(n2e));
+		ims_ev_nas2e_sent = 1;
+	} else if (ims_ev_full) {
+		ims_ev_nas2e_sent = 0;
 	}
 	static const uint32_t delays_ms[] = { 1000, 2000, 3000, 4000 };
 	for (unsigned i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++) {
@@ -6574,6 +6751,72 @@ ims_ev_nd_start(const uint8_t ipv6[16])
 	if (kernel_thread_start(ims_ev_nd_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
 	}
+}
+
+static void
+ims_ev_dms_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len)
+{
+	const uint8_t *m = data;
+	(void)ctx; (void)node; (void)port;
+	if (len < 7 || m[0] != 2) return;
+	if ((uint16_t)(m[3] | ((uint16_t)m[4] << 8)) == 0x2e) {
+		int e = ims_ev_err(m, len);
+		if (ims_ev_dms_step == 1) ims_ev_dms_lpm_err = e;
+		else if (ims_ev_dms_step == 2) ims_ev_dms_on_err = e;
+	}
+}
+
+static void
+ims_ev_dms_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t inst, uint32_t node, uint32_t port)
+{
+	(void)ctx; (void)ver; (void)inst;
+	if (svc != 0x02) return;
+	if (!arrived) { ims_ev_dms_peer = 0; return; }
+	ims_ev_dms_node = node;
+	ims_ev_dms_peer = port;
+}
+
+static void
+ims_ev_kick_thread(void *param, wait_result_t wr)
+{
+	(void)param; (void)wr;
+	if (ims_ev_dms_rst_en && ims_ev_dms_port != NULL && ims_ev_dms_peer != 0) {
+		static const uint8_t lpm[] = { 0x01, 1, 0, 1 };
+		static const uint8_t online[] = { 0x01, 1, 0, 0 };
+		__atomic_store_n(&ims_ev_dms_step, 1, __ATOMIC_RELEASE);
+		ims_ev_send(ims_ev_dms_port, ims_ev_dms_node, ims_ev_dms_peer, 0x2e, lpm, sizeof(lpm));
+		delay_for_interval(2500, NSEC_PER_MSEC);
+		__atomic_store_n(&ims_ev_dms_step, 2, __ATOMIC_RELEASE);
+		ims_ev_send(ims_ev_dms_port, ims_ev_dms_node, ims_ev_dms_peer, 0x2e, online, sizeof(online));
+		delay_for_interval(1500, NSEC_PER_MSEC);
+		if (ims_ev_imss_port != NULL && ims_ev_imss_peer != 0) {
+			static const uint8_t s26[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 5, 0, 0, 0 };
+			static const uint8_t s27[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 5, 0, 0, 0 };
+			static const uint8_t s23[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 1, 0, 0 };
+			static const uint8_t on[]  = { 0x10, 1, 0, 1, 0x11, 1, 0, 0, 0x14, 1, 0, 1 };
+			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s26, sizeof(s26));
+			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s27, sizeof(s27));
+			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s23, sizeof(s23));
+			ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, on, sizeof(on));
+		}
+		__atomic_store_n(&ims_ev_kick_done, 3, __ATOMIC_RELEASE);
+	} else if (ims_ev_imss_port != NULL && ims_ev_imss_peer != 0) {
+		static const uint8_t off[] = { 0x10, 1, 0, 0, 0x11, 1, 0, 0, 0x14, 1, 0, 0 };
+		static const uint8_t s26[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 5, 0, 0, 0 };
+		static const uint8_t s27[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 5, 0, 0, 0 };
+		static const uint8_t s23[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 1, 0, 0 };
+		static const uint8_t on[]  = { 0x10, 1, 0, 1, 0x11, 1, 0, 0, 0x14, 1, 0, 1 };
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, off, sizeof(off));
+		delay_for_interval(1500, NSEC_PER_MSEC);
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s26, sizeof(s26));
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s27, sizeof(s27));
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, s23, sizeof(s23));
+		ims_ev_send(ims_ev_imss_port, ims_ev_imss_node, ims_ev_imss_peer, 0x8f, on, sizeof(on));
+		__atomic_store_n(&ims_ev_kick_done, 2, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&ims_ev_kick_done, -1, __ATOMIC_RELEASE);
+	}
+	thread_terminate(current_thread());
 }
 
 static void
@@ -6630,14 +6873,44 @@ ims_ev_wds_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t 
 	} else if (msg == 0x20) {
 		ims_ev_wds_20_inflight = false;
 		ims_ev_wds_20 = err;
+		int _r = -1, _vt = -1, _vc = 0;
 		if (err == 0) {
 			static const uint8_t ask[] = { 0x10, 4, 0, 0x18, 0xa2, 0x40, 0x01 };
 			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x2d, ask, sizeof(ask));
 		} else {
-			if ((v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 2) ims_ev_wds_rsn = (int)(v[0] | ((uint16_t)v[1] << 8));
+			if ((v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 2) {
+				_r = (int)(v[0] | ((uint16_t)v[1] << 8));
+				ims_ev_wds_rsn = _r;
+			}
 			if ((v = imsd_dcm_tlv(m, len, 0x11, &vl)) != NULL && vl >= 4) {
-				ims_ev_wds_vt = (int)(v[0] | ((uint16_t)v[1] << 8));
-				ims_ev_wds_vc = (int)(v[2] | ((uint16_t)v[3] << 8));
+				_vt = (int)(v[0] | ((uint16_t)v[1] << 8));
+				_vc = (int)(v[2] | ((uint16_t)v[3] << 8));
+				ims_ev_wds_vt = _vt;
+				ims_ev_wds_vc = _vc;
+			}
+			if ((ims_ev_kick_en || ims_ev_dms_rst_en) && __atomic_exchange_n(&ims_ev_kick_done, 1, __ATOMIC_ACQ_REL) == 0) {
+				thread_t th;
+				ims_ev_wds_last_ms = (uint64_t)(now_us() / 1000ull);
+				if (kernel_thread_start(ims_ev_kick_thread, NULL, &th) == KERN_SUCCESS) {
+					thread_deallocate(th);
+				} else {
+					ims_ev_kick_done = -2;
+				}
+			}
+		}
+		if (ims_ev_s20_at + 32 < sizeof(ims_ev_s20_log)) {
+			static const char *const tags[7] = { "-", "p2", "p2", "ims", "p2a", "p2", "ll" };
+			const char *tag = (ims_ev_wds_tries <= 6) ? tags[ims_ev_wds_tries] : "?";
+			unsigned ts = (unsigned)(now_us() / 1000000ull);
+			if (err == 0) {
+				ims_ev_s20_at += (size_t)snprintf(ims_ev_s20_log + ims_ev_s20_at,
+				    sizeof(ims_ev_s20_log) - ims_ev_s20_at,
+				    "%s%u@%u:%s:e0", ims_ev_s20_at ? "," : "", ims_ev_wds_tries, ts, tag);
+			} else {
+				ims_ev_s20_at += (size_t)snprintf(ims_ev_s20_log + ims_ev_s20_at,
+				    sizeof(ims_ev_s20_log) - ims_ev_s20_at,
+				    "%s%u@%u:%s:e%x/r%d/v%d:%d", ims_ev_s20_at ? "," : "", ims_ev_wds_tries, ts, tag,
+				    (unsigned)err, _r, _vt, _vc);
 			}
 		}
 	} else if (msg == 0x2d) {
@@ -6661,7 +6934,7 @@ ims_ev_wds_try_dial(void)
 	uint64_t now_ms;
 
 	if (!ims_ev_enabled || !ims_ev_wds_started || ims_ev_wds_2b < 0 ||
-	    ims_ev_wds_20 == 0 || ims_ev_wds_20_inflight || ims_ev_wds_tries >= 4 ||
+	    ims_ev_wds_20 == 0 || ims_ev_wds_20_inflight || ims_ev_wds_tries >= 6 ||
 	    ims_ev_wds_port == NULL || ims_ev_wds_peer == 0) {
 		return;
 	}
@@ -6673,14 +6946,15 @@ ims_ev_wds_try_dial(void)
 		}
 	}
 	now_ms = (uint64_t)(now_us() / 1000ull);
-	if (ims_ev_wds_last_ms != 0 && now_ms - ims_ev_wds_last_ms < 5000ull) {
+	uint64_t gap_ms = (ims_ev_wds_tries == 4) ? 20000ull : ((ims_ev_wds_tries == 1 && ims_ev_dms_rst_en) ? 20000ull : ((ims_ev_kick_en && ims_ev_wds_tries == 1) ? 12000ull : 6000ull));
+	if (ims_ev_wds_last_ms != 0 && now_ms - ims_ev_wds_last_ms < gap_ms) {
 		return;
 	}
 	ims_ev_wds_last_ms = now_ms;
 	ims_ev_wds_20_inflight = true;
 	ims_ev_wds_tries++;
 	{
-		if (ims_ev_wds_tries <= 2) {
+		if (ims_ev_wds_tries == 1 || ims_ev_wds_tries == 2 || ims_ev_wds_tries == 5) {
 			static const uint8_t s20_p2[] = {
 			    0x19, 1, 0, 6,        /* IPv6 + profile 2 ("IMS") */
 			    0x31, 1, 0, 2,
@@ -6688,6 +6962,20 @@ ims_ev_wds_try_dial(void)
 			    0x35, 1, 0, 1
 			};
 			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20_p2, sizeof(s20_p2));
+		} else if (ims_ev_wds_tries == 3) {
+			static const uint8_t s20_ims[] = {
+			    0x14, 3, 0, 'i', 'm', 's',
+			    0x19, 1, 0, 6,
+			    0x35, 1, 0, 1
+			};
+			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20_ims, sizeof(s20_ims));
+		} else if (ims_ev_wds_tries == 4) {
+			static const uint8_t s20_p2a[] = {
+			    0x31, 1, 0, 2,        /* profile 2 ("IMS"), auto family */
+			    0x32, 1, 0, 0xff,
+			    0x35, 1, 0, 1
+			};
+			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20_p2a, sizeof(s20_p2a));
 		} else {
 			static const uint8_t s20_ll[] = {
 			    0x14, 9, 0, 'l', 'i', 'n', 'k', 'l', 'o', 'c', 'a', 'l',
@@ -6709,6 +6997,27 @@ ims_ev_wds_trigger(void)
 		static const uint8_t bind[] = { 0x10, 8, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0x11, 1, 0, 2 };
 		ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0xa2, bind, sizeof(bind));
 	}
+}
+
+static void
+ims_ev_nas_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len)
+{
+	const uint8_t *m = data;
+	(void)ctx; (void)node; (void)port;
+	if (len < 7 || m[0] != 2) return;
+	if ((uint16_t)(m[3] | ((uint16_t)m[4] << 8)) == 0x33) {
+		ims_ev_nas2e_err = ims_ev_err(m, len);
+	}
+}
+
+static void
+ims_ev_nas_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t inst, uint32_t node, uint32_t port)
+{
+	(void)ctx; (void)ver; (void)inst;
+	if (svc != 0x03) return;
+	if (!arrived) { ims_ev_nas_peer = 0; return; }
+	ims_ev_nas_node = node;
+	ims_ev_nas_peer = port;
 }
 
 static void
@@ -6797,7 +7106,23 @@ rmtfs_start(void)
 		}
 	}
 	if (option("modem_ims_ev")) {
+		uint32_t full = 0;
+		uint32_t kick = 0, drst = 0;
+		(void)PE_parse_boot_argn("modem_ims_ev_full", &full, sizeof(full));
+		(void)PE_parse_boot_argn("modem_ims_ev_kick", &kick, sizeof(kick));
+		(void)PE_parse_boot_argn("modem_ims_ev_dms_reset", &drst, sizeof(drst));
+		ims_ev_full = (full != 0);
+		ims_ev_kick_en = (kick != 0);
+		ims_ev_dms_rst_en = (drst != 0);
+		if (ims_ev_dms_rst_en && ims_ev_dms_port == NULL) {
+			ims_ev_dms_port = qrtr_open(ims_ev_dms_rx, ims_ev_dms_svc, NULL);
+			if (ims_ev_dms_port != NULL) qrtr_lookup(ims_ev_dms_port, 0x02, 0, 0);
+		}
 		ims_ev_enabled = true;
+		if (ims_ev_full && ims_ev_nas_port == NULL) {
+			ims_ev_nas_port = qrtr_open(ims_ev_nas_rx, ims_ev_nas_svc, NULL);
+			if (ims_ev_nas_port != NULL) qrtr_lookup(ims_ev_nas_port, 0x03, 0, 0);
+		}
 		if (ims_ev_imss_port == NULL) {
 			ims_ev_imss_port = qrtr_open(ims_ev_imss_rx, ims_ev_imss_svc, NULL);
 			if (ims_ev_imss_port != NULL) qrtr_lookup(ims_ev_imss_port, 0x12, 0, 0);
@@ -7781,6 +8106,14 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
 	if (length < 7 || m[0] != QMI_RESPONSE || node != ipa_modem_node || port != ipa_modem_port) {
 		return;
 	}
+	if ((uint16_t)(m[3] | (m[4] << 8)) == 0x37) {
+		ims_ev_ipa_37_err = ims_ev_err(m, length);
+		return;
+	}
+	if ((uint16_t)(m[3] | (m[4] << 8)) == 0x4e) {
+		ims_ev_ipa_4e_err = ims_ev_err(m, length);
+		return;
+	}
 	value = qmi_tlv(m, length, 2, &size);
 	if ((m[3] | m[4] << 8) == IPA_QMI_INIT_DRIVER && value != NULL && size == 4) {
 		uint16_t result = (uint16_t)(value[0] | value[1] << 8), error = (uint16_t)(value[2] | value[3] << 8);
@@ -7788,6 +8121,27 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
 		tell("mpss: ipa: the modem %s our INIT_DRIVER (result %u, error %u)\n", result == 0 ? "ACCEPTS" : "REFUSES", result, error);
 		ipa_driver_ready = result == 0;
 		ipa_init_complete();
+		if (result == 0) {
+			uint32_t do_4e = 0;
+			(void)PE_parse_boot_argn("modem_ipa_0x4e", &do_4e, sizeof(do_4e));
+			if (do_4e && ipa_client_port != NULL && ipa_modem_port != 0) {
+				static const uint8_t android_4e[] = {
+				    0x01, 1, 0, 1, 0x02, 4, 0, 6, 0, 0, 0,
+				    0x03, 4, 0, 0x1c, 0, 0, 0, 0x04, 4, 0, 0x11, 0, 0, 0
+				};
+				uint8_t pkt4e[7 + sizeof(android_4e)];
+				uint16_t tx = ++ims_ev_ipa_37_txn;
+				pkt4e[0] = 0;
+				pkt4e[1] = (uint8_t)tx;
+				pkt4e[2] = (uint8_t)(tx >> 8);
+				pkt4e[3] = 0x4e;
+				pkt4e[4] = 0x00;
+				pkt4e[5] = (uint8_t)sizeof(android_4e);
+				pkt4e[6] = (uint8_t)(sizeof(android_4e) >> 8);
+				memcpy(pkt4e + 7, android_4e, sizeof(android_4e));
+				ims_ev_ipa_4e_sent = qrtr_send(ipa_client_port, ipa_modem_node, ipa_modem_port, pkt4e, sizeof(pkt4e));
+			}
+		}
 	}
 }
 
@@ -10803,9 +11157,16 @@ hakios_mpss_stop(void)
 				tell("mpss: ims-ev profiles: [%s]\n", ims_ev_profiles[0] ? ims_ev_profiles : "none");
 				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d ind=%d\n",
 				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg, ims_ev_ind_sent);
-				tell("mpss: ims-ev post: imss8f=%d st_max=%d s16=%u s17=%u rsps=[%s]\n",
+				tell("mpss: ims-ev post: imss8f=%d st_max=%d s16=%u s17=%u rsps=[%s] f37=(%d/e%x) full=(%d/%d@%#x,i2=%d,n2e=%d/e%x,k=%d,dr=e%x/e%x) s20s=[%s]\n",
 				    ims_ev_post_imss, ims_ev_imsa_st_max, ims_ev_imsa_s16, ims_ev_imsa_s17,
-				    ims_ev_imsa_rsp_log[0] ? ims_ev_imsa_rsp_log : "none");
+				    ims_ev_imsa_rsp_log[0] ? ims_ev_imsa_rsp_log : "none", ims_ev_ipa_37_sent, (unsigned)ims_ev_ipa_37_err,
+				    ims_ev_imss_full_ok, ims_ev_imss_full_err, (unsigned)ims_ev_imss_full_err_msg, ims_ev_imsa_ind2_sent,
+				    ims_ev_nas2e_sent, (unsigned)ims_ev_nas2e_err, ims_ev_kick_done,
+				    (unsigned)ims_ev_dms_lpm_err, (unsigned)ims_ev_dms_on_err,
+				    ims_ev_s20_log[0] ? ims_ev_s20_log : "none");
+				tell("mpss: ims-ev err: msg=\"%s\" raw=%s\n",
+				    ims_ev_imsa_err_msg[0] ? ims_ev_imsa_err_msg : "-",
+				    ims_ev_imsa_20_raw[0] ? ims_ev_imsa_20_raw : "-");
 			}
 			tell("mpss: wds-ims summary: r0=%d srad=%d b=e%x f=e%x s=e%x h=%#x rsn=%d vt=%d vc=%d gs=e%x ip4=%d ip6=%d pc=%d mtu=%d\n",
 			    _r0, _srad, _wb, _wf, _ws, _wh, _rsn, _vt, _vc, _gs, _ip4, _ip6, _pc, _mtu);

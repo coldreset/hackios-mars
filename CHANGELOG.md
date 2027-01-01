@@ -1,5 +1,13 @@
 ## 2027-01-01
 
+- modem/VoLTE (`t120`–`t130`, opt-in diagnostics & recovery flags, default off):
+  - Added opt-in **`modem_ims_nd=0|1|2`** (skip ND / full 3-packet ND / wait 3 s and send single `fe80::ID` RS without `src=::` DAD), **`modem_ipa_0x37=1`** (`QMI IPA 0x37` IPv6 link-local/multicast filter rules), **`modem_ipa_0x4e=1`** (`QMI IPA 0x4e` post-`INIT_DRIVER` probe), **`modem_ims_ev_full=1`** (`IMSS 0x1e/0x1f/0x2a/0x90/0x89` init without rejected `0xb8`, `IMSA 0x22` `ind2`, post-PDN `NAS 0x33 {0x2e: 1}`), **`modem_ims_ev_kick=1`** (`IMSS 0x8f` VoLTE off/on toggle), and **`modem_ims_ev_dms_reset=1`** (`DMS 0x2e` `LPM -> ONLINE` reset on first `WDS 0x20` failure) in `drivers/modem/hakios.mpss.c`.
+  - Expanded `WDS 0x20` retry/telemetry (`s20s=[try@ts:tag:err/r.../v...]`) and `IMSA 0x20` `TLV 0x13` + raw hex error capture (`ims-ev err:`).
+  - Live findings on `mars` (`t120`–`t130`):
+    - **`QMI IPA 0x37` accepted** (`f37=(0/e0)` in `t125`); **`0x4e` rejected** (`e4e=(0/e39)` in `t124`, not needed on SM8350 IPA v4.9).
+    - **`IMSS 0x1e/0x1f/0x2a/0x90/0x89` all accepted (`full=(5/0)` in `t130`)**; only `0xb8` was rejected (`t129`, removed). **`DMS 0x2e` `LPM -> ONLINE` accepted (`dr=e0/e0`)** and cleared `v2:211`/`v3:2001` (`t130`, clean stop-on-request).
+    - On `HAS20` boots (`t120`/`t121`/`t125`), `profile 2 "IMS"` connects (`ip6=1, mtu=1432`), `nd=0` reaches `REGISTERING (1)` twice and terminates at `IMSA 0x20` error **`0x0328 (808)`**; `nd=1` under `modem_ipa_ul_fallback=1` triggers modem `ipa_ul` null dereference (`BADVA=0x24`, `t103`/`t120`).
+    - On `no20` boots (dynamic `5:CTNET`/`6:CTNET`, no boot-time `imsd 0x20`), all `WDS 0x20` variants (`p2`, `"ims"`, `p2a`, `"linklocal"`) return **`v9:1` (`QMI_WDS_VERBOSE_CALL_END_REASON_IPV6_PREFIX_UNAVAILABLE`)** even after `IMSS` VoLTE toggle (`t129`) or `DMS 0x2e` `LPM -> ONLINE` (`t130`).
 - backlight/display (`t116`–`t119`, **native `K2_0A_MP` AMOLED hardware DCS `0x51` backlight via zero-DRAM TPG FIFO**):
   - Added opt-in **`bl_dcs=1`** (pure read-only `GCC`/`DISPCC`/`DSI0` probe) and **`bl_dcs=2`** (hardware `MIPI DCS 0x51` 2-byte MSB-first long write via `DSI0` TPG command FIFO `0x15c`/`0x17c`/`0x1ec`, `raw=16..2047` when lit / `0` when off) in `xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp` (default `0`).
   - Uses verified SM8350 / live-DT `mars` offsets (`GCC_DISP_AHB=0x00127004`, `DISPCC_MDSS_AHB=0x0af02080`, `DISPCC_MDSS_GDSCR=0x0af03000`, `DSI0=0x0ae94000`, `bl-max-level=2047`, `bl-inverted-dbv`), requires zero `<4 GB` DRAM/SMMU allocation (avoiding `modem_region`), keeps `gBacklightScale=256` (zero software pixel-scaling overhead) when active, and falls back to `soft` after 3 consecutive errors/timeouts.
