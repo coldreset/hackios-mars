@@ -1976,6 +1976,7 @@ bl_brightness_of(CFTypeRef value, double *out)
 	return bl_number_of(value, out);
 }
 
+
 static BOOL
 bsc_set_property(id self, SEL sel, id value, id key)
 {
@@ -2142,47 +2143,291 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	{ (const void *)hakios_bks_brightness_set_implicit, (const void *)BKSDisplayBrightnessSetWithImplicitTransaction },
 };
 
+static bool g_bl_bsc_done;
+static bool g_bl_sbc_done;
+static bool g_bl_cc_done;
+static bool g_bl_late_queued;
+static bool g_bl_cc_hook_ca;
+static bool g_bl_cc_hook_upd;
+static bool g_bl_cc_hook_cur;
+static bool g_bl_cc_hook_beg;
+static bool g_bl_cc_hook_chg;
+static bool g_bl_cc_hook_end;
+static char g_bl_cc_enc_ca = '?';
+static char g_bl_cc_enc_cur = '?';
+
+static BOOL (*orig_cc_can_adjust)(id self, SEL sel);
+static void (*orig_cc_update_avail)(id self, SEL sel);
+static float (*orig_cc_cur_bright_f)(id self, SEL sel);
+static double (*orig_cc_cur_bright_d)(id self, SEL sel);
+static void (*orig_cc_slider_begin)(id self, SEL sel, id sender);
+static void (*orig_cc_slider_end)(id self, SEL sel, id sender);
+static void (*orig_cc_slider_change)(id self, SEL sel, id sender);
+
 static void
-backlight_hook(void)
+bl_console(const char *msg)
 {
-	Class bsc = objc_getClass("BrightnessSystemClient");
-	Class sbc = objc_getClass("SBBacklightController");
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	say("%s", msg);
+	if (fd >= 0) {
+		(void)write(fd, msg, strlen(msg));
+		close(fd);
+	}
+}
+
+static void
+bl_cc_apply_level(double val)
+{
+	if (!bl_available() || !(val == val)) {
+		return;
+	}
+	if (val < 0.0) val = 0.0;
+	if (val > 1.0) val = 1.0;
+	int level = (int)(val * 1000.0 + 0.5);
+	if (level != g_bl_last_level) {
+		g_bl_last_level = level;
+		bl_write_int("hw.backlight.level", level);
+		if (g_bl_logs < 8) {
+			char buf[96];
+			g_bl_logs++;
+			snprintf(buf, sizeof(buf), "hakios: backlight: CC slider value=%.3f level=%d\n", val, level);
+			bl_console(buf);
+		}
+	}
+}
+
+static double
+bl_read_sender_value(id sender)
+{
+	if (sender == NULL) {
+		return -1.0;
+	}
+	SEL vs = sel_registerName("value");
+	Method vm = class_getInstanceMethod(object_getClass(sender), vs);
+	if (vm == NULL) {
+		return -1.0;
+	}
+	const char *enc = method_getTypeEncoding(vm);
+	if (enc != NULL && enc[0] == 'd') {
+		return ((double (*)(id, SEL))objc_msgSend)(sender, vs);
+	}
+	return (double)((float (*)(id, SEL))objc_msgSend)(sender, vs);
+}
+
+static BOOL
+bl_cc_can_adjust(id self, SEL sel)
+{
+	if (bl_available()) {
+		return YES;
+	}
+	return orig_cc_can_adjust != NULL ? orig_cc_can_adjust(self, sel) : NO;
+}
+
+static void
+bl_cc_update_avail(id self, SEL sel)
+{
+	if (orig_cc_update_avail != NULL) {
+		orig_cc_update_avail(self, sel);
+	}
+	if (!bl_available()) {
+		return;
+	}
+	SEL sv_sel = sel_registerName("sliderView");
+	if (class_getInstanceMethod(object_getClass(self), sv_sel) == NULL) {
+		return;
+	}
+	id sv = ((id (*)(id, SEL))objc_msgSend)(self, sv_sel);
+	if (sv == NULL) {
+		return;
+	}
+	Class svc = object_getClass(sv);
+	if (class_getInstanceMethod(svc, sel_registerName("setEnabled:")) != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(sv, sel_registerName("setEnabled:"), YES);
+	}
+	if (class_getInstanceMethod(svc, sel_registerName("setUserInteractionEnabled:")) != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(sv, sel_registerName("setUserInteractionEnabled:"), YES);
+	}
+}
+
+static float
+bl_cc_cur_bright_f(id self, SEL sel)
+{
+	int level = sysctl_int("hw.backlight.level");
+	if (bl_available() && level >= 0) {
+		return (float)level / 1000.0f;
+	}
+	return orig_cc_cur_bright_f != NULL ? orig_cc_cur_bright_f(self, sel) : 1.0f;
+}
+
+static double
+bl_cc_cur_bright_d(id self, SEL sel)
+{
+	int level = sysctl_int("hw.backlight.level");
+	if (bl_available() && level >= 0) {
+		return (double)level / 1000.0;
+	}
+	return orig_cc_cur_bright_d != NULL ? orig_cc_cur_bright_d(self, sel) : 1.0;
+}
+
+static void
+bl_cc_slider_begin(id self, SEL sel, id sender)
+{
+	if (orig_cc_slider_begin != NULL) {
+		orig_cc_slider_begin(self, sel, sender);
+	}
+}
+
+static void
+bl_cc_slider_end(id self, SEL sel, id sender)
+{
+	bl_cc_apply_level(bl_read_sender_value(sender));
+	if (orig_cc_slider_end != NULL) {
+		orig_cc_slider_end(self, sel, sender);
+	}
+}
+
+static void
+bl_cc_slider_change(id self, SEL sel, id sender)
+{
+	bl_cc_apply_level(bl_read_sender_value(sender));
+	if (orig_cc_slider_change != NULL) {
+		orig_cc_slider_change(self, sel, sender);
+	}
+}
+
+static void
+backlight_hook_try(bool late)
+{
+	char buf[192];
 	Method m;
-	bool bsc_set = false, bsc_get = false, sb_anim = false, sb_state = false;
 
 	if (!bl_available()) {
 		return;
 	}
-	if (bsc != NULL) {
-		m = class_getInstanceMethod(bsc, sel_registerName("setProperty:forKey:"));
-		if (m != NULL) {
-			original_bsc_set_property = (BOOL (*)(id, SEL, id, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)bsc_set_property);
-			bsc_set = true;
-		}
-		m = class_getInstanceMethod(bsc, sel_registerName("copyPropertyForKey:"));
-		if (m != NULL) {
-			original_bsc_copy_property = (id (*)(id, SEL, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)bsc_copy_property);
-			bsc_get = true;
-		}
-	}
-	if (sbc != NULL) {
-		m = class_getInstanceMethod(sbc, sel_registerName("_animateBacklightToFactor:duration:source:completion:"));
-		if (m != NULL) {
-			original_sb_animate_backlight = (void (*)(id, SEL, float, double, long long, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)sb_animate_backlight);
-			sb_anim = true;
-		}
-		m = class_getInstanceMethod(sbc, sel_registerName("setBacklightState:source:animated:completion:"));
-		if (m != NULL) {
-			original_sb_set_backlight_state = (void (*)(id, SEL, long long, long long, BOOL, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)sb_set_backlight_state);
-			sb_state = true;
+	if (!g_bl_bsc_done) {
+		Class bsc = objc_getClass("BrightnessSystemClient");
+		if (bsc != NULL) {
+			bool bsc_set = false, bsc_get = false;
+			m = class_getInstanceMethod(bsc, sel_registerName("setProperty:forKey:"));
+			if (m != NULL) {
+				original_bsc_set_property = (BOOL (*)(id, SEL, id, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)bsc_set_property);
+				bsc_set = true;
+			}
+			m = class_getInstanceMethod(bsc, sel_registerName("copyPropertyForKey:"));
+			if (m != NULL) {
+				original_bsc_copy_property = (id (*)(id, SEL, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)bsc_copy_property);
+				bsc_get = true;
+			}
+			g_bl_bsc_done = (bsc_set || bsc_get);
+			snprintf(buf, sizeof(buf), "hakios: backlight: BSC(%s) set=%d copy=%d\n",
+			    late ? "late" : "init", bsc_set, bsc_get);
+			bl_console(buf);
 		}
 	}
-	say("hakios: backlight: bsc_set=%d bsc_get=%d sb_anim=%d sb_state=%d\n",
-	    bsc_set, bsc_get, sb_anim, sb_state);
+	if (!g_bl_sbc_done) {
+		Class sbc = objc_getClass("SBBacklightController");
+		if (sbc != NULL) {
+			bool sb_anim = false, sb_state = false;
+			m = class_getInstanceMethod(sbc, sel_registerName("_animateBacklightToFactor:duration:source:completion:"));
+			if (m != NULL) {
+				original_sb_animate_backlight = (void (*)(id, SEL, float, double, long long, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)sb_animate_backlight);
+				sb_anim = true;
+			}
+			m = class_getInstanceMethod(sbc, sel_registerName("setBacklightState:source:animated:completion:"));
+			if (m != NULL) {
+				original_sb_set_backlight_state = (void (*)(id, SEL, long long, long long, BOOL, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)sb_set_backlight_state);
+				sb_state = true;
+			}
+			g_bl_sbc_done = (sb_anim || sb_state);
+		}
+	}
+	if (!g_bl_cc_done) {
+		Class cc = objc_getClass("CCUIDisplayModuleViewController");
+		if (cc != NULL) {
+			m = class_getInstanceMethod(cc, sel_registerName("_canAdjustBrightness"));
+			if (m != NULL) {
+				const char *enc = method_getTypeEncoding(m);
+				g_bl_cc_enc_ca = (enc != NULL && enc[0] != '\0') ? enc[0] : '?';
+				if (g_bl_cc_enc_ca == 'B' || g_bl_cc_enc_ca == 'c') {
+					orig_cc_can_adjust = (BOOL (*)(id, SEL))method_getImplementation(m);
+					method_setImplementation(m, (IMP)bl_cc_can_adjust);
+					g_bl_cc_hook_ca = true;
+				}
+			}
+			m = class_getInstanceMethod(cc, sel_registerName("_updateBrightnessControlAvailability"));
+			if (m != NULL) {
+				orig_cc_update_avail = (void (*)(id, SEL))method_getImplementation(m);
+				method_setImplementation(m, (IMP)bl_cc_update_avail);
+				g_bl_cc_hook_upd = true;
+			}
+			m = class_getInstanceMethod(cc, sel_registerName("currentBrightness"));
+			if (m != NULL) {
+				const char *enc = method_getTypeEncoding(m);
+				g_bl_cc_enc_cur = (enc != NULL && enc[0] != '\0') ? enc[0] : '?';
+				if (g_bl_cc_enc_cur == 'd') {
+					orig_cc_cur_bright_d = (double (*)(id, SEL))method_getImplementation(m);
+					method_setImplementation(m, (IMP)bl_cc_cur_bright_d);
+					g_bl_cc_hook_cur = true;
+				} else if (g_bl_cc_enc_cur == 'f') {
+					orig_cc_cur_bright_f = (float (*)(id, SEL))method_getImplementation(m);
+					method_setImplementation(m, (IMP)bl_cc_cur_bright_f);
+					g_bl_cc_hook_cur = true;
+				}
+			}
+			m = class_getInstanceMethod(cc, sel_registerName("_sliderEditingDidBegin:"));
+			if (m != NULL) {
+				orig_cc_slider_begin = (void (*)(id, SEL, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)bl_cc_slider_begin);
+				g_bl_cc_hook_beg = true;
+			}
+			m = class_getInstanceMethod(cc, sel_registerName("_sliderEditingDidEnd:"));
+			if (m != NULL) {
+				orig_cc_slider_end = (void (*)(id, SEL, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)bl_cc_slider_end);
+				g_bl_cc_hook_end = true;
+			}
+			m = class_getInstanceMethod(cc, sel_registerName("_sliderValueDidChange:"));
+			if (m != NULL) {
+				orig_cc_slider_change = (void (*)(id, SEL, id))method_getImplementation(m);
+				method_setImplementation(m, (IMP)bl_cc_slider_change);
+				g_bl_cc_hook_chg = true;
+			}
+			g_bl_cc_done = true;
+			snprintf(buf, sizeof(buf), "hakios: backlight: CC(%s) DMVC ca=%d(%c) upd=%d cur=%d(%c) beg=%d chg=%d end=%d\n",
+			    late ? "late" : "init", g_bl_cc_hook_ca, g_bl_cc_enc_ca, g_bl_cc_hook_upd,
+			    g_bl_cc_hook_cur, g_bl_cc_enc_cur, g_bl_cc_hook_beg, g_bl_cc_hook_chg, g_bl_cc_hook_end);
+			bl_console(buf);
+		}
+	}
+}
+
+static void
+bl_hook_late(void *ctx)
+{
+	(void)ctx;
+	__atomic_store_n(&g_bl_late_queued, false, __ATOMIC_SEQ_CST);
+	backlight_hook_try(true);
+}
+
+static void
+bl_image_loaded(const struct mach_header *mh)
+{
+	(void)mh;
+	if ((!g_bl_bsc_done || !g_bl_sbc_done || !g_bl_cc_done) &&
+	    !__atomic_exchange_n(&g_bl_late_queued, true, __ATOMIC_SEQ_CST)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, bl_hook_late);
+	}
+}
+
+static void
+backlight_hook(void)
+{
+	backlight_hook_try(false);
+	objc_addLoadImageFunc(bl_image_loaded);
 }
 
 __attribute__((constructor))

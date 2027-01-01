@@ -508,6 +508,8 @@ static signed char (*orig_bs_set)(id self, SEL sel, id value, id key);
 static id (*orig_bs_copy)(id self, SEL sel, id key);
 static int g_bb_bl_last = -1;
 static unsigned g_bb_bl_logs;
+static bool g_bb_bs_done;
+static bool g_bb_bs_late_queued;
 
 static bool
 bb_bl_key_is(id key, CFStringRef want)
@@ -609,33 +611,64 @@ bb_bs_copy(id self, SEL sel, id key)
 }
 
 static void
-backboard_brightness_hook(void)
+bb_bs_hook_try(bool late)
 {
-	int pwr = -1;
-	size_t sz = sizeof(pwr);
 	Class cls;
 	Method m;
 	bool s_ok = false, c_ok = false;
 
-	if (sysctlbyname("hw.backlight.power", &pwr, &sz, NULL, 0) != 0) {
+	if (__atomic_load_n(&g_bb_bs_done, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	cls = objc_getClass("BrightnessSystem");
-	if (cls != NULL) {
-		m = class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:"));
-		if (m != NULL) {
-			orig_bs_set = (signed char (*)(id, SEL, id, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)bb_bs_set);
-			s_ok = true;
-		}
-		m = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:"));
-		if (m != NULL) {
-			orig_bs_copy = (id (*)(id, SEL, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)bb_bs_copy);
-			c_ok = true;
-		}
+	if (cls == NULL) {
+		return;
 	}
-	say("hakios: backlight: BB BrightnessSystem set=%d copy=%d\n", s_ok, c_ok);
+	m = class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:"));
+	if (m != NULL) {
+		orig_bs_set = (signed char (*)(id, SEL, id, id))method_getImplementation(m);
+		method_setImplementation(m, (IMP)bb_bs_set);
+		s_ok = true;
+	}
+	m = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:"));
+	if (m != NULL) {
+		orig_bs_copy = (id (*)(id, SEL, id))method_getImplementation(m);
+		method_setImplementation(m, (IMP)bb_bs_copy);
+		c_ok = true;
+	}
+	__atomic_store_n(&g_bb_bs_done, (s_ok || c_ok), __ATOMIC_RELEASE);
+	say("hakios: backlight: BB(%s) BrightnessSystem set=%d copy=%d\n", late ? "late" : "init", s_ok, c_ok);
+}
+
+static void
+bb_bs_hook_late(void *ctx)
+{
+	(void)ctx;
+	__atomic_store_n(&g_bb_bs_late_queued, false, __ATOMIC_SEQ_CST);
+	bb_bs_hook_try(true);
+}
+
+static void
+bb_bs_image_loaded(const struct mach_header *mh)
+{
+	(void)mh;
+	if (!__atomic_load_n(&g_bb_bs_done, __ATOMIC_ACQUIRE) &&
+	    !__atomic_exchange_n(&g_bb_bs_late_queued, true, __ATOMIC_SEQ_CST)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, bb_bs_hook_late);
+	}
+}
+
+static void
+backboard_brightness_hook(void)
+{
+	int pwr = -1;
+	size_t sz = sizeof(pwr);
+
+	if (sysctlbyname("hw.backlight.power", &pwr, &sz, NULL, 0) != 0) {
+		return;
+	}
+	bb_bs_hook_try(false);
+	objc_addLoadImageFunc(bb_bs_image_loaded);
 }
 
 static void
