@@ -56,10 +56,15 @@
 #define CBQ_MAX_CLIENTS 128u
 #define CBQ_PORT_BASE 0x4100u          /* local QRTR ports: base + client slot (Wi-Fi and IPA use 0x4000..0x4003) */
 
-static inline int cbq_private_service(uint32_t service) { return service >= 0xe1u && service <= 0xeau; }
+#define CBQ_SVC_PDS 0x06u
+static inline int cbq_private_service(uint32_t service) { return (service >= 0xe1u && service <= 0xeau) || service == CBQ_SVC_PDS; }
 
 struct cbq_server { uint32_t service, version, instance, node, port; uint8_t present; };
-struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending; };
+struct cbq_client {
+    uint8_t used, channel, service, cid, private_service, release_pending;
+    uint8_t pds_service, pds_force_off, pds_auto;
+    uint32_t pds_events, pds_interval_ms;
+};
 struct cbq_bridge {
     struct cbq_server server[CBQ_MAX_SERVERS];
     struct cbq_client client[CBQ_MAX_CLIENTS];
@@ -133,7 +138,7 @@ static inline int cbq_client_alloc(struct cbq_bridge *b, uint32_t channel, uint3
         cid = cid % 254u + 1u;
         if (cbq_client_find(b, channel, service, cid) < 0) {
             b->last_cid[channel][service] = (uint8_t)cid;
-            b->client[slot] = (struct cbq_client){ 1, (uint8_t)channel, (uint8_t)service, (uint8_t)cid, (uint8_t)cbq_private_service(service), 0 };
+            b->client[slot] = (struct cbq_client){ 1, (uint8_t)channel, (uint8_t)service, (uint8_t)cid, (uint8_t)cbq_private_service(service), 0, 1, 0, 0, 0, 1000u };
             return slot;
         }
     }
@@ -256,11 +261,17 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
     case CBQ_CTL_GET_VERSION_INFO: {
         uint8_t list[1 + 5 * 32];
         uint32_t count = 0;
+        int has_pds = 0;
         for (unsigned i = 0; i < CBQ_MAX_SERVERS && count < 32; i++) {
             const struct cbq_server *s2 = &b->server[i];
             if (!s2->present || cbq_server_find(b, s2->service) != s2) continue;
+            if (s2->service == CBQ_SVC_PDS) has_pds = 1;
             uint8_t *e = list + 1 + 5 * count++;
             e[0] = (uint8_t)s2->service; cbq_wr16(e + 1, s2->version); cbq_wr16(e + 3, 0);
+        }
+        if (!has_pds && count < 32) {
+            uint8_t *e = list + 1 + 5 * count++;
+            e[0] = (uint8_t)CBQ_SVC_PDS; cbq_wr16(e + 1, 2); cbq_wr16(e + 3, 1);
         }
         list[0] = (uint8_t)count;
         r.len = cbq_ctl_answer(out, room, txn, id, 0, list, 1 + 5 * count);

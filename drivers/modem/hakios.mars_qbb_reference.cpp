@@ -757,9 +757,179 @@ static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32
 }
 
 // A private request the bridge answers itself: 1 when it did.
+
+// ------------------------------------------------------------------ QMI_PDS (0x06) <-> QMI_LOC (0x10) bridge for iOS locationd
+#define HAKIOS_PDS_FIX_UTC       (1u << 0)
+#define HAKIOS_PDS_FIX_LEAP      (1u << 1)
+#define HAKIOS_PDS_FIX_TIME_UNC  (1u << 2)
+#define HAKIOS_PDS_FIX_LATLON    (1u << 3)
+#define HAKIOS_PDS_FIX_H_ALT     (1u << 4)
+#define HAKIOS_PDS_FIX_MSL_ALT   (1u << 5)
+#define HAKIOS_PDS_FIX_H_SPEED   (1u << 6)
+#define HAKIOS_PDS_FIX_V_SPEED   (1u << 7)
+#define HAKIOS_PDS_FIX_HEADING   (1u << 8)
+#define HAKIOS_PDS_FIX_H_UNC     (1u << 9)
+#define HAKIOS_PDS_FIX_V_UNC     (1u << 10)
+#define HAKIOS_PDS_FIX_HVEL_UNC  (1u << 11)
+#define HAKIOS_PDS_FIX_H_CONF    (1u << 12)
+#define HAKIOS_PDS_FIX_DOP       (1u << 13)
+#define HAKIOS_PDS_FIX_MODE      (1u << 14)
+
+struct hakios_pds_fix {
+  uint32_t present, seq, time_unc_ms;
+  uint64_t utc_ms, lat_bits, lon_bits;
+  uint32_t h_unc_bits, ellip_alt_bits, msl_alt_bits;
+  uint32_t h_speed_bits, v_speed_bits, heading_bits;
+  uint32_t v_unc_bits, hvel_unc_bits, pdop_bits, hdop_bits, vdop_bits;
+  uint8_t leap_seconds, h_conf, mode;
+};
+
+static uint32_t bb_pds_req_cnt, bb_pds_pub_cnt, bb_pds_last_msg;
+extern "C" void hakios_gps_pds_want(int active);
+
+static inline void bb_pds_wr32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static inline void bb_pds_wr64(uint8_t *p, uint64_t v)
+{
+  bb_pds_wr32(p, (uint32_t)v); bb_pds_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static bool bb_pds_client_active(const struct cbq_client *c)
+{
+  return c->used && c->service == CBQ_SVC_PDS && c->pds_service && !c->pds_force_off &&
+    (c->pds_auto || (c->pds_events & (1u << 2)) != 0);
+}
+
+static int bb_pds_handle(uint32_t channel, const struct cbq_result &r, const uint8_t *sdu)
+{
+  const int slot = cbq_client_find(&bb_qmux, r.channel, CBQ_SVC_PDS, r.cid);
+  if (slot < 0) return 0;
+  struct cbq_client *c = &bb_qmux.client[slot];
+  const uint32_t msg = (uint32_t)(sdu[3] | (sdu[4] << 8));
+  const uint32_t tlen = cbq_rd16(sdu + 5);
+  const uint8_t *tlvs = sdu + CBQ_SDU_HDR;
+  uint32_t vlen = 0, err = 0, extra_len = 0;
+  uint8_t extra[8];
+
+  bb_pds_req_cnt++;
+  bb_pds_last_msg = msg;
+  switch (msg) {
+  case 0x0000u:
+    c->pds_service = 1; c->pds_force_off = 0; c->pds_auto = 0; c->pds_events = 0; c->pds_interval_ms = 1000u;
+    break;
+  case 0x0001u: {
+    for (uint32_t off = 0; off + 4u <= tlen; ) {
+      uint32_t l = cbq_rd16(tlvs + off + 1);
+      if (off + 3u + l > tlen) break;
+      if (l == 1u && tlvs[off] >= 0x10u && tlvs[off] <= 0x24u) {
+        uint32_t bit = 1u << (tlvs[off] - 0x10u);
+        if (tlvs[off + 3]) c->pds_events |= bit; else c->pds_events &= ~bit;
+      }
+      off += 3u + l;
+    }
+    break;
+  }
+  case 0x0020u:
+    extra[0] = 0x01u; cbq_wr16(extra + 1, 2);
+    extra[3] = c->pds_service;
+    extra[4] = bb_pds_client_active(c) ? 2 : 1;
+    extra_len = 5;
+    break;
+  case 0x0021u: {
+    const uint8_t *v = cbq_tlv(tlvs, tlen, 0x01u, &vlen);
+    if (v && vlen >= 1) { c->pds_service = v[0] != 0; if (c->pds_service) c->pds_force_off = 0; }
+    break;
+  }
+  case 0x002au: {
+    const uint8_t *v = cbq_tlv(tlvs, tlen, 0x01u, &vlen);
+    if (v && vlen >= 10) {
+      uint32_t sec = (uint32_t)v[2] | ((uint32_t)v[3] << 8) | ((uint32_t)v[4] << 16) | ((uint32_t)v[5] << 24);
+      if (sec > 0 && sec <= 3600) c->pds_interval_ms = sec * 1000u;
+    }
+    break;
+  }
+  case 0x0031u: {
+    const uint8_t *v = cbq_tlv(tlvs, tlen, 0x01u, &vlen);
+    if (v && vlen >= 1) c->pds_auto = v[0] != 0;
+    break;
+  }
+  case 0x0049u: {
+    const uint8_t *v = cbq_tlv(tlvs, tlen, 0x01u, &vlen);
+    if (v && vlen >= 1) c->pds_force_off = v[0] != 0;
+    break;
+  }
+  default:
+    break;
+  }
+  if (bb_pds_req_cnt <= 32u) {
+    printf("COACHZ baseband: PDS ch %u cid %u msg 0x%x tlen %u svc=%u auto=%u ev=0x%x\n",
+           r.channel + 1u, r.cid, msg, tlen, c->pds_service, c->pds_auto, c->pds_events);
+  }
+  hakios_gps_pds_want(bb_pds_client_active(c) ? 1 : 0);
+  const uint32_t n = cbq_private_answer(sdu, CBQ_SVC_PDS, r.cid, err, extra_len ? extra : nullptr, extra_len, bb_out, sizeof bb_out);
+  if (n) bb_push(channel, bb_out, n);
+  return 1;
+}
+
+extern "C" void hakios_bb_pds_publish(const struct hakios_pds_fix *fix)
+{
+  if (!bb_lock || !fix || (fix->present & HAKIOS_PDS_FIX_LATLON) == 0) return;
+  uint8_t pos[105], tlvs[112];
+  uint32_t valid = (1u << 4) | (1u << 5);
+  bzero(pos, sizeof(pos));
+  if (fix->present & HAKIOS_PDS_FIX_UTC)      { valid |= 1u << 1; bb_pds_wr64(pos + 0x0f, fix->utc_ms); }
+  if (fix->present & HAKIOS_PDS_FIX_LEAP)     { valid |= 1u << 2; pos[0x0e] = fix->leap_seconds; }
+  if (fix->present & HAKIOS_PDS_FIX_TIME_UNC) { valid |= 1u << 3; bb_pds_wr32(pos + 0x17, fix->time_unc_ms); }
+  bb_pds_wr64(pos + 0x1b, fix->lat_bits);
+  bb_pds_wr64(pos + 0x23, fix->lon_bits);
+  if (fix->present & HAKIOS_PDS_FIX_H_ALT)    { valid |= 1u << 6; bb_pds_wr32(pos + 0x2b, fix->ellip_alt_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_MSL_ALT)  { valid |= 1u << 7; bb_pds_wr32(pos + 0x2f, fix->msl_alt_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_H_SPEED)  { valid |= 1u << 8; bb_pds_wr32(pos + 0x33, fix->h_speed_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_V_SPEED)  { valid |= 1u << 9; bb_pds_wr32(pos + 0x37, fix->v_speed_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_HEADING)  { valid |= 1u << 10; bb_pds_wr32(pos + 0x3b, fix->heading_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_H_UNC)    { valid |= 1u << 11; bb_pds_wr32(pos + 0x3f, fix->h_unc_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_V_UNC)    { valid |= 1u << 15; bb_pds_wr32(pos + 0x4f, fix->v_unc_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_HVEL_UNC) { valid |= 1u << 16; bb_pds_wr32(pos + 0x53, fix->hvel_unc_bits); }
+  if (fix->present & HAKIOS_PDS_FIX_H_CONF)   { valid |= 1u << 18; pos[0x5b] = fix->h_conf; }
+  if (fix->present & HAKIOS_PDS_FIX_DOP) {
+    valid |= (1u << 19) | (1u << 20) | (1u << 21);
+    bb_pds_wr32(pos + 0x5c, fix->pdop_bits);
+    bb_pds_wr32(pos + 0x60, fix->hdop_bits);
+    bb_pds_wr32(pos + 0x64, fix->vdop_bits);
+  }
+  if (fix->present & HAKIOS_PDS_FIX_MODE)     { valid |= 1u << 22; pos[0x68] = fix->mode; }
+  bb_pds_wr32(pos, valid);
+
+  tlvs[0] = 0x12u; cbq_wr16(tlvs + 1, 1); tlvs[3] = 0;
+  tlvs[4] = 0x13u; cbq_wr16(tlvs + 5, 105); memcpy(tlvs + 7, pos, 105);
+
+  uint32_t queued = 0;
+  IOLockLock(bb_lock);
+  for (unsigned i = 0; i < CBQ_MAX_CLIENTS; i++) {
+    const struct cbq_client *c = &bb_qmux.client[i];
+    if (!bb_pds_client_active(c) || (c->pds_events & (1u << 2)) == 0) continue;
+    const uint32_t n = cbq_private_indication(0x0001u, CBQ_SVC_PDS, c->cid, tlvs, sizeof(tlvs), bb_out, sizeof(bb_out));
+    if (n) { bb_push(c->channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n); bb_pds_pub_cnt++; queued++; }
+  }
+  IOLockUnlock(bb_lock);
+  if (queued > 0 && (bb_pds_pub_cnt <= 3u || (bb_pds_pub_cnt % 15u) == 0u)) {
+    printf("COACHZ baseband: PDS fix indication #%u queued=%u valid=0x%x\n", bb_pds_pub_cnt, queued, valid);
+  }
+}
+
+extern "C" void hakios_bb_pds_stats(uint32_t *req, uint32_t *pub, uint32_t *last_msg)
+{
+  if (req) *req = bb_pds_req_cnt;
+  if (pub) *pub = bb_pds_pub_cnt;
+  if (last_msg) *last_msg = bb_pds_last_msg;
+}
+
 static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const uint8_t *sdu)
 {
   const uint32_t message = (uint32_t)(sdu[3] | sdu[4] << 8);
+  if (r.service == CBQ_SVC_PDS) return bb_pds_handle(channel, r, sdu);
   if (r.service == CBE_SVC_VINYL) {
     const uint32_t n = bb_esim_in && bb_esim_resp ?
       cbe_host(&bb_esim, r.channel, r.cid, sdu, r.len, bb_out, sizeof bb_out, bb_now_ms()) :
@@ -2059,13 +2229,15 @@ extern "C" void coachz_baseband_report(unsigned second)
       else if (second == 160u && bb_ia_step == 7) { bb_ia_step = 8; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       else if (second == 180u && bb_ia_step == 8) { bb_ia_step = 9; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       else if (second == 200u && bb_ia_step == 9) { bb_ia_step = 10; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 220u && bb_ia_step == 10) { bb_ia_step = 11; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
+      else if (second == 240u && bb_ia_step == 11) { bb_ia_step = 12; __atomic_store_n(&bb_ia_cmd, 3u, __ATOMIC_RELEASE); }
       if (second >= 40u && bb_wi_step == 0) { bb_wi_step = 1; __atomic_store_n(&bb_wi_cmd, 1u, __ATOMIC_RELEASE); }
       else if (second >= 45u && bb_wi_step == 1) { bb_wi_step = 10; __atomic_store_n(&bb_wi_cmd, 6u, __ATOMIC_RELEASE); }
       else if (second >= 50u && bb_wi_step == 10) { bb_wi_step = 2; __atomic_store_n(&bb_wi_cmd, 2u, __ATOMIC_RELEASE); }
       else if (bb_wi_step == 2 && bb_ns_r0 == 8 && bb_ia_b == 0) { bb_wi_step = 3; __atomic_store_n(&bb_wi_cmd, 3u, __ATOMIC_RELEASE); }
       else if (bb_wi_step == 3 && bb_wi_hdl != 0u) { bb_wi_step = 4; __atomic_store_n(&bb_wi_cmd, 4u, __ATOMIC_RELEASE); }
-      else if (second >= 210u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
-      if (second == 70u || second == 90u || second == 110u || second == 130u || second == 150u || second == 170u || second == 190u || second == 205u) {
+      else if (second >= 250u && bb_wi_step == 4 && bb_wi_hdl != 0u) { bb_wi_step = 5; __atomic_store_n(&bb_wi_cmd, 5u, __ATOMIC_RELEASE); }
+      if (second == 70u || second == 90u || second == 110u || second == 130u || second == 150u || second == 170u || second == 190u || second == 210u || second == 230u || second == 245u) {
         uint32_t rtp_p = 0, rtp_req = 0, rtp_rsp = 0, rtp_ind = 0, rtp_msg = 0, rtp_txn = 0;
         hakios_mpss_get_ims_rtp_stats(&rtp_p, &rtp_req, &rtp_rsp, &rtp_ind, &rtp_msg, &rtp_txn);
         bb_ring("[ims-p] t=%u tx=%u rx=(c%u/a%u) imsc=e%x imsa=(b=e%x ind=e%x n=%u m=0x%x r=e%x st=%d s=e%x 16=%u 17=%u) rtp=(p=%u req=%u rsp=%u ind=%u msg=0x%x txn=0x%x)\n",

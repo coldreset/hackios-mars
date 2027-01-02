@@ -7252,6 +7252,36 @@ gps_loc_start_thread(void *param, wait_result_t wr)
 	thread_terminate(current_thread());
 }
 
+#define HAKIOS_PDS_FIX_UTC       (1u << 0)
+#define HAKIOS_PDS_FIX_LEAP      (1u << 1)
+#define HAKIOS_PDS_FIX_TIME_UNC  (1u << 2)
+#define HAKIOS_PDS_FIX_LATLON    (1u << 3)
+#define HAKIOS_PDS_FIX_H_ALT     (1u << 4)
+#define HAKIOS_PDS_FIX_MSL_ALT   (1u << 5)
+#define HAKIOS_PDS_FIX_H_SPEED   (1u << 6)
+#define HAKIOS_PDS_FIX_V_SPEED   (1u << 7)
+#define HAKIOS_PDS_FIX_HEADING   (1u << 8)
+#define HAKIOS_PDS_FIX_H_UNC     (1u << 9)
+#define HAKIOS_PDS_FIX_V_UNC     (1u << 10)
+#define HAKIOS_PDS_FIX_HVEL_UNC  (1u << 11)
+#define HAKIOS_PDS_FIX_H_CONF    (1u << 12)
+#define HAKIOS_PDS_FIX_DOP       (1u << 13)
+#define HAKIOS_PDS_FIX_MODE      (1u << 14)
+
+struct hakios_pds_fix {
+	uint32_t present, seq, time_unc_ms;
+	uint64_t utc_ms, lat_bits, lon_bits;
+	uint32_t h_unc_bits, ellip_alt_bits, msl_alt_bits;
+	uint32_t h_speed_bits, v_speed_bits, heading_bits;
+	uint32_t v_unc_bits, hvel_unc_bits, pdop_bits, hdop_bits, vdop_bits;
+	uint8_t leap_seconds, h_conf, mode;
+};
+extern void hakios_bb_pds_publish(const struct hakios_pds_fix *fix);
+extern void hakios_bb_pds_stats(uint32_t *req, uint32_t *pub, uint32_t *last_msg);
+static int gps_pds_wanted_flag;
+static uint32_t gps_pds_fix_seq;
+void hakios_gps_pds_want(int active) { __atomic_store_n(&gps_pds_wanted_flag, active ? 1 : 0, __ATOMIC_RELEASE); }
+
 static void
 gps_loc_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len)
 {
@@ -7314,6 +7344,36 @@ gps_loc_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len
 			gps_loc_lat_udeg = gps_f64_to_udeg(b_lat);
 			gps_loc_lon_udeg = gps_f64_to_udeg(b_lon);
 			gps_loc_has_fix = true;
+			struct hakios_pds_fix pfix;
+			bzero(&pfix, sizeof(pfix));
+			pfix.seq = ++gps_pds_fix_seq;
+			pfix.present = HAKIOS_PDS_FIX_LATLON | HAKIOS_PDS_FIX_MODE;
+			pfix.lat_bits = b_lat;
+			pfix.lon_bits = b_lon;
+			uint8_t leap = 18;
+			size_t tl = 0;
+			const uint8_t *tv;
+			if ((tv = imsd_dcm_tlv(m, len, 0x26, &tl)) != NULL && tl >= 1) { leap = tv[0]; pfix.leap_seconds = leap; pfix.present |= HAKIOS_PDS_FIX_LEAP; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x25, &tl)) != NULL && tl >= 8) { memcpy(&pfix.utc_ms, tv, 8); if (pfix.utc_ms != 0) pfix.present |= HAKIOS_PDS_FIX_UTC; }
+			if ((pfix.present & HAKIOS_PDS_FIX_UTC) == 0 && (tv = imsd_dcm_tlv(m, len, 0x27, &tl)) != NULL && tl >= 6) {
+				uint16_t wk = (uint16_t)(tv[0] | ((uint16_t)tv[1] << 8));
+				uint32_t tow = (uint32_t)tv[2] | ((uint32_t)tv[3] << 8) | ((uint32_t)tv[4] << 16) | ((uint32_t)tv[5] << 24);
+				if (wk != 0 && tow < 604800000u) { pfix.utc_ms = 315964800000ull + (uint64_t)wk * 604800000ull + tow - (uint64_t)leap * 1000ull; pfix.present |= HAKIOS_PDS_FIX_UTC; }
+			}
+			if ((tv = imsd_dcm_tlv(m, len, 0x12, &tl)) != NULL && tl >= 4) { memcpy(&pfix.h_unc_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_H_UNC; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x15, &tl)) != NULL && tl >= 1) { pfix.h_conf = tv[0]; pfix.present |= HAKIOS_PDS_FIX_H_CONF; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x17, &tl)) != NULL && tl >= 4) { memcpy(&pfix.ellip_alt_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_H_ALT; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x18, &tl)) != NULL && tl >= 4) { memcpy(&pfix.msl_alt_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_MSL_ALT; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x19, &tl)) != NULL && tl >= 4) { memcpy(&pfix.h_speed_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_H_SPEED; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x1a, &tl)) != NULL && tl >= 4) { memcpy(&pfix.v_speed_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_V_SPEED; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x1b, &tl)) != NULL && tl >= 4) { memcpy(&pfix.heading_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_HEADING; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x1d, &tl)) != NULL && tl >= 4) { memcpy(&pfix.v_unc_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_V_UNC; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x1f, &tl)) != NULL && tl >= 4) { memcpy(&pfix.hvel_unc_bits, tv, 4); pfix.present |= HAKIOS_PDS_FIX_HVEL_UNC; }
+			if ((tv = imsd_dcm_tlv(m, len, 0x22, &tl)) != NULL && tl >= 12) {
+				memcpy(&pfix.pdop_bits, tv + 0, 4); memcpy(&pfix.hdop_bits, tv + 4, 4); memcpy(&pfix.vdop_bits, tv + 8, 4);
+				pfix.present |= HAKIOS_PDS_FIX_DOP;
+			}
+			hakios_bb_pds_publish(&pfix);
 		}
 		gps_loc_update_status();
 	} else if (msg == QMI_LOC_IND_SV_INFO) {
@@ -11506,7 +11566,8 @@ hakios_mpss_stop(void)
 			hakios_qbb_get_wds_ims_summary(&_r0, &_srad, &_wb, &_wf, &_ws, &_wh, &_rsn, &_vt, &_vc, &_gs, &_ip4, &_ip6, &_pc, &_mtu);
 			if (gps_loc_enabled) {
 				gps_loc_update_status();
-				tell("mpss: gps summary: %s nmea=\"%s\"\n", gps_loc_status_str, gps_loc_nmea_str[0] ? gps_loc_nmea_str : "-");
+				uint32_t _pr = 0, _pp = 0, _pl = 0; hakios_bb_pds_stats(&_pr, &_pp, &_pl);
+				tell("mpss: gps summary: %s pds=%u/%u(last=0x%x) nmea=\"%s\"\n", gps_loc_status_str, _pr, _pp, _pl, gps_loc_nmea_str[0] ? gps_loc_nmea_str : "-");
 			}
 			if (ims_ev_enabled) {
 				tell("mpss: ims-ev summary: imss=(arr=%d bind=e%x ok=%u err=%u) imsa=(arr=%d bind=e%x ind=e%x st=%d n=%u) wds=(arr=%d a2=e%x af=e%x f=e%x p3=e%x s20=e%x rsn=%d v=%d/%d gs=e%x ip6=%d mtu=%d)\n",
