@@ -178,6 +178,26 @@ hakios_ims_start_request(uint8_t *packet, size_t capacity, uint16_t transaction,
 	return hakios_ims_start_request_var(packet, capacity, transaction, profile, family, 0);
 }
 
+/* Exact SM8350 IMS WDS_START_NETWORK_INTERFACE by APN type mask (bit 1 = IMS, IPv6, no stored profile). */
+static inline size_t
+hakios_ims_start_apn_type_request(uint8_t *packet, size_t capacity, uint16_t transaction)
+{
+	static const uint8_t body[] = {
+		0x16, 1, 0, 0,
+		0x19, 1, 0, 6,
+		0x35, 1, 0, 1,
+		0x39, 1, 0, 1,
+		0x3d, 1, 0, 1,
+		0x3e, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+	};
+	size_t at = hakios_ims_header(packet, capacity, transaction, HAKIOS_WDS_START);
+	if (at == 0 || at + sizeof(body) > capacity) {
+		return 0;
+	}
+	memcpy(packet + at, body, sizeof(body));
+	return hakios_ims_finish(packet, at + sizeof(body), capacity);
+}
+
 /* 3GPP profile 2 for IMS: APN ims, IPv4v6, P-CSCF via PCO, IMCN, APN type IMS (bit 1). */
 static inline size_t
 hakios_ims_modify_profile_request(uint8_t *packet, size_t capacity, uint16_t transaction)
@@ -324,6 +344,19 @@ static inline uint16_t
 hakios_ims_be16(const uint8_t *p)
 {
 	return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+}
+
+static inline void
+hakios_ims_ip6_full_string(char *to, size_t size, const uint8_t address[16])
+{
+	if (to == NULL || size == 0 || address == NULL) {
+		return;
+	}
+	snprintf(to, size, "%04x:%04x:%04x:%04x:%04x:%04x:%04x:%04x",
+	    (unsigned)hakios_ims_be16(address), (unsigned)hakios_ims_be16(address + 2),
+	    (unsigned)hakios_ims_be16(address + 4), (unsigned)hakios_ims_be16(address + 6),
+	    (unsigned)hakios_ims_be16(address + 8), (unsigned)hakios_ims_be16(address + 10),
+	    (unsigned)hakios_ims_be16(address + 12), (unsigned)hakios_ims_be16(address + 14));
 }
 
 static inline void

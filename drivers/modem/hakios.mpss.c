@@ -5809,6 +5809,8 @@ static bool imsd_dcm_active, imsd_dcm_notified;
 static uint32_t imsd_dcm_node, imsd_dcm_port_number, imsd_dcm_cookie, imsd_dcm_instance;
 static uint32_t imsd_dcm_subscription, imsd_dcm_slot;
 static uint8_t imsd_dcm_pdp_id = 21;
+static bool ims_pdn_apn_type;
+void hakios_imsd_dcm_set_bearer_ipv6(const uint8_t ipv6[16]);
 static uint16_t imsd_dcm_indication_transaction = 0x100;
 static unsigned imsd_dcm_requests, imsd_dcm_indications;
 static char imsd_dcm_apn[64];
@@ -5899,7 +5901,7 @@ imsd_dcm_request(uint32_t node, uint32_t port, const uint8_t *message, size_t le
 		imsd_dcm_instance = instance;
 		imsd_dcm_subscription = subscription;
 		imsd_dcm_slot = slot;
-		imsd_dcm_pdp_id = 21;
+		imsd_dcm_pdp_id = ims_pdn_apn_type ? 1 : 21;
 		imsd_dcm_active = true;
 		imsd_dcm_notified = false;
 		imsd_dcm_requests++;
@@ -6054,9 +6056,9 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	answer[7] = 2;
 	answer[8] = 4;
 	answer[9] = 0;
-	answer[10] = 0;
+	answer[10] = (ims_pdn_apn_type && message_id != 0x34) ? 1 : 0;
 	answer[11] = 0;
-	answer[12] = 0;
+	answer[12] = (ims_pdn_apn_type && message_id != 0x34) ? 0x5e : 0;
 	answer[13] = 0;
 	/*
 	 * qmi_csi_send_resp() IDL-encodes the C struct (8B qmi_response_type_v01
@@ -6064,8 +6066,8 @@ imsd_test_receive(void *context, uint32_t node, uint32_t port, const void *data,
 	 * (02 04 00 00 00 00 00), giving a 14-byte QMI response.
 	 */
 	reply_size = 14;
-	tell("mpss: imsd: TLV2 response message=%#x bytes=%zu\n",
-	    message_id, reply_size);
+	tell("mpss: imsd: TLV2 response message=%#x bytes=%zu res=%u err=%#x\n",
+	    message_id, reply_size, (unsigned)answer[10], (unsigned)answer[12]);
 	tell("mpss: imsd: acknowledgement of message %#x -> %d\n", message_id,
 	    qrtr_send(imsd_test_port, node, port, answer, reply_size));
 }
@@ -6965,7 +6967,7 @@ ims_ev_wds_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t 
 			}
 		}
 		if (ims_ev_s20_at + 32 < sizeof(ims_ev_s20_log)) {
-			static const char *const tags[7] = { "-", "p2", "p2", "ims", "p2a", "p2", "ll" };
+			static const char *const tags[7] = { "-", "apn2", "apn2", "ims", "p2a", "p2", "ll" };
 			const char *tag = (ims_ev_wds_tries <= 6) ? tags[ims_ev_wds_tries] : "?";
 			unsigned ts = (unsigned)(now_us() / 1000000ull);
 			if (err == 0) {
@@ -6981,6 +6983,10 @@ ims_ev_wds_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t 
 		}
 	} else if (msg == 0x2d) {
 		ims_ev_wds_2d = err;
+		if ((v = imsd_dcm_tlv(m, len, 0x25, &vl)) != NULL && vl >= 16 && (v[0] & 0xe0u) == 0x20u) {
+			ims_ev_wds_ip6 = 2;
+			hakios_imsd_dcm_set_bearer_ipv6(v);
+		}
 		if ((v = imsd_dcm_tlv(m, len, 0x26, &vl)) != NULL && vl >= 16) {
 			ims_ev_wds_ip6 = 1;
 			ims_ev_nd_start(v);
@@ -7020,7 +7026,17 @@ ims_ev_wds_try_dial(void)
 	ims_ev_wds_20_inflight = true;
 	ims_ev_wds_tries++;
 	{
-		if (ims_ev_wds_tries == 1 || ims_ev_wds_tries == 2 || ims_ev_wds_tries == 5) {
+		if ((ims_ev_wds_tries == 1 || ims_ev_wds_tries == 2) && ims_pdn_apn_type) {
+			static const uint8_t s20_apn2[] = {
+			    0x16, 1, 0, 0,
+			    0x19, 1, 0, 6,
+			    0x35, 1, 0, 1,
+			    0x39, 1, 0, 1,
+			    0x3d, 1, 0, 1,
+			    0x3e, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0
+			};
+			ims_ev_send(ims_ev_wds_port, ims_ev_wds_node, ims_ev_wds_peer, 0x20, s20_apn2, sizeof(s20_apn2));
+		} else if (ims_ev_wds_tries == 1 || ims_ev_wds_tries == 2 || ims_ev_wds_tries == 5) {
 			static const uint8_t s20_p2[] = {
 			    0x19, 1, 0, 6,        /* IPv6 + profile 2 ("IMS") */
 			    0x31, 1, 0, 2,
@@ -7055,7 +7071,7 @@ ims_ev_wds_try_dial(void)
 static void
 ims_ev_wds_trigger(void)
 {
-	if (!ims_ev_enabled || (ims_ev_wds_started && ims_ev_wds_a2 <= 0) || ims_ev_wds_port == NULL || ims_ev_wds_peer == 0) {
+	if (!ims_ev_enabled || (ims_pdn_apn_type && !option("modem_ims_ev")) || (ims_ev_wds_started && ims_ev_wds_a2 <= 0) || ims_ev_wds_port == NULL || ims_ev_wds_peer == 0) {
 		return;
 	}
 	ims_ev_wds_started = true;
@@ -7470,6 +7486,7 @@ rmtfs_start(void)
 		}
 	}
 	if (option("modem_imsd_test")) {
+		{ uint32_t _pm = 0; if (PE_parse_boot_argn("modem_ims_pdn", &_pm, sizeof(_pm)) && _pm == 2) ims_pdn_apn_type = true; }
 		if (imsd_test_port == NULL) {
 			imsd_test_port = qrtr_open(imsd_test_receive, NULL, NULL);
 		}
@@ -7501,7 +7518,7 @@ rmtfs_start(void)
 			    ims_rtp_port->number, (unsigned long long)(now_us() / 1000ull));
 		}
 	}
-	if (option("modem_ims_ev")) {
+	if (option("modem_ims_ev") || ims_pdn_apn_type) {
 		uint32_t full = 0;
 		uint32_t kick = 0, drst = 0;
 		(void)PE_parse_boot_argn("modem_ims_ev_full", &full, sizeof(full));
@@ -7510,6 +7527,7 @@ rmtfs_start(void)
 		ims_ev_full = (full != 0);
 		ims_ev_kick_en = (kick != 0);
 		ims_ev_dms_rst_en = (drst != 0);
+		{ uint32_t _pm = 0; if (PE_parse_boot_argn("modem_ims_pdn", &_pm, sizeof(_pm)) && _pm == 2) ims_pdn_apn_type = true; }
 		if (ims_ev_dms_rst_en && ims_ev_dms_port == NULL) {
 			ims_ev_dms_port = qrtr_open(ims_ev_dms_rx, ims_ev_dms_svc, NULL);
 			if (ims_ev_dms_port != NULL) qrtr_lookup(ims_ev_dms_port, 0x02, 0, 0);
@@ -8655,6 +8673,119 @@ ipa_client_server(__unused void *context, bool arrived, uint32_t service, __unus
 	}
 }
 
+
+/* Opt-in QMI DFC (Data Flow Control, service 78 / 0x4e, gated by modem_dfc=1, matching venus). */
+#define QMI_DFC_SERVICE             78
+#define QMI_DFC_BIND_CLIENT         0x20
+#define QMI_DFC_INDICATION_REGISTER 0x01
+#define QMI_DFC_FLOW_STATUS_IND     0x22
+#define QMI_DFC_GET_FLOW_STATUS     0x23
+static struct hakios_qrtr_port *dfc_client_port;
+static uint32_t dfc_node, dfc_port_number;
+static volatile bool dfc_service_seen, dfc_bound, dfc_registered;
+static bool dfc_bind_pending, dfc_register_pending;
+static uint32_t dfc_ind_count;
+
+static void
+dfc_qmi_bind(void)
+{
+	static const uint8_t bind[18] = {
+		0, 1, 0, QMI_DFC_BIND_CLIENT, 0, 11, 0,
+		0x10, 8, 0, 4, 0, 0, 0, 1, 0, 0, 0
+	};
+	if (!dfc_client_port || !dfc_port_number || dfc_bind_pending || dfc_bound) {
+		return;
+	}
+	dfc_bind_pending = true;
+	tell("mpss: dfc: binding DFC client (ep=4 iface=1) to node %u port %u\n", dfc_node, dfc_port_number);
+	if (qrtr_send(dfc_client_port, dfc_node, dfc_port_number, bind, sizeof(bind)) != 0) {
+		dfc_bind_pending = false;
+	}
+}
+
+static void
+dfc_qmi_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t msg, sz = 0;
+	const uint8_t *res;
+	if (node != dfc_node || port != dfc_port_number || length < 7) {
+		return;
+	}
+	msg = (uint16_t)(m[3] | (m[4] << 8));
+	if (m[0] == 4 && msg == QMI_DFC_FLOW_STATUS_IND) {
+		dfc_ind_count++;
+		if (dfc_ind_count <= 4) {
+			tell("mpss: dfc: FLOW_STATUS_IND #%u (%zu bytes)\n", dfc_ind_count, length);
+		}
+		return;
+	}
+	res = qmi_tlv(m, length, 2, &sz);
+	unsigned r = (res && sz >= 4) ? (unsigned)(res[0] | (res[1] << 8)) : 0xffffu;
+	unsigned e = (res && sz >= 4) ? (unsigned)(res[2] | (res[3] << 8)) : 0xffffu;
+	if (msg == QMI_DFC_BIND_CLIENT) {
+		dfc_bind_pending = false;
+		dfc_bound = (r == 0 && e == 0);
+		tell("mpss: dfc: BIND_CLIENT answer result=%u error=%u\n", r, e);
+		if (dfc_bound && !dfc_register_pending && !dfc_registered) {
+			static const uint8_t reg[11] = { 0, 2, 0, QMI_DFC_INDICATION_REGISTER, 0, 4, 0, 0x10, 1, 0, 1 };
+			dfc_register_pending = true;
+			(void)qrtr_send(dfc_client_port, dfc_node, dfc_port_number, reg, sizeof(reg));
+		}
+	} else if (msg == QMI_DFC_INDICATION_REGISTER) {
+		dfc_register_pending = false;
+		dfc_registered = (r == 0 && e == 0);
+		tell("mpss: dfc: INDICATION_REGISTER answer result=%u error=%u\n", r, e);
+		if (dfc_registered) {
+			static const uint8_t st[7] = { 0, 4, 0, QMI_DFC_GET_FLOW_STATUS, 0, 0, 0 };
+			(void)qrtr_send(dfc_client_port, dfc_node, dfc_port_number, st, sizeof(st));
+		}
+	} else if (msg == QMI_DFC_GET_FLOW_STATUS) {
+		tell("mpss: dfc: GET_FLOW_STATUS answer result=%u error=%u (%zu bytes)\n", r, e, length);
+	}
+}
+
+static void
+dfc_qmi_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version,
+    __unused uint32_t instance, uint32_t node, uint32_t port)
+{
+	if (service != QMI_DFC_SERVICE) {
+		return;
+	}
+	if (arrived) {
+		dfc_node = node;
+		dfc_port_number = port;
+		dfc_service_seen = true;
+		tell("mpss: dfc: service 78 discovered at node %u port %u\n", node, port);
+
+	} else if (node == dfc_node && port == dfc_port_number) {
+		dfc_node = dfc_port_number = 0;
+		dfc_service_seen = dfc_bound = dfc_registered = dfc_bind_pending = dfc_register_pending = false;
+	}
+}
+
+static void
+dfc_qmi_start(void)
+{
+	if (!option("modem_dfc")) {
+		return;
+	}
+	if (dfc_client_port == NULL) {
+		dfc_client_port = qrtr_open(dfc_qmi_receive, dfc_qmi_server, NULL);
+		if (dfc_client_port != NULL) {
+			qrtr_lookup(dfc_client_port, QMI_DFC_SERVICE, 1, 0);
+		}
+	}
+}
+
+static void
+dfc_qmi_after_start(void)
+{
+	if (option("modem_dfc") && dfc_service_seen && !dfc_bound) {
+		dfc_qmi_bind();
+	}
+}
+
 static bool
 ipa_qmi_start(void)
 {
@@ -8669,6 +8800,7 @@ ipa_qmi_start(void)
 		if (ipa_client_port != NULL) {
 			qrtr_lookup(ipa_client_port, IPA_QMI_SERVICE, 1, 2);
 		}
+		dfc_qmi_start();
 	}
 	ipa_driver_ready = ipa_indication_sent = ipa_indication_wanted = ipa_uc_ready = false;
 	if (option("modem_ipa_install_ul")) {
@@ -9502,6 +9634,7 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 			cellular_mtu = (int)mtu;
 			cellular_data = 1;
 			wds_up = true;
+			dfc_qmi_after_start();
 			if (profile_use_default) {
 				lck_mtx_lock(&profile_lock);
 				profile_ready = true;
@@ -9653,10 +9786,18 @@ wds_open(void)
 	{
 		uint32_t ims = 0;
 
+		uint32_t ims_mux_arg = 0;
 		PE_parse_boot_argn("modem_ims_pdn", &ims, sizeof(ims));
 		PE_parse_boot_argn("modem_ims_android_replay", &ims_android_replay, sizeof(ims_android_replay));
-		PE_parse_boot_argn("modem_ims_mux", &ims_mux_id, sizeof(ims_mux_id));
-		if (ims_mux_id < 1 || ims_mux_id > 8) ims_mux_id = HAKIOS_IMS_MUX;
+		ims_pdn_apn_type = (ims == 2);
+		if (ims_pdn_apn_type) {
+			ims_mux_id = 2;
+			ims_family_preference = 6;
+			ims_throttle_checked = true;
+		}
+		if (PE_parse_boot_argn("modem_ims_mux", &ims_mux_arg, sizeof(ims_mux_arg)) && ims_mux_arg >= 1 && ims_mux_arg <= 8) {
+			ims_mux_id = ims_mux_arg;
+		}
 		PE_parse_boot_argn("modem_ims_family", &ims_family_preference, sizeof(ims_family_preference));
 		PE_parse_boot_argn("modem_ims_profile", &ims_profile_index, sizeof(ims_profile_index));
 		PE_parse_boot_argn("modem_ims_apn", ims_apn, sizeof(ims_apn));
@@ -9731,9 +9872,10 @@ wds_open(void)
 static void
 wds_advance(void)
 {
+	uint8_t data_mux = ims_pdn_apn_type ? 3 : DATA_MUX;
 	uint8_t bind[7 + 11 + 4] = { 0, 0x44, 0, WDS_BIND_MUX_DATA_PORT & 0xff, WDS_BIND_MUX_DATA_PORT >> 8, 15, 0,
 		0x10, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0,
-		0x11, 1, 0, DATA_MUX };
+		0x11, 1, 0, data_mux };
 
 	if (wds_port == NULL || wds_port_number == 0 || wds_up) {
 		return;
@@ -9760,7 +9902,7 @@ wds_advance(void)
 	if (!wds_bind_sent && !option("modem_data_nobind")) {
 		wds_bind_sent = true;
 		wds_last_try = now_us();
-		tell("mpss: wds: about to bind the client to mux %u of the embedded port (the IPA)\n", DATA_MUX);
+		tell("mpss: wds: about to bind the client to mux %u of the embedded port (the IPA)\n", (unsigned)data_mux);
 		qrtr_send(wds_port, wds_node, wds_port_number, bind, sizeof(bind));
 		return;
 	}
@@ -9792,8 +9934,18 @@ wds_send_start(void)
 		memcpy(request + at, apn, n);
 		at += n;
 	}
+	if (option("modem_start_stock") && at + 19 <= sizeof(request)) {
+		static const uint8_t stock_apn[] = {
+			0x39, 1, 0, 1,
+			0x3d, 1, 0, 1,
+			0x3e, 8, 0, 0x31, 0, 0, 0, 0, 0, 0, 0
+		};
+		memcpy(request + at, stock_apn, sizeof(stock_apn));
+		at += sizeof(stock_apn);
+	}
 	request[5] = (uint8_t)(at - 7); request[6] = (uint8_t)((at - 7) >> 8);
-	tell("mpss: wds: about to start the data session (IPv4, %s%s)\n", apn[0] ? "APN " : "the default profile", apn);
+	tell("mpss: wds: about to start the data session (IPv4, %s%s%s)\n", apn[0] ? "APN " : "the default profile", apn,
+	    option("modem_start_stock") ? ", stock apn_type=0x31" : "");
 	qrtr_send(wds_port, wds_node, wds_port_number, request, at);
 }
 
@@ -9830,6 +9982,7 @@ ims_wds_send_locked(uint16_t message, const uint8_t *packet, size_t length)
 	return error;
 }
 
+static void ims_wds_advance_locked(void);
 static void
 ims_wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {
@@ -9968,12 +10121,18 @@ ims_wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_
 		if (response.ipv4 != 0) {
 			ip4_string(ims_ip_string, sizeof(ims_ip_string), response.ipv4);
 		} else if (response.ipv6) {
-			hakios_ims_ip6_string(ims_ip_string, sizeof(ims_ip_string), response.ipv6_address);
+			if (ims_pdn_apn_type) {
+				hakios_ims_ip6_full_string(ims_ip_string, sizeof(ims_ip_string), response.ipv6_address);
+			} else {
+				hakios_ims_ip6_string(ims_ip_string, sizeof(ims_ip_string), response.ipv6_address);
+			}
 		}
 		if (response.has_pcscf) {
 			snprintf(ims_pcscf, sizeof(ims_pcscf), "%s", response.pcscf);
 		}
-		if (response.result == 0 && response.error == 0 && ims_ip_string[0] != 0 && ims_pcscf[0] != 0) {
+		bool ims_global_v6 = response.ipv6 && ((response.ipv6_address[0] & 0xe0u) == 0x20u);
+		if (response.result == 0 && response.error == 0 && ims_ip_string[0] != 0 &&
+		    (ims_pcscf[0] != 0 || (ims_pdn_apn_type && ims_global_v6))) {
 			ims_ready = 1;
 			ims_last_try = 0;
 			tell("mpss: ims: PDN READY address=%s family=%u P-CSCF=%s\n", ims_ip_string, ims_family, ims_pcscf);
@@ -10017,6 +10176,11 @@ ims_wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_
 	} else if (id == HAKIOS_WDS_STOP) {
 		ims_stop_done = true;
 		ims_wds_clear_ready();
+	}
+	if (ims_pdn_apn_type && !ims_failed && !ims_ready &&
+	    (id == HAKIOS_WDS_BIND_MUX || id == HAKIOS_WDS_BIND_SUBSCRIPTION ||
+	     id == HAKIOS_WDS_SET_FAMILY || id == HAKIOS_WDS_START)) {
+		ims_wds_advance_locked();
 	}
 	lck_mtx_unlock(&ims_lock);
 	if (ims_received_ready) {
@@ -10181,7 +10345,8 @@ ims_wds_advance_locked(void)
 	/* Some networks send TLV 0x12 with a valid MCC/MNC but no description.
 	 * Registration is real even when the operator name is empty. */
 	/* mcfg-independent gate: modem may never send the MCFG TFTP write. */
-	base_ready = (wds_up || option("modem_wds_hold")) && nas.connected && nas.state.registered && ipa_driver_ready &&
+	base_ready = (wds_up || option("modem_wds_hold")) && nas.connected &&
+	    (nas.state.registered || (ims_pdn_apn_type && nas.state.ims_voice_support)) && ipa_driver_ready &&
 	    (!option("modem_rat_lte_manual") || hakios_manual_lte_registered) &&
 	    (nas.state.operator_name[0] != 0 || (nas.state.mcc != 0 && nas.state.mnc != 0)) &&
 	    nas.state.radio_interface != 0;
@@ -10209,7 +10374,7 @@ ims_wds_advance_locked(void)
 	if (ims_ready_since == 0) {
 		ims_ready_since = now_us();
 	}
-	if (now_us() - ims_ready_since < 10000000ull) {
+	if (now_us() - ims_ready_since < (ims_pdn_apn_type ? 2000000ull : 10000000ull)) {
 		return;
 	}
 	if (ims_wds_pending_message != 0) {
@@ -10244,7 +10409,7 @@ ims_wds_advance_locked(void)
 			return;
 		}
 	}
-	if (ims_last_try != 0 && now_us() - ims_last_try < WDS_RETRY_US) {
+	if (ims_last_try != 0 && now_us() - ims_last_try < (ims_pdn_apn_type ? 200000ull : WDS_RETRY_US)) {
 		return;
 	}
 	transaction = (uint16_t)(ims_wds_transaction + 1 == 0 ? 1 : ims_wds_transaction + 1);
@@ -10359,7 +10524,7 @@ ims_wds_advance_locked(void)
 			tell("mpss: ims: sending WDS vendor probe 0xfff2 mode=%u stage=%u variant=%s family=%u length=%zu\n", ims_vendor_probe_mode, ims_vendor_probe_stage, extended ? "extended" : "short", probe_family, length);
 			(void)ims_wds_send_locked(HAKIOS_WDS_VENDOR_PROBE, packet, length);
 		}
-	} else if (!ims_throttle_checked) {
+	} else if (!ims_throttle_checked && !ims_pdn_apn_type) {
 		length = hakios_ims_throttle_info_request(packet, sizeof(packet), transaction, 0);
 		if (length != 0) {
 			tell("mpss: ims: querying PDN throttle info before Start Network\n");
@@ -10381,6 +10546,14 @@ ims_wds_advance_locked(void)
 				ims_start_attempts++;
 				tell("mpss: ims: starting with explicit APN %s, %s\n", ims_apn,
 				    ims_family_preference == 0 ? "profile-selected family" : "explicit family");
+				(void)ims_wds_send_locked(HAKIOS_WDS_START, packet, length);
+			}
+		} else if (ims_pdn_apn_type) {
+			length = hakios_ims_start_apn_type_request(packet, sizeof(packet), transaction);
+			if (length != 0) {
+				ims_start_pending = true;
+				ims_start_attempts++;
+				tell("mpss: ims: starting by APN type mask=2 (IMS, IPv6, mux %u, attempt %u)\n", ims_mux_id, ims_start_attempts);
 				(void)ims_wds_send_locked(HAKIOS_WDS_START, packet, length);
 			}
 		} else {
@@ -11081,7 +11254,7 @@ sim_probe(void)
 		printf("mpss: nas: about to ask for the system selection preference, and for automatic registration (node %u port %u)\n",
 		    nas2_node, nas2_port_number);
 		qrtr_send(nas2_port, nas2_node, nas2_port_number, selection, sizeof(selection));
-		if (already_registered && !option("modem_rat_lte_manual")) {
+		if (already_registered && !option("modem_rat_lte_manual") && !option("modem_rat_lte")) {
 			tell("mpss: nas: already registered; keeping the current selection and registration untouched\n");
 		} else {
 			if (already_registered)
@@ -11188,8 +11361,19 @@ step_nas(void)
 			mcfg_ready_at = now_us();
 		}
 		if (online && !is_online && dms_port_number != 0 && now_us() - asked_online > 5000000ull) {
+			if (option("modem_rat_lte") && nas2_port_number != 0) {
+				static const uint8_t lte_pre[] = { 0, 0x3f, 0, 0x33, 0, 9, 0, 0x11, 2, 0, 0x10, 0, 0x17, 1, 0, 0 };
+				int rc_pre = qrtr_send(nas2_port, nas2_node, nas2_port_number, lte_pre, sizeof(lte_pre));
+				tell("mpss: nas: R185 pre-online LTE-only (0x10) sent rc=%d\n", rc_pre);
+				sleep_ms(200);
+			}
 			asked_online = now_us();
 			is_online = dms_online();       /* (asked again every five seconds until the modem agrees) */
+			if (is_online && option("modem_rat_lte") && nas2_port_number != 0) {
+				static const uint8_t lte_post[] = { 0, 0x40, 0, 0x33, 0, 9, 0, 0x11, 2, 0, 0x10, 0, 0x17, 1, 0, 0 };
+				int rc_post = qrtr_send(nas2_port, nas2_node, nas2_port_number, lte_post, sizeof(lte_post));
+				tell("mpss: nas: R186 post-online LTE-only (0x10) sent rc=%d\n", rc_post);
+			}
 		}
 		if (mcfg_ready_at != 0 && !detach_sent && option("modem_rat_lte_manual") && nas.state.registered &&
 		    now_us() - mcfg_ready_at >= 1000000ull) {
