@@ -1,3 +1,15 @@
+## 2027-01-02
+
+- gps/gnss (`t155`–`t157`, **opt-in kernel `QMI_LOC` v2 GNSS bring-up verified on `mars`, `modem_gps=1`**):
+  - Implemented a kernel `QMI_LOC` (QRTR service `0x10` v2) client in `drivers/modem/hakios.mpss.c` gated behind `modem_gps=1` (default off), using pure-integer IEEE-754 binary64 decoding (zero kernel FP/NEON register use) and exposing live telemetry via `kern.hakios.gps_status` and `kern.hakios.gps_nmea` sysctls plus a shutdown summary.
+  - `t155` verified QRTR service arrival (`arr=1`) and `REG_EVENTS (0x0021)` (`reg=e0`), while `START (0x0022)` returned `e3` (`QMI_ERR_INTERNAL`) with `POSITION_REPORT_IND` session status `7` (`eQMI_LOC_SESS_STATUS_ENGINE_LOCKED_V02`).
+  - `t156` verified `SET_OPERATION_MODE (0x004a) = STANDALONE (5)` (`mode=e0`) and `SET_NMEA_TYPES (0x003e) = 0x1f` (`nt=e0`), confirming the engine remained boot-locked (`st=7`).
+  - `t157` added `QMI_LOC_SET_ENGINE_LOCK (0x003a)` with `lockType = eQMI_LOC_LOCK_NONE_V02 (1)` prior to `START`: **unlocked cleanly (`lock=e0/0`), started 1 Hz periodic tracking (`start=e0`, `st=1` `IN_PROGRESS`), and delivered 53 position reports (`pos=53`), 51 satellite reports (`sv=51`), and 51 live NMEA sentences (`nmea=51`) with valid coordinates**; clean `STOP (0x0023)` runs during `rmtfs_stop()`. Userland `locationd` bridge remains future work.
+- docs (`docs/sensors-gps-nfc-mars.md`):
+  - Recorded read-only live stock Android hardware survey on `mars` for GNSS (`android.hardware.gnss@2.1-service-qti` over `QMI_LOC 0x10` v2), Wi-Fi (`WCN6850` firmware `SAE` WPA3 + `STA+AP` concurrency), SLPI sensors (`pil_slpi_region@89a00000`, 72 sensors including `lsm6dso`, `ak0991x` compass, `TMD3719ALSPRX`, `bmp285`), and NFC (`/dev/nq-nci`, NXP NCI).
+- modem/VoLTE (`t142`–`t154`, opt-in diagnostic updates in `drivers/modem/hakios.mpss.c`, `hakios.ipa.c`, `hakios.mars_qbb_hakios_data.c`):
+  - Aligned `ims_ev_nd_thread()` ordering (ND -> 300 ms -> `QMI IPA 0x37` -> `DCM IND`), added `mux=2` IMS packet hook (`NS -> NA` reply + `rx`/`na` counters), added opt-in `modem_ipa_send_24=1`, `modem_nas_lte_only=1` (2-TLV `NAS 0x0033` `lte=2/e0` in `t145`), `modem_ipa_tx_hdr_ext=1`, `modem_ipa_no_meta_init=1`, `modem_ipa_zero_hdr=1`, and raw profile TLV logging for profiles 2/5/6.
+
 ## 2027-01-01
 
 - modem/VoLTE (`t120`–`t130`, opt-in diagnostics & recovery flags, default off):

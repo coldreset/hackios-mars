@@ -2108,17 +2108,26 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	printf("mpss: %u: about to ask the DSP to stop: bit 0 of our entry \"%s\" at %#lx, and its SMP2P doorbell\n", step,
 	    OUR_ENTRY_STOP, smem_phys + value_at);
 	snprintf(last_write, sizeof(last_write), "step %u asked the modem to stop", step);
+	stop_trace("mpss: stop-trace: das 1 before smem_poke\n");
 	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
 	settle();
+	stop_trace("mpss: stop-trace: das 2 before IPCC_SEND\n");
 	wr(ipcc.base + IPCC_SEND, IPCC_MPSS << 16 | IPCC_SMP2P);
 	asked = now = now_us();
+	stop_trace("mpss: stop-trace: das 3 loop start asked=%llu\n", (unsigned long long)asked);
+	unsigned das_iters = 0;
 	while (now - asked < bound_ms * 1000ull) {
 		if (dsp_words(&theirs) && (dsp_state(&theirs) & (DSP_STOP_ACK | DSP_FATAL))) {
+			stop_trace("mpss: stop-trace: das 4 ack/fatal at iter=%u state=%#x\n", das_iters, dsp_state(&theirs));
 			break;
 		}
+		if ((das_iters & 255u) == 0u)
+			stop_trace("mpss: stop-trace: das poll iter=%u dt=%llu state=%#x\n", das_iters, (unsigned long long)(now - asked), dsp_words(&theirs) ? dsp_state(&theirs) : 0u);
+		das_iters++;
 		sleep_us(200);
 		now = now_us();
 	}
+	stop_trace("mpss: stop-trace: das 5 after loop iters=%u dt=%llu\n", das_iters, (unsigned long long)(now - asked));
 	state = dsp_words(&theirs) ? dsp_state(&theirs) : 0;
 	printf("mpss: %u: %s after %llu.%03llu ms; its entry says %#x\n", step, state & DSP_STOP_ACK ?
 	    "THE MODEM ACKNOWLEDGES THE STOP" : "THE MODEM DOES NOT ACKNOWLEDGE THE STOP", (now - asked) / 1000,
@@ -2145,7 +2154,7 @@ dsp_shutdown(const char *why)
 		stop_trace("mpss: stop-trace: link_stop returned to dsp_shutdown\n");
 	}
 	stop_trace("mpss: stop-trace: dsp_ask_to_stop begin\n");
-	stopped_by_its_word = dsp_ask_to_stop(2000);
+	stopped_by_its_word = dsp_ask_to_stop(2000); /* T87: test 2s bound before 3.78s wedge */
 	stop_trace("mpss: stop-trace: dsp_ask_to_stop returned, acknowledged=%d\n", stopped_by_its_word);
 	stop_trace("mpss: stop-trace: SCM PAS_SHUTDOWN begin\n");
 	result = scm("to shut the modem down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss, 0, 0, 0, &answer);
@@ -6218,6 +6227,7 @@ static uint32_t ims_ev_imsa_logged;
 static char ims_ev_p3_apn[32];
 static char ims_ev_profiles[256];
 static size_t ims_ev_profiles_at;
+static char ims_ev_prof_raw[3][160];
 static uint8_t ims_ev_scan_idx;
 static int ims_ev_wds_arr, ims_ev_wds_a2 = -1, ims_ev_wds_af = -1, ims_ev_wds_4d = -1;
 static int ims_ev_wds_2b = -1, ims_ev_wds_20 = -1, ims_ev_wds_rsn = -1, ims_ev_wds_vt = -1, ims_ev_wds_vc;
@@ -6529,8 +6539,12 @@ ims_ev_imsa_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t in
 extern bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 extern bool hakios_ipa_data_ready(void);
 static int ims_ev_nd_ready = -1, ims_ev_nd_dl = -1, ims_ev_nd_rs = -1, ims_ev_nd_dg = -1;
-static uint8_t ims_ev_nd_addr[16];
+static uint8_t ims_ev_nd_addr[16], ims_ev_nd_local[16];
 static volatile int ims_ev_nd_started;
+static volatile bool ims_ev_nd_valid;
+static uint8_t ims_ev_na_src[16], ims_ev_na_dst[16], ims_ev_na_pkt[24];
+static volatile bool ims_ev_na_pending;
+static uint32_t ims_ev_rx_n, ims_ev_na_n;
 static int ims_ev_ind_sent = -1;
 
 static uint16_t ims_ev_dcm_ind_txn = 0x300;
@@ -6645,17 +6659,80 @@ ims_ev_nd_dad(const uint8_t *target)
 static struct hakios_qrtr_port *ipa_client_port;
 static uint32_t ipa_modem_node, ipa_modem_port;
 
+void hakios_mpss_ims_after_poll(void);
+void
+hakios_mpss_ims_after_poll(void)
+{
+	if (!ims_ev_na_pending) return;
+	(void)ims_ev_nd_send(ims_ev_na_src, ims_ev_na_dst, ims_ev_na_pkt, sizeof(ims_ev_na_pkt));
+	ims_ev_na_pending = false;
+	ims_ev_na_n++;
+}
+
+void hakios_mpss_ims_packet(const uint8_t *p, size_t length);
+void
+hakios_mpss_ims_packet(const uint8_t *p, size_t length)
+{
+	if (p == NULL || length < 40 || (p[0] >> 4) != 6) return;
+	ims_ev_rx_n++;
+	if (ims_ev_nd_valid && p[6] == 58 && length >= 64 && p[40] == 135 &&
+	    (!memcmp(p + 48, ims_ev_nd_addr, 16) || !memcmp(p + 48, ims_ev_nd_local, 16))) {
+		static const uint8_t none[16];
+		static const uint8_t all[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+		bool dad = !memcmp(p + 8, none, 16);
+		if (!ims_ev_na_pending) {
+			memset(ims_ev_na_pkt, 0, sizeof(ims_ev_na_pkt));
+			ims_ev_na_pkt[0] = 136;
+			ims_ev_na_pkt[4] = dad ? 0x20 : 0x60;
+			memcpy(ims_ev_na_pkt + 8, p + 48, 16);
+			memcpy(ims_ev_na_src, p + 48, 16);
+			memcpy(ims_ev_na_dst, dad ? all : p + 8, 16);
+			ims_ev_na_pending = true;
+		}
+	}
+}
+
 static void
 ims_ev_nd_thread(void *param, wait_result_t wr)
 {
 	static const uint8_t routers[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
-	uint8_t local[16];
 	uint8_t rs[8] = { 133, 0 };
 	(void)param; (void)wr;
-	memset(local, 0, 8);
-	local[0] = 0xfe;
-	local[1] = 0x80;
-	memcpy(local + 8, ims_ev_nd_addr + 8, 8);
+	memset(ims_ev_nd_local, 0, 8);
+	ims_ev_nd_local[0] = 0xfe;
+	ims_ev_nd_local[1] = 0x80;
+	memcpy(ims_ev_nd_local + 8, ims_ev_nd_addr + 8, 8);
+	ims_ev_nd_valid = true;
+	uint32_t do_nd = 1;
+	(void)PE_parse_boot_argn("modem_ims_nd", &do_nd, sizeof(do_nd));
+	if (do_nd == 1) {
+		if (!hakios_ipa_data_ready()) {
+			ims_ev_nd_ready = 0;
+			thread_terminate(current_thread());
+			return;
+		}
+		ims_ev_nd_ready = 1;
+		ims_ev_nd_dl = ims_ev_nd_dad(ims_ev_nd_local) ? 1 : 0;
+		ims_ev_nd_rs = ims_ev_nd_send(ims_ev_nd_local, routers, rs, sizeof(rs)) ? 1 : 0;
+		ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
+		delay_for_interval(300, NSEC_PER_MSEC);
+	} else if (do_nd == 2) {
+		if (!hakios_ipa_data_ready()) {
+			ims_ev_nd_ready = 0;
+			thread_terminate(current_thread());
+			return;
+		}
+		ims_ev_nd_ready = 2;
+		ims_ev_nd_dl = -3;
+		ims_ev_nd_rs = ims_ev_nd_send(ims_ev_nd_local, routers, rs, sizeof(rs)) ? 1 : 0;
+		ims_ev_nd_dg = -3;
+		delay_for_interval(300, NSEC_PER_MSEC);
+	} else {
+		ims_ev_nd_ready = 0;
+		ims_ev_nd_dl = -2;
+		ims_ev_nd_rs = -2;
+		ims_ev_nd_dg = -2;
+	}
 	uint32_t do_37 = 0;
 	(void)PE_parse_boot_argn("modem_ipa_0x37", &do_37, sizeof(do_37));
 	if (do_37 && ipa_client_port != NULL && ipa_modem_port != 0) {
@@ -6670,40 +6747,8 @@ ims_ev_nd_thread(void *param, wait_result_t wr)
 		pkt37[6] = (uint8_t)(sizeof(ipa_filter_ex_android) >> 8);
 		memcpy(pkt37 + 7, ipa_filter_ex_android, sizeof(ipa_filter_ex_android));
 		ims_ev_ipa_37_sent = qrtr_send(ipa_client_port, ipa_modem_node, ipa_modem_port, pkt37, sizeof(pkt37));
-		delay_for_interval(200, NSEC_PER_MSEC);
 	} else if (do_37) {
 		ims_ev_ipa_37_sent = -2;
-	}
-	uint32_t do_nd = 1;
-	(void)PE_parse_boot_argn("modem_ims_nd", &do_nd, sizeof(do_nd));
-	if (do_nd == 1) {
-		if (!hakios_ipa_data_ready()) {
-			ims_ev_nd_ready = 0;
-			thread_terminate(current_thread());
-			return;
-		}
-		ims_ev_nd_ready = 1;
-		ims_ev_nd_dl = ims_ev_nd_dad(local) ? 1 : 0;
-		ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
-		ims_ev_nd_dg = ims_ev_nd_dad(ims_ev_nd_addr) ? 1 : 0;
-		delay_for_interval(300, NSEC_PER_MSEC);
-	} else if (do_nd == 2) {
-		delay_for_interval(3000, NSEC_PER_MSEC);
-		if (!hakios_ipa_data_ready()) {
-			ims_ev_nd_ready = 0;
-			thread_terminate(current_thread());
-			return;
-		}
-		ims_ev_nd_ready = 2;
-		ims_ev_nd_dl = -3;
-		ims_ev_nd_rs = ims_ev_nd_send(local, routers, rs, sizeof(rs)) ? 1 : 0;
-		ims_ev_nd_dg = -3;
-		delay_for_interval(300, NSEC_PER_MSEC);
-	} else {
-		ims_ev_nd_ready = 0;
-		ims_ev_nd_dl = -2;
-		ims_ev_nd_rs = -2;
-		ims_ev_nd_dg = -2;
 	}
 	ims_ev_send_dcm_ind(ims_ev_nd_addr);
 	/* Match ios-hyper-gsi:10624 imss_settings_send() right after IMS PDN comes up */
@@ -6856,6 +6901,27 @@ ims_ev_wds_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t 
 			}
 			if ((v = imsd_dcm_tlv(m, len, 0x11, &vl)) != NULL && vl >= 1) pdp_t = (int)v[0];
 			if (ims_ev_scan_idx == 3 && apn[0]) strlcpy(ims_ev_p3_apn, apn, sizeof(ims_ev_p3_apn));
+			if (ims_ev_scan_idx == 2 || ims_ev_scan_idx == 5 || ims_ev_scan_idx == 6) {
+				int slot = (ims_ev_scan_idx == 2) ? 0 : (ims_ev_scan_idx == 5 ? 1 : 2);
+				int t11 = -1, t1b = -1, t1c = -1, t25 = -1, t46 = -1, t8f = -1;
+				uint64_t tdd = 0;
+				int has_dd = 0;
+				size_t tvl = 0;
+				const uint8_t *tv;
+				if ((tv = imsd_dcm_tlv(m, len, 0x11, &tvl)) != NULL && tvl >= 1) t11 = (int)tv[0];
+				if ((tv = imsd_dcm_tlv(m, len, 0x1b, &tvl)) != NULL && tvl >= 1) t1b = (int)tv[0];
+				if ((tv = imsd_dcm_tlv(m, len, 0x1c, &tvl)) != NULL && tvl >= 1) t1c = (int)tv[0];
+				if ((tv = imsd_dcm_tlv(m, len, 0x25, &tvl)) != NULL && tvl >= 1) t25 = (int)tv[0];
+				if ((tv = imsd_dcm_tlv(m, len, 0x46, &tvl)) != NULL && tvl >= 4) t46 = (int)(tv[0] | ((uint32_t)tv[1] << 8));
+				if ((tv = imsd_dcm_tlv(m, len, 0x8f, &tvl)) != NULL && tvl >= 1) t8f = (int)tv[0];
+				if ((tv = imsd_dcm_tlv(m, len, 0xdd, &tvl)) != NULL && tvl >= 8) {
+					has_dd = 1;
+					tdd = (uint64_t)tv[0] | ((uint64_t)tv[1] << 8) | ((uint64_t)tv[2] << 16) | ((uint64_t)tv[3] << 24);
+				}
+				snprintf(ims_ev_prof_raw[slot], sizeof(ims_ev_prof_raw[slot]),
+				    "a=%s,11=%d,1b=%d,1c=%d,25=%d,46=%#x,8f=%d,dd=%d:%#llx",
+				    apn[0] ? apn : "-", t11, t1b, t1c, t25, (unsigned)t46, t8f, has_dd, (unsigned long long)tdd);
+			}
 		}
 		if (ims_ev_profiles_at + 28 < sizeof(ims_ev_profiles)) {
 			ims_ev_profiles_at += (size_t)snprintf(ims_ev_profiles + ims_ev_profiles_at,
@@ -6999,6 +7065,28 @@ ims_ev_wds_trigger(void)
 	}
 }
 
+static volatile int ims_ev_nas_lte_sent, ims_ev_nas_lte_err = -1;
+static volatile int ims_ev_nas_lte_started;
+
+static void
+ims_ev_nas_lte_thread(void *param, wait_result_t wr)
+{
+	static const uint8_t lte_tlvs[] = {
+	    0x11, 2, 0, 0x10, 0,       /* mode preference: LTE only (no 5G NR / CDMA) */
+	    0x17, 1, 0, 0              /* change duration: 0 = power cycle (non-permanent) */
+	};
+	(void)param; (void)wr;
+	for (int i = 0; i < 12; i++) {
+		if (ims_ev_nas_lte_err == 0) break;
+		if (ims_ev_nas_port != NULL && ims_ev_nas_peer != 0) {
+			ims_ev_nas_lte_sent = i + 1;
+			ims_ev_send(ims_ev_nas_port, ims_ev_nas_node, ims_ev_nas_peer, 0x33, lte_tlvs, sizeof(lte_tlvs));
+		}
+		delay_for_interval(500, NSEC_PER_MSEC);
+	}
+	thread_terminate(current_thread());
+}
+
 static void
 ims_ev_nas_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len)
 {
@@ -7006,7 +7094,12 @@ ims_ev_nas_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t 
 	(void)ctx; (void)node; (void)port;
 	if (len < 7 || m[0] != 2) return;
 	if ((uint16_t)(m[3] | ((uint16_t)m[4] << 8)) == 0x33) {
-		ims_ev_nas2e_err = ims_ev_err(m, len);
+		int err = ims_ev_err(m, len);
+		if (ims_ev_nas_lte_sent && ims_ev_nas2e_sent <= 0) {
+			ims_ev_nas_lte_err = err;
+		} else {
+			ims_ev_nas2e_err = err;
+		}
 	}
 }
 
@@ -7018,6 +7111,12 @@ ims_ev_nas_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t ins
 	if (!arrived) { ims_ev_nas_peer = 0; return; }
 	ims_ev_nas_node = node;
 	ims_ev_nas_peer = port;
+	if (option("modem_nas_lte_only") && __atomic_exchange_n(&ims_ev_nas_lte_started, 1, __ATOMIC_ACQ_REL) == 0) {
+		thread_t th;
+		if (kernel_thread_start(ims_ev_nas_lte_thread, NULL, &th) == KERN_SUCCESS) {
+			thread_deallocate(th);
+		}
+	}
 }
 
 static void
@@ -7031,6 +7130,243 @@ ims_ev_wds_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t ins
 	ims_ev_wds_peer = port;
 	if (ims_ev_wds_a2 != 0) ims_ev_wds_started = false;
 	ims_ev_wds_trigger();
+}
+
+
+/*
+ * Opt-in QMI_LOC (service 0x10 v2) GNSS/GPS client (modem_gps=1).
+ * Uses pure integer IEEE-754 decoding so no FP/NEON registers are touched in kernel context.
+ */
+#define QMI_LOC_SERVICE          0x10u
+#define QMI_LOC_REG_EVENTS       0x0021u
+#define QMI_LOC_START            0x0022u
+#define QMI_LOC_STOP             0x0023u
+#define QMI_LOC_IND_POSITION     0x0024u
+#define QMI_LOC_IND_SV_INFO      0x0025u
+#define QMI_LOC_IND_NMEA         0x0026u
+#define QMI_LOC_IND_ENGINE_STATE 0x002bu
+#define QMI_LOC_IND_FIX_STATE    0x002cu
+#define QMI_LOC_SET_ENGINE_LOCK  0x003au
+#define QMI_LOC_SET_NMEA_TYPES   0x003eu
+#define QMI_LOC_SET_OP_MODE      0x004au
+
+static bool gps_loc_enabled;
+static struct hakios_qrtr_port *gps_loc_port;
+static uint32_t gps_loc_node, gps_loc_peer;
+static uint16_t gps_loc_txn;
+static volatile int gps_loc_arr, gps_loc_reg_err = -1, gps_loc_lock_err = -1, gps_loc_lock_ind = -1;
+static volatile int gps_loc_mode_err = -1, gps_loc_nmea_err = -1, gps_loc_start_err = -1;
+static volatile int gps_loc_start_started;
+static int gps_loc_eng_state = -1, gps_loc_fix_state = -1, gps_loc_pos_status = -1;
+static uint32_t gps_loc_pos_cnt, gps_loc_sv_cnt, gps_loc_sv_seen, gps_loc_sv_used, gps_loc_nmea_cnt;
+static int64_t gps_loc_lat_udeg, gps_loc_lon_udeg;
+static bool gps_loc_has_fix;
+static char gps_loc_status_str[192] = "off";
+static char gps_loc_nmea_str[128] = "";
+
+
+/* Pure integer IEEE-754 binary64 -> signed microdegrees (degrees * 1,000,000). */
+static int64_t
+gps_f64_to_udeg(uint64_t bits)
+{
+	int neg = (int)(bits >> 63);
+	int exp = (int)((bits >> 52) & 0x7ffu) - 1023;
+	uint64_t frac = (bits & ((1ull << 52) - 1ull)) | (1ull << 52);
+
+	if (((bits >> 52) & 0x7ffu) == 0 || exp < -30 || exp > 10) {
+		return 0;
+	}
+	/* Multiply 53-bit significand by 1,000,000 using 128-bit integer arithmetic, then shift by (52 - exp). */
+	unsigned __int128 scaled = (unsigned __int128)frac * 1000000u;
+	int shift = 52 - exp;
+	uint64_t mag = (shift >= 0) ? (uint64_t)(scaled >> shift) : (uint64_t)(scaled << (-shift));
+	return neg ? -(int64_t)mag : (int64_t)mag;
+}
+
+static void
+gps_loc_update_status(void)
+{
+	int64_t la = gps_loc_lat_udeg < 0 ? -gps_loc_lat_udeg : gps_loc_lat_udeg;
+	int64_t lo = gps_loc_lon_udeg < 0 ? -gps_loc_lon_udeg : gps_loc_lon_udeg;
+
+	snprintf(gps_loc_status_str, sizeof(gps_loc_status_str),
+	    "arr=%d reg=e%x lock=e%x/%d mode=e%x nt=e%x start=e%x eng=%d fix=%d st=%d pos=%u sv=%u/%u(n=%u) nmea=%u lat=%s%lld.%06lld lon=%s%lld.%06lld",
+	    gps_loc_arr, (unsigned)gps_loc_reg_err, (unsigned)gps_loc_lock_err, gps_loc_lock_ind,
+	    (unsigned)gps_loc_mode_err, (unsigned)gps_loc_nmea_err, (unsigned)gps_loc_start_err,
+	    gps_loc_eng_state, gps_loc_fix_state, gps_loc_pos_status,
+	    gps_loc_pos_cnt, gps_loc_sv_used, gps_loc_sv_seen, gps_loc_sv_cnt, gps_loc_nmea_cnt,
+	    gps_loc_lat_udeg < 0 ? "-" : "", (long long)(la / 1000000), (long long)(la % 1000000),
+	    gps_loc_lon_udeg < 0 ? "-" : "", (long long)(lo / 1000000), (long long)(lo % 1000000));
+}
+
+static void
+gps_loc_send(uint16_t msg, const uint8_t *tlvs, size_t len)
+{
+	uint8_t q[7 + 64];
+	uint16_t txn;
+
+	if (gps_loc_port == NULL || gps_loc_peer == 0 || len > sizeof(q) - 7) {
+		return;
+	}
+	txn = ++gps_loc_txn;
+	q[0] = 0x00;
+	q[1] = (uint8_t)txn;
+	q[2] = (uint8_t)(txn >> 8);
+	q[3] = (uint8_t)msg;
+	q[4] = (uint8_t)(msg >> 8);
+	q[5] = (uint8_t)len;
+	q[6] = (uint8_t)(len >> 8);
+	if (len) {
+		memcpy(q + 7, tlvs, len);
+	}
+	(void)qrtr_send(gps_loc_port, gps_loc_node, gps_loc_peer, q, 7 + len);
+}
+
+static void
+gps_loc_start_thread(void *param, wait_result_t wr)
+{
+	static const uint8_t lock_none[] = { 0x01, 4, 0, 1, 0, 0, 0 };         /* eQMI_LOC_LOCK_NONE_V02 (1) */
+	static const uint8_t op_mode[] = { 0x01, 4, 0, 5, 0, 0, 0 };           /* STANDALONE (5) */
+	static const uint8_t nmea_types[] = { 0x01, 4, 0, 0x1f, 0, 0, 0 };     /* GGA|RMC|GSV|GSA|VTG */
+	static const uint8_t start_tlvs[] = {
+	    0x01, 1, 0, 1,                     /* sessionId = 1 */
+	    0x10, 4, 0, 1, 0, 0, 0,            /* fixRecurrence = PERIODIC (1) */
+	    0x11, 4, 0, 3, 0, 0, 0,            /* horizontalAccuracyLevel = HIGH (3) */
+	    0x12, 4, 0, 1, 0, 0, 0,            /* intermediateReportState = ON (1) */
+	    0x13, 4, 0, 0xe8, 0x03, 0, 0       /* minInterval = 1000 ms */
+	};
+	(void)param; (void)wr;
+	delay_for_interval(4000, NSEC_PER_MSEC);
+	for (int i = 0; i < 4; i++) {
+		if (gps_loc_port == NULL || gps_loc_peer == 0) break;
+		if (gps_loc_start_err == 0) break;
+		gps_loc_send(QMI_LOC_SET_ENGINE_LOCK, lock_none, sizeof(lock_none));
+		delay_for_interval(400, NSEC_PER_MSEC);
+		gps_loc_send(QMI_LOC_SET_OP_MODE, op_mode, sizeof(op_mode));
+		delay_for_interval(200, NSEC_PER_MSEC);
+		gps_loc_send(QMI_LOC_SET_NMEA_TYPES, nmea_types, sizeof(nmea_types));
+		delay_for_interval(200, NSEC_PER_MSEC);
+		gps_loc_send(QMI_LOC_START, start_tlvs, sizeof(start_tlvs));
+		delay_for_interval(5000, NSEC_PER_MSEC);
+	}
+	thread_terminate(current_thread());
+}
+
+static void
+gps_loc_rx(void *ctx, uint32_t node, uint32_t port, const void *data, size_t len)
+{
+	const uint8_t *m = data;
+	uint8_t flags;
+	uint16_t msg;
+	size_t vl = 0;
+	const uint8_t *v;
+
+	(void)ctx; (void)node; (void)port;
+	if (len < 7) return;
+	flags = m[0];
+	msg = (uint16_t)(m[3] | ((uint16_t)m[4] << 8));
+	if (flags == 0x02) {
+		int err = ims_ev_err(m, len);
+		if (msg == QMI_LOC_REG_EVENTS) {
+			gps_loc_reg_err = err;
+			if (err == 0 && __atomic_exchange_n(&gps_loc_start_started, 1, __ATOMIC_ACQ_REL) == 0) {
+				thread_t th;
+				if (kernel_thread_start(gps_loc_start_thread, NULL, &th) == KERN_SUCCESS) {
+					thread_deallocate(th);
+				}
+			}
+			gps_loc_update_status();
+		} else if (msg == QMI_LOC_SET_ENGINE_LOCK) {
+			gps_loc_lock_err = err;
+			gps_loc_update_status();
+		} else if (msg == QMI_LOC_SET_OP_MODE) {
+			gps_loc_mode_err = err;
+			gps_loc_update_status();
+		} else if (msg == QMI_LOC_SET_NMEA_TYPES) {
+			gps_loc_nmea_err = err;
+			gps_loc_update_status();
+		} else if (msg == QMI_LOC_START) {
+			gps_loc_start_err = err;
+			gps_loc_update_status();
+		}
+		return;
+	}
+	if (flags != 0x04) return;
+	if (msg == QMI_LOC_SET_ENGINE_LOCK) {
+		if ((v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl >= 4) {
+			gps_loc_lock_ind = (int)(v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24));
+		}
+		gps_loc_update_status();
+		return;
+	}
+	if (msg == QMI_LOC_IND_POSITION) {
+		gps_loc_pos_cnt++;
+		if ((v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl >= 4) {
+			gps_loc_pos_status = (int)(v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24));
+		}
+		const uint8_t *vlat = imsd_dcm_tlv(m, len, 0x10, &vl);
+		size_t vl2 = 0;
+		const uint8_t *vlon = imsd_dcm_tlv(m, len, 0x11, &vl2);
+		if (vlat != NULL && vl >= 8 && vlon != NULL && vl2 >= 8) {
+			uint64_t b_lat = 0, b_lon = 0;
+			memcpy(&b_lat, vlat, 8);
+			memcpy(&b_lon, vlon, 8);
+			gps_loc_lat_udeg = gps_f64_to_udeg(b_lat);
+			gps_loc_lon_udeg = gps_f64_to_udeg(b_lon);
+			gps_loc_has_fix = true;
+		}
+		gps_loc_update_status();
+	} else if (msg == QMI_LOC_IND_SV_INFO) {
+		gps_loc_sv_cnt++;
+		if ((v = imsd_dcm_tlv(m, len, 0x10, &vl)) != NULL && vl >= 1) {
+			uint32_t n = v[0], used = 0;
+			/* Each qmiLocSvInfoStructT_v02 is 34 bytes; validMask(4)+system(4)+gnssSvId(2)+health(1)+svStatus(4) */
+			for (uint32_t i = 0; i < n && (1u + (i + 1u) * 34u) <= vl; i++) {
+				const uint8_t *sv = v + 1u + i * 34u;
+				uint32_t st = (uint32_t)sv[11] | ((uint32_t)sv[12] << 8) | ((uint32_t)sv[13] << 16) | ((uint32_t)sv[14] << 24);
+				if (st == 3u) used++;
+			}
+			gps_loc_sv_seen = n;
+			gps_loc_sv_used = used;
+		}
+		gps_loc_update_status();
+	} else if (msg == QMI_LOC_IND_NMEA) {
+		gps_loc_nmea_cnt++;
+		if ((v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl > 0) {
+			size_t cp = vl < sizeof(gps_loc_nmea_str) - 1 ? vl : sizeof(gps_loc_nmea_str) - 1;
+			memcpy(gps_loc_nmea_str, v, cp);
+			while (cp > 0 && (gps_loc_nmea_str[cp - 1] == '\r' || gps_loc_nmea_str[cp - 1] == '\n' || gps_loc_nmea_str[cp - 1] == '\0')) {
+				cp--;
+			}
+			gps_loc_nmea_str[cp] = 0;
+		}
+		gps_loc_update_status();
+	} else if (msg == QMI_LOC_IND_ENGINE_STATE) {
+		if ((v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl >= 4) {
+			gps_loc_eng_state = (int)(v[0] | ((uint32_t)v[1] << 8));
+		}
+		gps_loc_update_status();
+	} else if (msg == QMI_LOC_IND_FIX_STATE) {
+		if ((v = imsd_dcm_tlv(m, len, 0x01, &vl)) != NULL && vl >= 4) {
+			gps_loc_fix_state = (int)(v[0] | ((uint32_t)v[1] << 8));
+		}
+		gps_loc_update_status();
+	}
+}
+
+static void
+gps_loc_svc(void *ctx, bool arrived, uint32_t svc, uint32_t ver, uint32_t inst, uint32_t node, uint32_t port)
+{
+	(void)ctx; (void)ver; (void)inst;
+	if (svc != QMI_LOC_SERVICE) return;
+	if (!arrived) { gps_loc_peer = 0; return; }
+	gps_loc_arr = 1;
+	gps_loc_node = node;
+	gps_loc_peer = port;
+	/* Register for Position (0x01) + SV Info (0x02) + NMEA (0x04) + Engine (0x20) + Fix Session (0x40) */
+	static const uint8_t reg_tlvs[] = { 0x01, 8, 0, 0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	gps_loc_send(QMI_LOC_REG_EVENTS, reg_tlvs, sizeof(reg_tlvs));
+	gps_loc_update_status();
 }
 
 static bool
@@ -7137,6 +7473,17 @@ rmtfs_start(void)
 		}
 		tell("mpss: ims-ev: event-driven IMSS/IMSA/WDS clients started\n");
 	}
+	if (option("modem_gps")) {
+		gps_loc_enabled = true;
+		if (gps_loc_port == NULL) {
+			gps_loc_port = qrtr_open(gps_loc_rx, gps_loc_svc, NULL);
+			if (gps_loc_port != NULL) {
+				qrtr_lookup(gps_loc_port, QMI_LOC_SERVICE, 0, 0);
+			}
+		}
+		gps_loc_update_status();
+		tell("mpss: gps: QMI_LOC (0x10) client started\n");
+	}
 	return true;
 }
 
@@ -7169,6 +7516,15 @@ rmtfs_stop(void)
 	if (ims_ev_imss_port != NULL) { qrtr_close(ims_ev_imss_port); ims_ev_imss_port = NULL; }
 	if (ims_ev_imsa_port != NULL) { qrtr_close(ims_ev_imsa_port); ims_ev_imsa_port = NULL; }
 	if (ims_ev_wds_port != NULL) { qrtr_close(ims_ev_wds_port); ims_ev_wds_port = NULL; }
+	if (gps_loc_port != NULL) {
+		if (gps_loc_peer != 0) {
+			static const uint8_t stop_tlvs[] = { 0x01, 1, 0, 1 };
+			gps_loc_send(QMI_LOC_STOP, stop_tlvs, sizeof(stop_tlvs));
+		}
+		qrtr_close(gps_loc_port);
+		gps_loc_port = NULL;
+		gps_loc_peer = 0;
+	}
 	mcfg_seen = false;
 	ipa_qmi_stop();
 	for (unsigned f = 0; f < 4; f++) {
@@ -8030,7 +8386,7 @@ ipa_host_receive(__unused void *context, uint32_t node, uint32_t port, const voi
 		answer[5] = (uint8_t)(at - 7);
 		answer[6] = (uint8_t)((at - 7) >> 8);
 		qrtr_send(ipa_host_port, node, port, answer, at);
-		if (installed && option("modem_ipa_install_ul")) {
+		if (installed && (option("modem_ipa_install_ul") || option("modem_ipa_send_24"))) {
 			uint8_t notice[7 + 7 + 6 + 4 + 4 * 64];
 			unsigned n = 7;
 			uint32_t source_pipe, sink_pipe;
@@ -8436,6 +8792,10 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mtu, CTLFLAG_RD | CTLFLAG_LOCKED, &c
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_ip, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_ip, 0, "the data session's IPv4 address");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_gateway, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_gateway, 0, "its gateway");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_dns, 0, "its DNS servers, space-separated");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, gps_status, CTLFLAG_RD | CTLFLAG_LOCKED,
+    gps_loc_status_str, 0, "QMI_LOC GNSS status and latest fix");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, gps_nmea, CTLFLAG_RD | CTLFLAG_LOCKED,
+    gps_loc_nmea_str, 0, "latest QMI_LOC NMEA sentence");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_dbm, 0, "signal, dBm; 0: none read");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
@@ -11144,6 +11504,10 @@ hakios_mpss_stop(void)
 			int _ip4 = 0, _ip6 = 0, _pc = 0, _mtu = 0;
 			uint32_t _wh = 0;
 			hakios_qbb_get_wds_ims_summary(&_r0, &_srad, &_wb, &_wf, &_ws, &_wh, &_rsn, &_vt, &_vc, &_gs, &_ip4, &_ip6, &_pc, &_mtu);
+			if (gps_loc_enabled) {
+				gps_loc_update_status();
+				tell("mpss: gps summary: %s nmea=\"%s\"\n", gps_loc_status_str, gps_loc_nmea_str[0] ? gps_loc_nmea_str : "-");
+			}
 			if (ims_ev_enabled) {
 				tell("mpss: ims-ev summary: imss=(arr=%d bind=e%x ok=%u err=%u) imsa=(arr=%d bind=e%x ind=e%x st=%d n=%u) wds=(arr=%d a2=e%x af=e%x f=e%x p3=e%x s20=e%x rsn=%d v=%d/%d gs=e%x ip6=%d mtu=%d)\n",
 				    ims_ev_imss_arr, ims_ev_imss_bind, ims_ev_imss_8f_ok, ims_ev_imss_8f_err,
@@ -11155,8 +11519,13 @@ hakios_mpss_stop(void)
 				    ims_ev_p3_apn[0] ? ims_ev_p3_apn : "?",
 				    ims_ev_imsa_log[0] ? ims_ev_imsa_log : "none");
 				tell("mpss: ims-ev profiles: [%s]\n", ims_ev_profiles[0] ? ims_ev_profiles : "none");
-				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d ind=%d\n",
-				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg, ims_ev_ind_sent);
+				tell("mpss: ims-ev profraw: p2=%s p5=%s p6=%s\n",
+				    ims_ev_prof_raw[0][0] ? ims_ev_prof_raw[0] : "-",
+				    ims_ev_prof_raw[1][0] ? ims_ev_prof_raw[1] : "-",
+				    ims_ev_prof_raw[2][0] ? ims_ev_prof_raw[2] : "-");
+				tell("mpss: ims-ev nd: ready=%d dl=%d rs=%d dg=%d ind=%d rx=%u na=%u lte=%d/e%x\n",
+				    ims_ev_nd_ready, ims_ev_nd_dl, ims_ev_nd_rs, ims_ev_nd_dg, ims_ev_ind_sent, ims_ev_rx_n, ims_ev_na_n,
+				    ims_ev_nas_lte_sent, (unsigned)ims_ev_nas_lte_err);
 				tell("mpss: ims-ev post: imss8f=%d st_max=%d s16=%u s17=%u rsps=[%s] f37=(%d/e%x) full=(%d/%d@%#x,i2=%d,n2e=%d/e%x,k=%d,dr=e%x/e%x) s20s=[%s]\n",
 				    ims_ev_post_imss, ims_ev_imsa_st_max, ims_ev_imsa_s16, ims_ev_imsa_s17,
 				    ims_ev_imsa_rsp_log[0] ? ims_ev_imsa_rsp_log : "none", ims_ev_ipa_37_sent, (unsigned)ims_ev_ipa_37_err,

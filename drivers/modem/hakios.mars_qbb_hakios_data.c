@@ -37,9 +37,18 @@ mars_qbb_hakios_transmit(void *context, uint32_t mux, const uint8_t *ip,
 	return 0;
 }
 
+#ifdef KERNEL
+extern void hakios_mpss_ims_packet(const uint8_t *p, size_t length);
+extern void hakios_mpss_ims_after_poll(void);
+#endif
+
 static void
 mars_qbb_hakios_receive(uint8_t mux, const uint8_t *ip, size_t length)
 {
+#ifdef KERNEL
+	if (mux == 2 && ip != NULL && length != 0)
+		hakios_mpss_ims_packet(ip, length);
+#endif
 	if (mars_qbb_hakios_pending.deliver == NULL ||
 	    length > UINT32_MAX)
 		return;
@@ -62,6 +71,9 @@ mars_qbb_hakios_poll(void *context,
 	mars_qbb_hakios_pending.deliver = NULL;
 	mars_qbb_hakios_pending.deliver_context = NULL;
 	mars_qbb_hakios_poll_active = false;
+#ifdef KERNEL
+	hakios_mpss_ims_after_poll();
+#endif
 	return received;
 }
 

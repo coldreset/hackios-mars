@@ -568,7 +568,11 @@ endpoint_program(const struct channel *ch)
 		if (!ch->to_ipa) {
 			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID (pad) */ | 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
 		} else {
-			value |= 1u << 1 | 1u << 3 | 2u << 10 /* align to 4 bytes */;
+			uint32_t tx_he = 0;
+			PE_parse_boot_argn("modem_ipa_tx_hdr_ext", &tx_he, sizeof(tx_he));
+			if (!tx_he) {
+				value |= 1u << 1 | 1u << 3 | 2u << 10 /* align to 4 bytes */;
+			}
 		}
 	}
 	ipa_wr(ENDP_INIT_HDR_EXT(ep), value);
@@ -576,7 +580,9 @@ endpoint_program(const struct channel *ch)
 		bool use_qmap_hdr = ch->qmap && !(ch == &modem_rx && rx_raw);
 		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), use_qmap_hdr ? 0xff000000u : 0u);
 		if (use_qmap_hdr) {
-			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0x01000000u);
+			uint32_t no_meta = 0;
+			PE_parse_boot_argn("modem_ipa_no_meta_init", &no_meta, sizeof(no_meta));
+			ipa_wr(ENDP_INIT_HDR_METADATA(ep), no_meta ? 0u : 0x01000000u);
 			if (ch == &modem_rx) ipa_met_init_rd = ipa_rd(ENDP_INIT_HDR_METADATA(ep));
 		} else if (ch == &modem_rx) {
 			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0u);
@@ -913,10 +919,12 @@ tables_setup(void)
 		printf("ipa: stopped after %u table commands (modem_ipa_table_limit)\n", done);
 		return false;
 	}
-	headers.hdr_table_addr = system_headers;
+	uint32_t zero_hdr = 0;
+	PE_parse_boot_argn("modem_ipa_zero_hdr", &zero_hdr, sizeof(zero_hdr));
+	headers.hdr_table_addr = zero_hdr ? zero.phys : system_headers;
 	headers.flags = 0x440 | (mem_offset + 0x688) << 12;
 	headers.reserved = 0;
-	printf("ipa: table command: header table init\n");
+	printf("ipa: table command: header table init (zero_hdr=%u)\n", zero_hdr);
 	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
 		return false;
 	}
@@ -924,9 +932,11 @@ tables_setup(void)
 		printf("ipa: stopped after %u table commands (modem_ipa_table_limit)\n", done);
 		return false;
 	}
-	printf("ipa: table command: system header table\n");
-	if (!ipa_command("system header table", IPA_CMD_HDR_INIT_SYSTEM, &system_headers, sizeof(system_headers))) {
-		return false;
+	if (!zero_hdr) {
+		printf("ipa: table command: system header table\n");
+		if (!ipa_command("system header table", IPA_CMD_HDR_INIT_SYSTEM, &system_headers, sizeof(system_headers))) {
+			return false;
+		}
 	}
 	contexts.size_addr = (uint64_t)0xd20 << 16 | (uint64_t)(mem_offset + 0xad0) << 32;
 	contexts.system_addr = zero.phys;
@@ -1542,10 +1552,12 @@ hakios_ipa_reassert_defaults(void)
 			ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), 0u);
 			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0u);
 		} else {
+			uint32_t no_meta = 0;
+			PE_parse_boot_argn("modem_ipa_no_meta_init", &no_meta, sizeof(no_meta));
 			ipa_wr(ENDP_INIT_HDR(ep), 0x2800c4u);
 			ipa_wr(ENDP_INIT_HDR_EXT(ep), 0xbu);
 			ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), 0xff000000u);
-			ipa_wr(ENDP_INIT_HDR_METADATA(ep), 0x01000000u);
+			ipa_wr(ENDP_INIT_HDR_METADATA(ep), no_meta ? 0u : 0x01000000u);
 		}
 		ipa_met_re_rd = ipa_rd(ENDP_INIT_HDR_METADATA(ep));
 	}
