@@ -1,5 +1,8 @@
 ## 2027-01-02
 
+- sensors/SLPI (`t171`–`t172`, **`QMI_SNS_CLIENT` `0x0020` Protobuf SUID requests + `0x0021` `SNS_CLIENT_REPORT_IND` round-trip verified on `mars`**):
+  - Added multi-intent GLINK TX pool (`16` intents with `GLINK_DONE_REUSE` reclamation), `QMI_SNS_CLIENT_REQ (0x0020)` Protobuf encoder (`sns_client_request_msg`, `sns_suid_req`, `sns_std_sensor_config`), `SNS_CLIENT_REPORT_IND (0x0021)` / `JUMBO (0x0022)` Protobuf decoder, and pure-integer IEEE-754 float32 -> milli-unit converter (`slpi_f32_to_milli`) in `drivers/audio/hakios.adsp.c`.
+  - Verified live on `mars` (`t172`): **`qmi=4(e0) ind=4`** (all 4 Protobuf SUID lookups for `accel`, `gyro`, `mag`, `ambient_light` accepted with zero error and answered by 4 `0x0021` report indications; `suids=0` because physical sensor drivers require the host sensor registry JSON configs from `/vendor/etc/sensors/config/*.json` served by `sensors.qti` / `tftp_server` on stock Android).
 - sensors/SLPI (`t166`–`t170`, **SLPI GLINK `"IPCRTR"` + QRTR `QMI_SNS_CLIENT (400)` discovery verified live on `mars`**):
   - Added SLPI SMEM GLINK (`478/479/480`) `"IPCRTR"` bidirectional channel bring-up (with single-send `open_sent` guard, `GLINK_INTENT_REUSE`, `mars.dts` intent pools `2048x5`/`8192x3`/`17408x2`, `GLINK_INTENT_REQUEST` on `our_cid`) and QRTR v1 `HELLO` / `NEW_SERVER` discovery in `drivers/audio/hakios.adsp.c`.
   - Verified live on `mars` (`t170`, pure RAM, `slpi=1 gpu_zap_memory=0x8e71a000 adsp=1`): **`up=1 boot_ms=169 glink=1/1 rx=60/19 iid=1 h=1 peer=9 svcs=18 sns=9:12`** (discovered Qualcomm SSC `QMI_SNS_CLIENT` service `400 / 0x190` at SLPI QRTR `node 9, port 12` alongside services `66, 4100, 43, 15, 51, 24`; clean shutdown `rc=0 ans=0`).

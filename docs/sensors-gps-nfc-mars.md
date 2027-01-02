@@ -46,3 +46,4 @@ Hardware and runtime findings for Xiaomi 11 Pro (`mars`, SM8350), measured direc
 - Verified live on `mars` (`t165`): `up=1 mem=0x89a00000 span=0x2f00000 segs=24 bytes=7978289 smp2p=1(st=0) glink=1(sz=32) boot_ms=169`, clean shutdown `rc=0 ans=0`, alongside active ADSP and GPU.
 - Next step: open SLPI GLINK `"IPCRTR"` channel and query Qualcomm SSC (`QMI_SNS_CLIENT`) for live accel/gyro/compass/ALS samples.
 - Verified live GLINK `"IPCRTR"` + QRTR discovery on `mars` (`t170`): `glink=1/1 rx=60/19 peer=9 svcs=18 sns=9:12` — Qualcomm SSC `QMI_SNS_CLIENT` (`service 400 / 0x190`) is live at SLPI QRTR `node 9, port 12` (alongside services `66, 4100, 43, 15, 51, 24`).
+- Verified live `QMI_SNS_CLIENT (0x0020 / 0x0021)` Protobuf round-trip on `mars` (`t172`): `qmi=4(e0) ind=4` (`suids=0` pending host sensor registry service for `/vendor/etc/sensors/config/*.json`).

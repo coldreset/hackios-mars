@@ -3264,7 +3264,7 @@ steps_over(uint32_t done)
 
 static bool slpi_enabled, slpi_started, slpi_rails_held;
 static uint32_t slpi_memory = SLPI_MEMORY_DEFAULT;
-static char slpi_status_str[192] = "off";
+static char slpi_status_str[256] = "off";
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_STRING(_kern_hakios, OID_AUTO, slpi_status, CTLFLAG_RD, slpi_status_str, sizeof(slpi_status_str),
@@ -3376,17 +3376,61 @@ slpi_u16le(const uint8_t *b)
 }
 
 
-/* ---- SLPI GLINK ("IPCRTR") + QRTR service discovery ----------------------------------------------- */
+/* ---- SLPI GLINK ("IPCRTR") + QRTR + QMI_SNS_CLIENT (service 400) live sensor reader ----------------- */
+
+#define SLPI_QRTR_CLIENT_PORT   0x4001u
+#define QMI_SNS_CLIENT_REQ      0x0020u
+#define QMI_SNS_CLIENT_IND      0x0021u
+#define QMI_SNS_CLIENT_JUMBO    0x0022u
+#define SNS_SUID_REQ_MSGID      512u
+#define SNS_STD_CONFIG_MSGID    513u
+#define SNS_SUID_EVENT_MSGID    768u
+#define SNS_STD_EVENT_MSGID     1025u
+#define SNS_SUID_LOOKUP_VAL     0xababababababababull
+
+enum { SLPI_SNS_ACCEL = 0, SLPI_SNS_GYRO = 1, SLPI_SNS_MAG = 2, SLPI_SNS_ALS = 3, SLPI_SNS_COUNT = 4 };
+static const char *const slpi_sns_names[SLPI_SNS_COUNT] = { "accel", "gyro", "mag", "ambient_light" };
+
+struct slpi_sensor_slot {
+	uint64_t suid_lo, suid_hi;
+	bool have_suid, configured;
+	uint32_t samples;
+	int32_t v[3];           /* milli-units (m/s^2, rad/s, uT, lux) * 1000 */
+	uint32_t nvals;
+};
 
 struct slpi_glink_state {
 	uint32_t desc, ours, ours_sz, theirs, theirs_sz;
-	uint32_t features, their_cid, our_cid, their_iid, our_iid_next;
+	uint32_t features, their_cid, our_cid, our_iid_next;
+	uint32_t their_iids[16], their_isz[16];
+	bool their_busy[16];
 	bool agreed, open_sent, opened_theirs, opened_ours, intents_posted, req_sent, hello_sent, hello_replied;
-	uint32_t rx_cmd, rx_data;
+	bool suids_requested;
+	uint16_t qmi_txn;
+	uint32_t rx_cmd, rx_data, qmi_resp_cnt, qmi_resp_err, qmi_ind_cnt;
 	uint32_t qrtr_peer, qrtr_svcs, sns_node, sns_port, sns_inst;
 	uint32_t svc_list[16];
 	uint32_t svc_count;
+	struct slpi_sensor_slot sns[SLPI_SNS_COUNT];
 };
+
+/* Pure-integer IEEE-754 binary32 -> signed milli-units (val * 1000), zero FP/NEON register use. */
+static int32_t
+slpi_f32_to_milli(uint32_t bits)
+{
+	int neg = (int)(bits >> 31);
+	int exp = (int)((bits >> 23) & 0xffu) - 127;
+	uint64_t frac = (bits & 0x7fffffu) | 0x800000u;
+
+	if (((bits >> 23) & 0xffu) == 0 || exp < -20 || exp > 18) {
+		return 0;
+	}
+	uint64_t scaled = frac * 1000ull;
+	int shift = 23 - exp;
+	uint64_t mag = shift >= 0 ? (scaled >> shift) : (scaled << (-shift));
+	if (mag > 0x7fffffffu) mag = 0x7fffffffu;
+	return neg ? -(int32_t)mag : (int32_t)mag;
+}
 
 static uint32_t
 slpi_glink_waiting(const struct slpi_glink_state *g)
@@ -3445,28 +3489,278 @@ slpi_glink_post_intent(struct slpi_glink_state *g, uint32_t sz)
 	slpi_glink_say(g, GLINK_INTENT, g->our_cid, 1, words, sizeof(words));
 }
 
+static uint32_t
+slpi_glink_take_intent(struct slpi_glink_state *g, uint32_t min_sz)
+{
+	for (unsigned i = 0; i < 16; i++) {
+		if (g->their_iids[i] != 0 && !g->their_busy[i] && g->their_isz[i] >= min_sz) {
+			g->their_busy[i] = true;
+			return g->their_iids[i];
+		}
+	}
+	return 0;
+}
+
+static bool
+slpi_qrtr_tx(struct slpi_glink_state *g, uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port,
+    const void *payload, uint32_t len)
+{
+	uint32_t padded = (len + 3u) & ~3u;
+	uint32_t total = 8u + (uint32_t)sizeof(struct qrtr_header) + padded;
+	uint32_t iid;
+	uint8_t frame[8 + sizeof(struct qrtr_header) + 256];
+
+	if (!g->opened_ours || !g->opened_theirs || padded > 256) return false;
+	iid = slpi_glink_take_intent(g, total - 8u);
+	if (iid == 0) {
+		slpi_glink_say(g, GLINK_INTENT_REQUEST, g->our_cid, total - 8u, NULL, 0);
+		return false;
+	}
+	bzero(frame, total);
+	uint32_t chunk = (uint32_t)sizeof(struct qrtr_header) + padded;
+	memcpy(frame, &chunk, 4);
+	struct qrtr_header h = {
+		.version = 1, .type = type, .from_node = QRTR_US, .from_port = from_port,
+		.confirm = 0, .size = len, .to_node = to_node, .to_port = to_port
+	};
+	memcpy(frame + 8, &h, sizeof(h));
+	if (len > 0) memcpy(frame + 8 + sizeof(h), payload, len);
+	slpi_glink_say(g, GLINK_DATA, g->our_cid, iid, frame, total);
+	return true;
+}
+
 static void
 slpi_glink_send_hello(struct slpi_glink_state *g, uint32_t to_node)
 {
-	struct {
-		uint32_t chunk, left;
-		struct qrtr_header h;
-		struct qrtr_control c;
-	} pkt;
-	if (!g->opened_ours || !g->opened_theirs || g->their_iid == 0) return;
-	bzero(&pkt, sizeof(pkt));
-	pkt.chunk = sizeof(pkt.h) + sizeof(pkt.c);
-	pkt.left = 0;
-	pkt.h.version = 1;
-	pkt.h.type = QRTR_HELLO;
-	pkt.h.from_node = QRTR_US;
-	pkt.h.from_port = QRTR_CONTROL;
-	pkt.h.size = sizeof(pkt.c);
-	pkt.h.to_node = to_node;
-	pkt.h.to_port = QRTR_CONTROL;
-	pkt.c.command = QRTR_HELLO;
-	slpi_glink_say(g, GLINK_DATA, g->our_cid, g->their_iid, &pkt, sizeof(pkt));
-	g->hello_sent = true;
+	struct qrtr_control c = { .command = QRTR_HELLO };
+	if (slpi_qrtr_tx(g, QRTR_HELLO, QRTR_CONTROL, to_node, QRTR_CONTROL, &c, sizeof(c))) {
+		g->hello_sent = true;
+	}
+}
+
+/* Build and send QMI_SNS_CLIENT_REQ (0x0020) wrapping a Protobuf sns_client_request_msg. */
+static bool
+slpi_sns_send_req(struct slpi_glink_state *g, uint64_t suid_lo, uint64_t suid_hi, uint32_t msg_id,
+    const uint8_t *inner_pb, uint32_t inner_len)
+{
+	uint8_t pb[160], qmi[200];
+	uint32_t p = 0, std_len, qlen;
+	uint16_t txn;
+
+	if (g->sns_node == 0 || g->sns_port == 0 || inner_len > 96) return false;
+	/* Field 1: suid (18 bytes: 0x09 + lo8 + 0x11 + hi8) */
+	pb[p++] = 0x0a; pb[p++] = 18;
+	pb[p++] = 0x09; memcpy(pb + p, &suid_lo, 8); p += 8;
+	pb[p++] = 0x11; memcpy(pb + p, &suid_hi, 8); p += 8;
+	/* Field 2: msg_id (fixed32) */
+	pb[p++] = 0x15; memcpy(pb + p, &msg_id, 4); p += 4;
+	/* Field 3: susp_config (proc_type=0 APSS, delivery=0 WAKEUP) */
+	pb[p++] = 0x1a; pb[p++] = 4;
+	pb[p++] = 0x08; pb[p++] = 0x00;
+	pb[p++] = 0x10; pb[p++] = 0x00;
+	/* Field 4: request (sns_std_request { payload = inner_pb }) */
+	std_len = 2u + inner_len;
+	pb[p++] = 0x22; pb[p++] = (uint8_t)std_len;
+	pb[p++] = 0x12; pb[p++] = (uint8_t)inner_len;
+	if (inner_len > 0) { memcpy(pb + p, inner_pb, inner_len); p += inner_len; }
+
+	/* QMI header (7B) + TLV 0x01 (type 1B + tlv_len 2B + payload_len 2B + pb[p]) */
+	uint16_t tlv_val_len = (uint16_t)(2u + p);
+	uint16_t tlv_total = (uint16_t)(3u + tlv_val_len);
+	txn = ++g->qmi_txn;
+	qmi[0] = 0x00;
+	qmi[1] = (uint8_t)txn; qmi[2] = (uint8_t)(txn >> 8);
+	qmi[3] = (uint8_t)QMI_SNS_CLIENT_REQ; qmi[4] = (uint8_t)(QMI_SNS_CLIENT_REQ >> 8);
+	qmi[5] = (uint8_t)tlv_total; qmi[6] = (uint8_t)(tlv_total >> 8);
+	qmi[7] = 0x01;
+	qmi[8] = (uint8_t)tlv_val_len; qmi[9] = (uint8_t)(tlv_val_len >> 8);
+	qmi[10] = (uint8_t)p; qmi[11] = (uint8_t)(p >> 8);
+	memcpy(qmi + 12, pb, p);
+	qlen = 12u + p;
+	return slpi_qrtr_tx(g, QRTR_DATA, SLPI_QRTR_CLIENT_PORT, g->sns_node, g->sns_port, qmi, qlen);
+}
+
+static bool
+slpi_sns_lookup(struct slpi_glink_state *g, const char *dtype)
+{
+	uint8_t inner[48];
+	uint32_t dlen = (uint32_t)strlen(dtype), n = 0;
+	if (dlen > 32) return false;
+	inner[n++] = 0x0a; inner[n++] = (uint8_t)dlen;
+	memcpy(inner + n, dtype, dlen); n += dlen;
+	inner[n++] = 0x10; inner[n++] = 0x00;   /* register_updates = false */
+	inner[n++] = 0x18; inner[n++] = 0x01;   /* default_only = true */
+	return slpi_sns_send_req(g, SNS_SUID_LOOKUP_VAL, SNS_SUID_LOOKUP_VAL, SNS_SUID_REQ_MSGID, inner, n);
+}
+
+static bool
+slpi_sns_start_stream(struct slpi_glink_state *g, uint64_t lo, uint64_t hi)
+{
+	/* sns_std_sensor_config { sample_rate = 10.0f (0x41200000) } */
+	static const uint8_t cfg[5] = { 0x0d, 0x00, 0x00, 0x20, 0x41 };
+	return slpi_sns_send_req(g, lo, hi, SNS_STD_CONFIG_MSGID, cfg, sizeof(cfg));
+}
+
+static uint64_t
+pb_varint(const uint8_t *b, uint32_t len, uint32_t *pos)
+{
+	uint64_t v = 0;
+	unsigned shift = 0;
+	while (*pos < len && shift < 64) {
+		uint8_t c = b[(*pos)++];
+		v |= (uint64_t)(c & 0x7fu) << shift;
+		if (!(c & 0x80u)) break;
+		shift += 7;
+	}
+	return v;
+}
+
+static bool
+pb_skip(const uint8_t *b, uint32_t len, uint32_t *pos, uint32_t wt)
+{
+	if (wt == 0) { (void)pb_varint(b, len, pos); return *pos <= len; }
+	if (wt == 1) { if (*pos + 8 > len) return false; *pos += 8; return true; }
+	if (wt == 2) { uint64_t n = pb_varint(b, len, pos); if (n > len - *pos) return false; *pos += (uint32_t)n; return true; }
+	if (wt == 5) { if (*pos + 4 > len) return false; *pos += 4; return true; }
+	return false;
+}
+
+static void
+pb_parse_suid(const uint8_t *b, uint32_t len, uint64_t *lo, uint64_t *hi)
+{
+	uint32_t pos = 0;
+	while (pos < len) {
+		uint64_t tag = pb_varint(b, len, &pos);
+		uint32_t fn = (uint32_t)(tag >> 3), wt = (uint32_t)(tag & 7u);
+		if (fn == 1 && wt == 1 && pos + 8 <= len) { memcpy(lo, b + pos, 8); pos += 8; }
+		else if (fn == 2 && wt == 1 && pos + 8 <= len) { memcpy(hi, b + pos, 8); pos += 8; }
+		else if (!pb_skip(b, len, &pos, wt)) break;
+	}
+}
+
+static void
+slpi_sns_handle_event_pb(struct slpi_glink_state *g, const uint8_t *pb, uint32_t len)
+{
+	uint64_t src_lo = 0, src_hi = 0;
+	uint32_t pos = 0;
+	while (pos < len) {
+		uint64_t tag = pb_varint(pb, len, &pos);
+		uint32_t fn = (uint32_t)(tag >> 3), wt = (uint32_t)(tag & 7u);
+		if (fn == 1 && wt == 2) {
+			uint32_t sl = (uint32_t)pb_varint(pb, len, &pos);
+			if (sl > len - pos) break;
+			pb_parse_suid(pb + pos, sl, &src_lo, &src_hi);
+			pos += sl;
+		} else if (fn == 2 && wt == 2) {
+			uint32_t el = (uint32_t)pb_varint(pb, len, &pos);
+			if (el > len - pos) break;
+			const uint8_t *eb = pb + pos;
+			uint32_t ep = 0, mid = 0, plen = 0;
+			const uint8_t *pl = NULL;
+			while (ep < el) {
+				uint64_t et = pb_varint(eb, el, &ep);
+				uint32_t efn = (uint32_t)(et >> 3), ewt = (uint32_t)(et & 7u);
+				if (efn == 1 && ewt == 5 && ep + 4 <= el) { memcpy(&mid, eb + ep, 4); ep += 4; }
+				else if (efn == 3 && ewt == 2) {
+					plen = (uint32_t)pb_varint(eb, el, &ep);
+					if (plen > el - ep) break;
+					pl = eb + ep; ep += plen;
+				} else if (!pb_skip(eb, el, &ep, ewt)) break;
+			}
+			if (mid == SNS_SUID_EVENT_MSGID && pl != NULL) {
+				char dt[32]; bzero(dt, sizeof(dt));
+				uint64_t slo = 0, shi = 0;
+				uint32_t sp = 0;
+				while (sp < plen) {
+					uint64_t st = pb_varint(pl, plen, &sp);
+					uint32_t sfn = (uint32_t)(st >> 3), swt = (uint32_t)(st & 7u);
+					if (sfn == 1 && swt == 2) {
+						uint32_t dl = (uint32_t)pb_varint(pl, plen, &sp);
+						if (dl > plen - sp) break;
+						uint32_t cp = dl < sizeof(dt) - 1 ? dl : sizeof(dt) - 1;
+						memcpy(dt, pl + sp, cp); sp += dl;
+					} else if (sfn == 2 && swt == 2 && slo == 0 && shi == 0) {
+						uint32_t sl2 = (uint32_t)pb_varint(pl, plen, &sp);
+						if (sl2 > plen - sp) break;
+						pb_parse_suid(pl + sp, sl2, &slo, &shi); sp += sl2;
+					} else if (!pb_skip(pl, plen, &sp, swt)) break;
+				}
+				for (unsigned k = 0; k < SLPI_SNS_COUNT; k++) {
+					if (strcmp(dt, slpi_sns_names[k]) == 0 && (slo != 0 || shi != 0)) {
+						g->sns[k].suid_lo = slo; g->sns[k].suid_hi = shi; g->sns[k].have_suid = true;
+						if (!g->sns[k].configured) {
+							g->sns[k].configured = slpi_sns_start_stream(g, slo, shi);
+						}
+					}
+				}
+			} else if (mid == SNS_STD_EVENT_MSGID && pl != NULL) {
+				for (unsigned k = 0; k < SLPI_SNS_COUNT; k++) {
+					if (g->sns[k].have_suid && g->sns[k].suid_lo == src_lo && g->sns[k].suid_hi == src_hi) {
+						uint32_t dp = 0, nv = 0;
+						while (dp < plen && nv < 3) {
+							uint64_t dt2 = pb_varint(pl, plen, &dp);
+							uint32_t dfn = (uint32_t)(dt2 >> 3), dwt = (uint32_t)(dt2 & 7u);
+							if (dfn == 1 && dwt == 5 && dp + 4 <= plen) {
+								uint32_t fb; memcpy(&fb, pl + dp, 4); dp += 4;
+								g->sns[k].v[nv++] = slpi_f32_to_milli(fb);
+							} else if (dfn == 1 && dwt == 2) {
+								uint32_t bl = (uint32_t)pb_varint(pl, plen, &dp);
+								if (bl > plen - dp) break;
+								for (uint32_t off = 0; off + 4 <= bl && nv < 3; off += 4) {
+									uint32_t fb; memcpy(&fb, pl + dp + off, 4);
+									g->sns[k].v[nv++] = slpi_f32_to_milli(fb);
+								}
+								dp += bl;
+							} else if (!pb_skip(pl, plen, &dp, dwt)) break;
+						}
+						if (nv > 0) {
+							g->sns[k].nvals = nv;
+							g->sns[k].samples++;
+						}
+					}
+				}
+			}
+			pos += el;
+		} else if (!pb_skip(pb, len, &pos, wt)) break;
+	}
+}
+
+static void
+slpi_sns_handle_qmi(struct slpi_glink_state *g, const uint8_t *q, uint32_t len)
+{
+	if (len < 7) return;
+	uint8_t flags = q[0];
+	uint16_t mid = (uint16_t)(q[3] | ((uint16_t)q[4] << 8));
+	uint32_t pos = 7;
+
+	if (flags == 0x02 && mid == QMI_SNS_CLIENT_REQ) {
+		g->qmi_resp_cnt++;
+		while (pos + 3 <= len) {
+			uint8_t t = q[pos];
+			uint16_t l = (uint16_t)(q[pos + 1] | ((uint16_t)q[pos + 2] << 8));
+			if (pos + 3 + l > len) break;
+			if (t == 0x02 && l >= 4) {
+				uint16_t res = (uint16_t)(q[pos + 3] | ((uint16_t)q[pos + 4] << 8));
+				uint16_t err = (uint16_t)(q[pos + 5] | ((uint16_t)q[pos + 6] << 8));
+				if (res != 0) g->qmi_resp_err = err;
+			}
+			pos += 3u + l;
+		}
+	} else if (flags == 0x04 && (mid == QMI_SNS_CLIENT_IND || mid == QMI_SNS_CLIENT_JUMBO)) {
+		g->qmi_ind_cnt++;
+		while (pos + 3 <= len) {
+			uint8_t t = q[pos];
+			uint16_t l = (uint16_t)(q[pos + 1] | ((uint16_t)q[pos + 2] << 8));
+			if (pos + 3 + l > len) break;
+			if (t == 0x02 && l >= 2) {
+				uint16_t plen = (uint16_t)(q[pos + 3] | ((uint16_t)q[pos + 4] << 8));
+				if (2u + plen <= l) {
+					slpi_sns_handle_event_pb(g, q + pos + 5, plen);
+				}
+			}
+			pos += 3u + l;
+		}
+	}
 }
 
 static void
@@ -3479,7 +3773,7 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 	g->our_cid = 1;
 	slpi_glink_say(g, GLINK_VERSION, GLINK_VERSION_1, g->features, NULL, 0);
 
-	for (unsigned tick = 0; tick < 240; tick++) {
+	for (unsigned tick = 0; tick < 200; tick++) {
 		delay_for_interval(50, NSEC_PER_MSEC);
 		for (unsigned iter = 0; iter < 64; iter++) {
 			struct glink_message m;
@@ -3499,10 +3793,6 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 			wide = (wide + 7ull) & ~7ull;
 			if (wide > g->theirs_sz - 8 || wait < (uint32_t)wide) break;
 			g->rx_cmd++;
-			if (g->rx_cmd <= 16) {
-				tell("slpi: glink rx #%u: cmd=%u(%s) p1=%u p2=%#x wide=%llu\n",
-				    g->rx_cmd, m.command, glink_name(m.command), m.param1, m.param2, wide);
-			}
 
 			if (m.command == GLINK_VERSION) {
 				g->features &= m.param2;
@@ -3541,15 +3831,33 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 				}
 			} else if (m.command == GLINK_INTENT) {
 				uint32_t cnt = m.param2;
-				for (uint32_t k = 0; k < cnt && k < 8; k++) {
+				for (uint32_t k = 0; k < cnt && k < 16; k++) {
 					uint32_t iw[2];
 					slpi_glink_peek(g, iw, 8 + k * 8, 8);
-					if (m.param1 == g->their_cid && g->their_iid == 0 && iw[0] >= 64) {
-						g->their_iid = iw[1];
+					if (m.param1 == g->their_cid && iw[0] >= 64) {
+						for (unsigned sidx = 0; sidx < 16; sidx++) {
+							if (g->their_iids[sidx] == 0) {
+								g->their_iids[sidx] = iw[1];
+								g->their_isz[sidx] = iw[0];
+								g->their_busy[sidx] = false;
+								break;
+							}
+						}
 					}
 				}
 				slpi_glink_advance(g, (uint32_t)wide);
 				if (!g->hello_sent) slpi_glink_send_hello(g, 0xffffffffu);
+			} else if (m.command == GLINK_DONE || m.command == GLINK_DONE_REUSE) {
+				slpi_glink_advance(g, (uint32_t)wide);
+				if (m.param1 == g->their_cid) {
+					for (unsigned sidx = 0; sidx < 16; sidx++) {
+						if (g->their_iids[sidx] == m.param2) {
+							g->their_busy[sidx] = false;
+							if (m.command == GLINK_DONE) g->their_iids[sidx] = 0;
+							break;
+						}
+					}
+				}
 			} else if (m.command == GLINK_INTENT_REQUEST) {
 				slpi_glink_advance(g, (uint32_t)wide);
 				if (m.param1 == g->their_cid) {
@@ -3559,10 +3867,6 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 			} else if (m.command == GLINK_DATA || m.command == GLINK_DATA_MORE) {
 				uint32_t dlen = w2[0];
 				g->rx_data++;
-				if (g->rx_data <= 12) {
-					tell("slpi: glink data #%u: cid=%u iid=%u dlen=%u left=%u\n",
-					    g->rx_data, m.param1, m.param2, dlen, w2[1]);
-				}
 				if (m.param1 == g->their_cid && dlen >= sizeof(struct qrtr_header) && dlen <= 4096) {
 					slpi_glink_peek(g, buf, 16, dlen);
 					const struct qrtr_header *qh = (const struct qrtr_header *)buf;
@@ -3577,14 +3881,14 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 						const struct qrtr_control *qc = (const struct qrtr_control *)(buf + sizeof(*qh));
 						uint32_t svc = qc->words[0], inst = qc->words[1], nd = qc->words[2], pt = qc->words[3];
 						g->qrtr_svcs++;
-						if (g->svc_count < 16) {
-							g->svc_list[g->svc_count++] = svc;
+						if (g->svc_count < 16) g->svc_list[g->svc_count++] = svc;
+						if (svc == 400u) {
+							g->sns_node = nd; g->sns_port = pt; g->sns_inst = inst;
 						}
-						if (svc == 400u || svc == 0x190u) {
-							g->sns_node = nd;
-							g->sns_port = pt;
-							g->sns_inst = inst;
-						}
+					} else if (qh->version == 1 && qh->type == QRTR_DATA &&
+					    qh->to_port == SLPI_QRTR_CLIENT_PORT &&
+					    dlen >= sizeof(struct qrtr_header) + qh->size) {
+						slpi_sns_handle_qmi(g, buf + sizeof(*qh), qh->size);
 					}
 				}
 				slpi_glink_advance(g, (uint32_t)wide);
@@ -3600,11 +3904,27 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 				for (unsigned k = 0; k < 5; k++) slpi_glink_post_intent(g, 2048);
 				for (unsigned k = 0; k < 3; k++) slpi_glink_post_intent(g, 8192);
 				for (unsigned k = 0; k < 2; k++) slpi_glink_post_intent(g, 17408);
-				if (g->their_iid == 0 && !g->req_sent) {
+				if (!g->req_sent) {
 					g->req_sent = true;
-					slpi_glink_say(g, GLINK_INTENT_REQUEST, g->our_cid, 64, NULL, 0);
+					slpi_glink_say(g, GLINK_INTENT_REQUEST, g->our_cid, 256, NULL, 0);
 				}
 				if (!g->hello_sent) slpi_glink_send_hello(g, 0xffffffffu);
+			}
+		}
+		if (g->sns_node != 0 && g->sns_port != 0 && g->hello_replied) {
+			if (!g->suids_requested) {
+				bool all_ok = true;
+				for (unsigned k = 0; k < SLPI_SNS_COUNT; k++) {
+					if (!g->sns[k].have_suid && !slpi_sns_lookup(g, slpi_sns_names[k])) {
+						all_ok = false;
+					}
+				}
+				if (all_ok) g->suids_requested = true;
+			}
+			for (unsigned k = 0; k < SLPI_SNS_COUNT; k++) {
+				if (g->sns[k].have_suid && !g->sns[k].configured) {
+					g->sns[k].configured = slpi_sns_start_stream(g, g->sns[k].suid_lo, g->sns[k].suid_hi);
+				}
 			}
 		}
 	}
@@ -3809,11 +4129,15 @@ slpi_boot_thread(void *param, wait_result_t wr)
 			slpi_glink_run_probe(&sg);
 		}
 	}
+	unsigned suids_ok = (sg.sns[0].have_suid ? 1u : 0u) + (sg.sns[1].have_suid ? 1u : 0u) +
+	    (sg.sns[2].have_suid ? 1u : 0u) + (sg.sns[3].have_suid ? 1u : 0u);
 	snprintf(slpi_status_str, sizeof(slpi_status_str),
-	    "up=1 boot_ms=%llu glink=%d/%d rx=%u/%u iid=%u h=%d peer=%u svcs=%u sns=%u:%u",
-	    boot_ms, sg.agreed ? 1 : 0, (sg.opened_ours && sg.opened_theirs) ? 1 : 0,
-	    sg.rx_cmd, sg.rx_data, sg.their_iid, sg.hello_sent ? 1 : 0,
-	    sg.qrtr_peer, sg.qrtr_svcs, sg.sns_node, sg.sns_port);
+	    "up=1 peer=%u sns=%u:%u qmi=%u(e%u) ind=%u suids=%u acc=%u(%d,%d,%d) gyr=%u(%d,%d,%d) mag=%u(%d,%d,%d) als=%u(%d)",
+	    sg.qrtr_peer, sg.sns_node, sg.sns_port, sg.qmi_resp_cnt, sg.qmi_resp_err, sg.qmi_ind_cnt, suids_ok,
+	    sg.sns[0].samples, sg.sns[0].v[0], sg.sns[0].v[1], sg.sns[0].v[2],
+	    sg.sns[1].samples, sg.sns[1].v[0], sg.sns[1].v[1], sg.sns[1].v[2],
+	    sg.sns[2].samples, sg.sns[2].v[0], sg.sns[2].v[1], sg.sns[2].v[2],
+	    sg.sns[3].samples, sg.sns[3].v[0]);
 	tell("slpi: summary: %s\n", slpi_status_str);
 	if (sg.svc_count > 0) {
 		char listbuf[160];
