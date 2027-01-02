@@ -3748,6 +3748,14 @@ slpi_sns_handle_qmi(struct slpi_glink_state *g, const uint8_t *q, uint32_t len)
 		}
 	} else if (flags == 0x04 && (mid == QMI_SNS_CLIENT_IND || mid == QMI_SNS_CLIENT_JUMBO)) {
 		g->qmi_ind_cnt++;
+		if (g->qmi_ind_cnt <= 4) {
+			char hx[320]; size_t ho = 0;
+			uint32_t show = len < 96 ? len : 96;
+			for (uint32_t i = 0; i < show && ho + 4 < sizeof(hx); i++) {
+				ho += (size_t)snprintf(hx + ho, sizeof(hx) - ho, "%02x ", q[i]);
+			}
+			tell("slpi: ind#%u (mid=%#x len=%u): %s\n", g->qmi_ind_cnt, mid, len, hx);
+		}
 		while (pos + 3 <= len) {
 			uint8_t t = q[pos];
 			uint16_t l = (uint16_t)(q[pos + 1] | ((uint16_t)q[pos + 2] << 8));
@@ -3885,6 +3893,11 @@ slpi_glink_run_probe(struct slpi_glink_state *g)
 						if (svc == 400u) {
 							g->sns_node = nd; g->sns_port = pt; g->sns_inst = inst;
 						}
+					} else if (qh->version == 1 && qh->type == QRTR_NEW_LOOKUP &&
+					    dlen >= sizeof(struct qrtr_header) + sizeof(struct qrtr_control)) {
+						const struct qrtr_control *qc = (const struct qrtr_control *)(buf + sizeof(*qh));
+						tell("slpi: qrtr lookup: svc=%u(%#x) inst=%u(%#x) from=%u:%u\n",
+						    qc->words[0], qc->words[0], qc->words[1], qc->words[1], qh->from_node, qh->from_port);
 					} else if (qh->version == 1 && qh->type == QRTR_DATA &&
 					    qh->to_port == SLPI_QRTR_CLIENT_PORT &&
 					    dlen >= sizeof(struct qrtr_header) + qh->size) {
