@@ -1,5 +1,8 @@
 ## 2027-01-02
 
+- gps/gnss (`t182`–`t183`, **end-to-end `QMI_LOC (0x10) <-> QMI_PDS (0x06) <-> stock locationd` verified live with Apple Maps on `mars`**):
+  - Extracted stock signed iOS `16.5 (20F66)` `/usr/libexec/locationd` (filtered out of the compact RAM system image by `BIG_PROGRAM = 10 MiB` in `select-system.py`), compiled `libhakios.locationd.dylib` (bypassing `-[CLMescalSigner initInSilo:]` FairPlay deadlock with zero hardcoded offsets), and packed clean `root-t182-gps.apfs` (`75 MiB`).
+  - Verified live on `mars` (`t182` idle handshake: `64` QMUX clients, `pds=52/0`, `ev=0xfffd5`, `0/0` dropped; `t183` interactive Apple Maps open: **`pds=109/32`**, **`32` consecutive 1 Hz `PDS_EVENT_REPORT_IND (0x0001)` fixes (`valid=0x440e74`) delivered into `locationd`**, live satellite `$GPGSV,1,1,01,06,,,20,1*61`, `pos=107`, `nmea=105`, `0/0` dropped frames, clean return to Android).
 - gps/gnss (`t180`–`t181`, **kernel `QMI_PDS (0x06) <-> QMI_LOC (0x10)` QMUX bridge verified with zero cellular regression on `mars`**):
   - Added private `QMI_PDS` (`0x06`, advertised as `v2.1` in `CTL_GET_VERSION_INFO`) routing and per-client state (`0x0000` Reset, `0x0001` SetEventReport, `0x0020/0x0021` Get/SetGpsServiceState, `0x002a` SetDefaultTrackingSession, `0x0031` SetAutoTrackingState, `0x0049` ForceOff) in `drivers/modem/hakios.mars_qbb_upstream_qmux.h` and `drivers/modem/hakios.mars_qbb_reference.cpp`.
   - Added pure-integer / zero-FP-register 105-byte `PDS_EVENT_REPORT_IND (0x0001)` (`TLV 0x12 + TLV 0x13`) encoder (`hakios_bb_pds_publish`) wired directly from `QMI_LOC_IND_POSITION (0x0024)` in `drivers/modem/hakios.mpss.c`, with `pds=req/pub` telemetry in `mpss: gps summary`.
