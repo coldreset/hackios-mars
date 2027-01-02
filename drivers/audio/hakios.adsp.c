@@ -94,6 +94,7 @@
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
+#include <sys/sysctl.h>
 #include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
 #include <sys/hakios.audio.h>
@@ -3248,10 +3249,353 @@ steps_over(uint32_t done)
 	lck_mtx_unlock(&dsp_lock);
 }
 
+
+/* ---- opt-in SLPI (Sensors Low Power Island) bring-up (slpi=1, default off) -------------------------- */
+
+#define PAS_SLPI                12u             /* mars.dts: qcom,ssc@5c00000 qcom,pas-id = <0x0c> */
+#define SLPI_MEMORY_DEFAULT     0x89a00000u     /* live mars DT: pil_slpi_region@89a00000 */
+#define SLPI_MEMORY_SIZE        0x02f00000u     /* 47 MB (0x89a00000..0x8c900000, contiguous before cdsp) */
+#define SMEM_SLPI               3u              /* mars.dts: qcom,glink/dsps qcom,remote-pid = <0x03> */
+#define IPCC_SLPI               4u              /* mars.dts: mboxes = <0x1a 0x04 ...> */
+#define ITEM_SMP2P_SLPI_THEIRS  481u            /* mars.dts: qcom,smp2p-dsps qcom,smem = <0x1e1 0x1ae> */
+#define ITEM_SMP2P_SLPI_OURS    430u
+#define ITEM_SLPI_CRASH_REASON  424u            /* mars.dts: qcom,ssc@5c00000 qcom,smem-id = <0x1a8> */
+#define ITEM_GLINK_DESC_ID      478u
+
+static bool slpi_enabled, slpi_started, slpi_rails_held;
+static uint32_t slpi_memory = SLPI_MEMORY_DEFAULT;
+static char slpi_status_str[192] = "off";
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_STRING(_kern_hakios, OID_AUTO, slpi_status, CTLFLAG_RD, slpi_status_str, sizeof(slpi_status_str),
+    "SLPI (Sensors Low Power Island) PAS boot and IPC status");
+
+static uint8_t *
+slpi_read_file(const char *name, uint64_t *size)
+{
+	char path[96];
+	vfs_context_t context = vfs_context_kernel();
+	vnode_t vnode = NULLVP;
+	struct vnode_attr attributes;
+	uint8_t *data;
+	int left = 0, error;
+
+	if (rootvnode == NULLVP) {
+		return NULL;
+	}
+	snprintf(path, sizeof(path), "/fw/%s", name);
+	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+		snprintf(path, sizeof(path), "/redwood/fw/%s", name);
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			return NULL;
+		}
+	}
+	VATTR_INIT(&attributes);
+	VATTR_WANTED(&attributes, va_data_size);
+	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
+	    attributes.va_data_size > SLPI_MEMORY_SIZE) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+	if (data == NULL) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(context), &left, vfs_context_proc(context));
+	vnode_put(vnode);
+	if (error != 0 || left != 0) {
+		kfree_data(data, attributes.va_data_size);
+		return NULL;
+	}
+	*size = attributes.va_data_size;
+	return data;
+}
+
+static uint32_t
+slpi_smem_item(uint16_t item_id, uint32_t *size_out)
+{
+	struct smem_table tbl;
+	uint32_t toc_off = SMEM_SIZE - 4096u;
+
+	if (!smem_peek(toc_off, &tbl, sizeof(tbl)) || memcmp(tbl.magic, "$TOC", 4) != 0) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < tbl.count && i < 64; i++) {
+		struct smem_table_entry te;
+		struct smem_partition part;
+		uint32_t pos, end;
+
+		if (!smem_peek(toc_off + sizeof(tbl) + i * sizeof(te), &te, sizeof(te))) {
+			break;
+		}
+		if (!((te.host0 == SMEM_US && te.host1 == SMEM_SLPI) ||
+		      (te.host0 == SMEM_SLPI && te.host1 == SMEM_US))) {
+			continue;
+		}
+		if (!smem_peek(te.offset, &part, sizeof(part)) || memcmp(part.magic, "$PRT", 4) != 0) {
+			continue;
+		}
+		pos = te.offset + sizeof(part);
+		end = te.offset + part.free_uncached;
+		if (end > te.offset + te.size) {
+			end = te.offset + te.size;
+		}
+		while (pos + sizeof(struct smem_entry) <= end) {
+			struct smem_entry ent;
+			uint32_t data_off, data_sz;
+
+			if (!smem_peek(pos, &ent, sizeof(ent)) || ent.canary != SMEM_CANARY) {
+				break;
+			}
+			data_off = pos + sizeof(ent) + ent.padding_header;
+			data_sz = ent.size > ent.padding_data ? ent.size - ent.padding_data : 0;
+			if (ent.item == item_id) {
+				if (size_out != NULL) {
+					*size_out = data_sz;
+				}
+				return data_off;
+			}
+			pos += sizeof(ent) + ent.padding_header + ent.size;
+		}
+	}
+	return 0;
+}
+
+static uint32_t
+slpi_u32le(const uint8_t *b)
+{
+	return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static uint16_t
+slpi_u16le(const uint8_t *b)
+{
+	return (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+}
+
+static void
+slpi_boot_thread(void *param, wait_result_t wr)
+{
+	uint8_t *hdr = NULL;
+	uint64_t hdr_size = 0, answer = 0, started = 0, boot_ms = 0;
+	vm_offset_t page = 0;
+	uint32_t phoff, phent, phnum, low = ~0u, high = 0, span = 0;
+	int init_rc = -1, mem_rc = -1, auth_rc = -1;
+	uint64_t init_ans = ~0ull, mem_ans = ~0ull, auth_ans = ~0ull;
+	uint32_t smp2p_off = 0, smp2p_st = 0, glink_off = 0, glink_sz = 0;
+	uint32_t segs_loaded = 0;
+	uint64_t bytes_written = 0;
+	(void)param; (void)wr;
+
+	snprintf(slpi_status_str, sizeof(slpi_status_str), "waiting_root");
+	for (unsigned w = 0; w < 300 && rootvnode == NULLVP; w++) {
+		delay_for_interval(100, NSEC_PER_MSEC);
+	}
+	if (rootvnode == NULLVP) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "err=no_root");
+		tell("slpi: rootvnode never appeared\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	/* If ADSP is also booting, let it finish its PAS SMC sequence first. */
+	delay_for_interval(3000, NSEC_PER_MSEC);
+
+	hdr = slpi_read_file("slpi.mdt", &hdr_size);
+	if (hdr == NULL || hdr_size < 52 || memcmp(hdr, "\x7f""ELF", 4) != 0 || hdr[4] != 1) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "err=no_mdt(sz=%llu)", hdr_size);
+		tell("slpi: /fw/slpi.mdt missing or invalid (sz=%llu)\n", hdr_size);
+		if (hdr != NULL) kfree_data(hdr, hdr_size);
+		thread_terminate(current_thread());
+		return;
+	}
+	phoff = slpi_u32le(hdr + 28);
+	phent = slpi_u16le(hdr + 42);
+	phnum = slpi_u16le(hdr + 44);
+	if (phent < 32 || phnum == 0 || phnum > 64 || (uint64_t)phoff + (uint64_t)phent * phnum > hdr_size) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "err=bad_elf");
+		kfree_data(hdr, hdr_size);
+		thread_terminate(current_thread());
+		return;
+	}
+	for (uint32_t i = 0; i < phnum; i++) {
+		const uint8_t *ph = hdr + phoff + i * phent;
+		uint32_t ptype = slpi_u32le(ph + 0);
+		uint32_t paddr = slpi_u32le(ph + 12);
+		uint32_t memsz = slpi_u32le(ph + 20);
+		uint32_t flags = slpi_u32le(ph + 24);
+		if (ptype != 1 || memsz == 0 || MDT_HASH(flags)) continue;
+		if (paddr < low) low = paddr;
+		if (paddr + memsz > high) high = paddr + memsz;
+	}
+	if (low >= high) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "err=no_load_segs");
+		kfree_data(hdr, hdr_size);
+		thread_terminate(current_thread());
+		return;
+	}
+	span = (uint32_t)(((uint64_t)(high - low) + 0xfffu) & ~0xfffu);
+	if (span > SLPI_MEMORY_SIZE) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "err=span_too_big(%#x)", span);
+		kfree_data(hdr, hdr_size);
+		thread_terminate(current_thread());
+		return;
+	}
+	if (hdr_size > PAGE_SIZE || kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "err=hdr_alloc(%llu)", hdr_size);
+		kfree_data(hdr, hdr_size);
+		thread_terminate(current_thread());
+		return;
+	}
+	memcpy((void *)page, hdr, hdr_size);
+	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	settle();
+
+	lck_mtx_lock(&dsp_lock);
+	init_rc = scm("SLPI PAS init_image", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_SLPI, kvtophys(page), 0, &init_ans);
+	if (init_rc == 0 && init_ans == 0) {
+		mem_rc = scm("SLPI PAS mem_setup", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_SLPI, slpi_memory, span, &mem_ans);
+	}
+	lck_mtx_unlock(&dsp_lock);
+	kmem_free(kernel_map, page, PAGE_SIZE);
+	if (init_rc != 0 || init_ans != 0 || mem_rc != 0 || mem_ans != 0) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "init=%d/%#llx mem=%d/%#llx", init_rc, init_ans, mem_rc, mem_ans);
+		tell("slpi: PAS init/mem failed: %s\n", slpi_status_str);
+		kfree_data(hdr, hdr_size);
+		thread_terminate(current_thread());
+		return;
+	}
+
+	volatile uint8_t *dst_base = (volatile uint8_t *)ml_io_map_unmappable(slpi_memory, SLPI_MEMORY_SIZE, VM_WIMG_WCOMB);
+	for (uint32_t i = 0; i < phnum; i++) {
+		const uint8_t *ph = hdr + phoff + i * phent;
+		uint32_t ptype = slpi_u32le(ph + 0);
+		uint32_t paddr = slpi_u32le(ph + 12);
+		uint32_t filesz = slpi_u32le(ph + 16);
+		uint32_t memsz = slpi_u32le(ph + 20);
+		uint32_t flags = slpi_u32le(ph + 24);
+		uint32_t rel;
+		if (ptype != 1 || memsz == 0 || MDT_HASH(flags)) continue;
+		rel = paddr - low;
+		if (filesz > 0) {
+			char segname[32];
+			uint64_t fsz = 0;
+			uint8_t *seg;
+			snprintf(segname, sizeof(segname), "slpi.b%02u", i);
+			seg = slpi_read_file(segname, &fsz);
+			if (seg == NULL || fsz < filesz) {
+				snprintf(slpi_status_str, sizeof(slpi_status_str), "err=seg_%02u", i);
+				tell("slpi: missing segment %s\n", segname);
+				if (seg != NULL) kfree_data(seg, fsz);
+				ml_io_unmap((vm_offset_t)dst_base, SLPI_MEMORY_SIZE);
+				kfree_data(hdr, hdr_size);
+				thread_terminate(current_thread());
+				return;
+			}
+			for (uint32_t j = 0; j < filesz; j++) {
+				dst_base[rel + j] = seg[j];
+			}
+			kfree_data(seg, fsz);
+			bytes_written += filesz;
+		}
+		for (uint32_t j = filesz; j < memsz; j++) {
+			dst_base[rel + j] = 0;
+		}
+		segs_loaded++;
+	}
+	settle();
+	ml_io_unmap((vm_offset_t)dst_base, SLPI_MEMORY_SIZE);
+	kfree_data(hdr, hdr_size);
+
+	lck_mtx_lock(&dsp_lock);
+	need(&ipcc);
+	put(&ipcc, "slpi smp2p", IPCC_ENABLE, IPCC_SLPI << 16 | IPCC_SMP2P);
+	put(&ipcc, "slpi glink", IPCC_ENABLE, IPCC_SLPI << 16 | IPCC_GLINK);
+	if (!rails_asked) {
+		if (rails(384)) {
+			slpi_rails_held = true;
+		}
+	}
+	(void)mailbox_send("{class: image, res: load_state, name: slpi, val: on}");
+	started = now_us();
+	auth_rc = scm("SLPI PAS auth_and_reset", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_SLPI, 0, 0, &auth_ans);
+	if (auth_rc == 0 && auth_ans == 0) {
+		slpi_started = true;
+	}
+	lck_mtx_unlock(&dsp_lock);
+
+	if (!slpi_started) {
+		snprintf(slpi_status_str, sizeof(slpi_status_str), "init=0 mem=0 auth=%d/%#llx segs=%u", auth_rc, auth_ans, segs_loaded);
+		tell("slpi: PAS auth_and_reset failed: %s\n", slpi_status_str);
+		thread_terminate(current_thread());
+		return;
+	}
+
+	/* Poll up to 5 seconds for SLPI SMP2P (item 481) and GLINK SMEM descriptor (item 478). */
+	for (unsigned t = 0; t < 50; t++) {
+		delay_for_interval(100, NSEC_PER_MSEC);
+		if (smp2p_off == 0) {
+			uint32_t sz = 0;
+			smp2p_off = slpi_smem_item(ITEM_SMP2P_SLPI_THEIRS, &sz);
+			if (smp2p_off != 0 && boot_ms == 0) {
+				boot_ms = (now_us() - started) / 1000;
+			}
+		}
+		if (smp2p_off != 0) {
+			struct smp2p w;
+			if (smem_peek(smp2p_off, &w, sizeof(w)) && w.magic == SMP2P_MAGIC) {
+				int idx = smp2p_entry(&w, "slave-kernel");
+				if (idx >= 0) {
+					smp2p_st = w.entry[idx].value;
+				}
+			}
+		}
+		if (glink_off == 0) {
+			glink_off = slpi_smem_item(ITEM_GLINK_DESC_ID, &glink_sz);
+		}
+		if (smp2p_st != 0 && glink_off != 0) {
+			break;
+		}
+	}
+	snprintf(slpi_status_str, sizeof(slpi_status_str),
+	    "up=1 mem=%#x span=%#x segs=%u bytes=%llu smp2p=%d(st=%#x) glink=%d(sz=%u) boot_ms=%llu",
+	    slpi_memory, span, segs_loaded, bytes_written,
+	    smp2p_off != 0 ? 1 : 0, smp2p_st, glink_off != 0 ? 1 : 0, glink_sz, boot_ms);
+	tell("slpi: summary: %s\n", slpi_status_str);
+	thread_terminate(current_thread());
+}
+
+static void
+slpi_stop(void)
+{
+	if (!slpi_enabled) {
+		return;
+	}
+	tell("slpi: shutdown summary: %s\n", slpi_status_str);
+	lck_mtx_lock(&dsp_lock);
+	if (slpi_started) {
+		uint64_t ans = ~0ull;
+		int rc = scm("SLPI PAS shutdown", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_SLPI, 0, 0, &ans);
+		(void)mailbox_send("{class: image, res: load_state, name: slpi, val: off}");
+		if (slpi_rails_held && !rails_asked) {
+			rails(0);
+			slpi_rails_held = false;
+		}
+		slpi_started = false;
+		tell("slpi: shutdown rc=%d ans=%#llx\n", rc, ans);
+	}
+	lck_mtx_unlock(&dsp_lock);
+}
+
 /* When the run ends in order: a DSP that runs is shut down, for the next kernel to start again. */
 void
 hakios_adsp_stop(void)
 {
+	slpi_stop();
 	battmgr_stop();
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* and what the microphones' path has asked for */
@@ -3342,6 +3686,22 @@ hakios_adsp_init(void)
 
 	if (PE_parse_boot_argn("adsp_memory", &memory, sizeof(memory)) && memory != 0) {
 		adsp_memory = (uint32_t)memory;
+	}
+	{
+		uint32_t slpi_on = 0;
+		uint64_t slpi_mem_arg = 0;
+		if (PE_parse_boot_argn("slpi_memory", &slpi_mem_arg, sizeof(slpi_mem_arg)) && slpi_mem_arg != 0) {
+			slpi_memory = (uint32_t)slpi_mem_arg;
+		}
+		if (PE_parse_boot_argn("slpi", &slpi_on, sizeof(slpi_on)) && slpi_on == 1 &&
+		    pe_arm_get_soc_base_phys() == HAKIOS_SOC_BASE) {
+			thread_t sth;
+			slpi_enabled = true;
+			if (kernel_thread_start(slpi_boot_thread, NULL, &sth) == KERN_SUCCESS) {
+				thread_deallocate(sth);
+				tell("slpi: Sensors Low Power Island bring-up scheduled (slpi=1, mem=%#x)\n", slpi_memory);
+			}
+		}
 	}
 	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {

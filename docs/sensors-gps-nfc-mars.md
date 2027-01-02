@@ -39,3 +39,9 @@ Hardware and runtime findings for Xiaomi 11 Pro (`mars`, SM8350), measured direc
 - Key `mars` finding: the SM8350 MPSS GNSS engine boots in **`ENGINE_LOCKED` (`st=7`)** state, causing `QMI_LOC_START (0x0022)` to fail with `e3` until **`QMI_LOC_SET_ENGINE_LOCK (0x003a)` = `eQMI_LOC_LOCK_NONE_V02 (1)`** is sent.
 - Verified live on `mars` (`t157`): `arr=1 reg=e0 lock=e0/0 mode=e0 nt=e0 start=e0 st=1 pos=53 sv=51 nmea=51` (1 Hz periodic position, satellite info, and standard NMEA sentences active; clean `STOP (0x0023)` on shutdown).
 - Remaining work: bridge kernel `QMI_LOC` fixes/NMEA into Darwin userland `locationd`.
+
+### Kernel SLPI `PAS_ID=12` Bring-Up Verified (`t164`–`t165`, `slpi=1`)
+
+- Implemented opt-in `slpi=1` bring-up in `drivers/audio/hakios.adsp.c` (`PAS_SLPI=12`, `pil_slpi_region@89a00000`, `span=0x2f00000`, `SMEM_SLPI=3`, `IPCC_SLPI=4`, `SMP2P=481`, `GLINK=478`, `kern.hakios.slpi_status`) and added `gpu_zap_memory` boot-arg in `drivers/gpu/hakios.adreno.c` to relocate the GPU zap shader to `mars`'s actual `pil_gpu_region@8e71a000` (avoiding overlap with `0x89a00000..0x8c900000`).
+- Verified live on `mars` (`t165`): `up=1 mem=0x89a00000 span=0x2f00000 segs=24 bytes=7978289 smp2p=1(st=0) glink=1(sz=32) boot_ms=169`, clean shutdown `rc=0 ans=0`, alongside active ADSP and GPU.
+- Next step: open SLPI GLINK `"IPCRTR"` channel and query Qualcomm SSC (`QMI_SNS_CLIENT`) for live accel/gyro/compass/ALS samples.

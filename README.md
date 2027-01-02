@@ -46,7 +46,7 @@
 | 闪光灯与手电筒 | ✅ 全链路已通 | `PM8350C` `AVFlashlight` 100%/25%/关与后摄拍照预闪/主闪（`t46`）均实测通过（前摄 Retina 白闪视觉复核待补） |
 | 存储（启动与数据卷） | 🟡 RAM / 只读可用 | 支持纯 RAM 启动与只读/数据卷测试；可写系统盘与刷机流程仍需谨慎 |
 | 按键与振动 | ✅ 系统触感已通 | 电源/音量键、关机修复与 `AW8697` `haptic=5` 系统 `Actuator` 联动已通（`t40` 实测，见 [振动文档](docs/haptic-mars.md)） |
-| 传感器（SLPI） | ⚪ 未完成 | 只读核查确认 `pil_slpi_region@89a00000` 与 ADSP/CDSP 无重叠，且安卓侧实机包含 `lsm6dso`（加速度/陀螺仪）、`ak0991x`（指南针磁力计）、`TMD3719ALSPRX`（光感/距离）与 `bmp285`（气压计）共 72 项传感器；SLPI 启动与 SSC 接入待实现（见 [传感/定位/NFC 文档](docs/sensors-gps-nfc-mars.md)） |
+| 传感器（SLPI） | 🟡 SLPI 协处理器拉起与 GLINK 已通 / 待接 SSC 读数 | `t165` 实测（`slpi=1 gpu_zap_memory=0x8e71a000`）已打通 `PAS_ID=12` TrustZone 签名鉴权加载（`24` 段 `7.98 MB` 至 `pil_slpi_region@89a00000`，`boot_ms=169`）、SMEM `SMP2P`（`481`）与 `GLINK` 描述符（`478`，`32 B`）上线及干净关机（`rc=0 ans=0`），暴露 `kern.hakios.slpi_status`；待经 `IPCRTR`/SSC 读取 `lsm6dso`、`ak0991x`（指南针）、`TMD3719ALSPRX`（光感/距离）与 `bmp285`（见 [传感/定位/NFC 文档](docs/sensors-gps-nfc-mars.md)） |
 | GPS（定位） | 🟡 内核 `QMI_LOC` 搜星与 NMEA 已通 / 待接 `locationd` | `t157` 实测（`modem_gps=1`）经 MPSS QRTR 服务 `0x10` v2 解锁引擎（`SET_ENGINE_LOCK=LOCK_NONE`，`lock=e0/0`）并启动 1 Hz 独立搜星（`start=e0`、`st=1`、`pos=53`、`sv=51`、`nmea=51` 实时 NMEA 报文与经纬度输出，暴露 `kern.hakios.gps_status` / `kern.hakios.gps_nmea`）；用户态 `locationd` 桥接待实现（见 [传感/定位/NFC 文档](docs/sensors-gps-nfc-mars.md)） |
 | NFC | ⚪ 未完成 | 只读核查确认设备节点 `/dev/nq-nci`，驱动未实现 |
 | 应用兼容（App Store） | ⚪ 受限 | 受 FairPlay 限制，仅限未加密 IPA 调试 |
@@ -115,7 +115,7 @@ flowchart TB
 
 | 版本 | 核心内容 | 发布状态 |
 |---|---|---|
-| **`main`（`v0.12` 后）** | 已消除 `CommCenter` 12 s `RESET(4)` 循环（`ad6136d8`）、修复控制中心亮度滑块（`392c3bdd`）、修复相机录像麦克风断流卡顿（`cff2adac`）、新增原生 `K2_0A_MP` AMOLED `DCS 0x51` 硬件背光（`d27cf778`，`bl_dcs=2`）、打通内核 GPS/GNSS `QMI_LOC` 引擎解锁与 1 Hz 搜星/NMEA 输出（`t157`，`modem_gps=1`，`lock=e0/0 start=e0 st=1 pos=53 nmea=51`）、**打通 WPA3-SAE + PMF（802.11w）Wi-Fi 真机上网**（`t163`，P-256 Dragonfly + `AES-128-CMAC` + `CARD_CAPABILITIES` bit 48/75，`5,263` TX / `6,231` RX / 49 条非零 HTTPS）、新增 VoLTE opt-in 诊断与恢复开关（`modem_ims_nd`/`0x37`/`ev_full`/`ev_kick`/`dms_reset`/`nas_lte_only`）与安卓实机硬件基线核查（GPS/WPA3/SLPI/NFC） | [提交记录](https://github.com/coldreset/hackios-mars/commits/main) |
+| **`main`（`v0.12` 后）** | 已消除 `CommCenter` 12 s `RESET(4)` 循环（`ad6136d8`）、修复控制中心亮度滑块（`392c3bdd`）、修复相机录像麦克风断流卡顿（`cff2adac`）、新增原生 `K2_0A_MP` AMOLED `DCS 0x51` 硬件背光（`d27cf778`，`bl_dcs=2`）、打通内核 GPS/GNSS `QMI_LOC` 引擎解锁与 1 Hz 搜星/NMEA 输出（`t157`，`modem_gps=1`，`lock=e0/0 start=e0 st=1 pos=53 nmea=51`）、**打通 WPA3-SAE + PMF（802.11w）Wi-Fi 真机上网**（`t163`，P-256 Dragonfly + `AES-128-CMAC` + `CARD_CAPABILITIES` bit 48/75，`5,263` TX / `6,231` RX / 49 条非零 HTTPS）、**打通 SLPI 传感器协处理器 TrustZone 拉起与 GLINK 就绪**（`t165`，`slpi=1 gpu_zap_memory=0x8e71a000`，`PAS_ID=12`，`boot_ms=169`，`smp2p=1 glink=1`）、新增 VoLTE opt-in 诊断与恢复开关（`modem_ims_nd`/`0x37`/`ev_full`/`ev_kick`/`dms_reset`/`nas_lte_only`）与安卓实机硬件基线核查（GPS/WPA3/SLPI/NFC） | [提交记录](https://github.com/coldreset/hackios-mars/commits/main) |
 | **`v0.12-mars-preview`** | 蓝牙全链路（扫描 + 原厂 6 位双向配对 + 音箱连接 + `BTAudioHALPlugin` 控制中心路由 + `3 Mbps` 无卡顿 A2DP 播放）、WPA2 Wi-Fi 新 `wifi/lx`、AW8697 系统触感、后摄拍照闪光灯与 `mic=4` 录像音轨（累计包含此前全部已完成模块） | [当前预发行](https://github.com/coldreset/hackios-mars/releases/tag/v0.12-mars-preview) |
 | `v0.11-mars-preview` | `770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA 0x20/0x23 REGISTERING`、`State://` 修复与 `t_ms` 打点（`27.5 MB` 蜂窝流量） | 历史预发行 |
 | `v0.10-mars-preview` | `IMS`/`IMSA` 服务发现、门控 `modem_ims_pdn=1`（`mux=2`）、`chown(501,501)` 与 `pdp_ip0 Link` | 历史预发行 |
@@ -147,7 +147,7 @@ SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
 
 ## 已知限制
 
-- **不是完整原生手机系统**：VoLTE 语音通话、短彩信收发、蓝牙通话（HFP/SCO）、个人热点/AWDL、传感器（SLPI）/NFC、GPS 用户态 `locationd` 桥接（内核 `QMI_LOC` 1 Hz 搜星与 NMEA 已通）与 App Store（FairPlay）仍有实质缺口。
+- **不是完整原生手机系统**：VoLTE 语音通话、短彩信收发、蓝牙通话（HFP/SCO）、个人热点/AWDL、SLPI 传感器 SSC 读数与用户态桥接（SLPI 协处理器拉起与 GLINK 已通）、NFC、GPS 用户态 `locationd` 桥接（内核 `QMI_LOC` 1 Hz 搜星与 NMEA 已通）与 App Store（FairPlay）仍有实质缺口。
 - **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：纯 RAM 试验已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ、消除 12 s `RESET(4)` 循环（`ad6136d8`：`reset_blk 11→1, activations 11→2`）、`mux=2` 专用 `IMS PDN`（`profile 2 "IMS"` `s20=e0 → ip6=1 → nd=1 → DCM IND 0x20`，`MTU=1432`）以及 `IMSA 0x20/0x23 REGISTERING` 状态迁移。**尚待解决**：解决 `no20` 启动 `IPV6_PREFIX_UNAVAILABLE`（`v9:1`）、在 `HAS20` 下验证 `modem_ims_nd=2` 与 `modem_ipa_ul_fallback=0` 以绕开 `ipa_ul` 崩溃并让 `IMSA` 进入 `REGISTERED`（当前 `nd=0` 止于 `IMSA 808`，已验 `QMI IPA 0x37` `f37=e0`、`IMSS 5/0` 与 `DMS 0x2e` `dr=e0/e0`）、`CommCenter` 原生 `fPdpId=0`、语音通话（含 `vsid=0x11C05000` 音路）、短信业务与 eSIM；蜂窝仅在电信 `46011` 单卡实测。
 - **不是通用刷机包或安装器**：请优先使用纯内存（RAM）模式启动测试；任何刷写前务必备份原厂 `boot_a` / `boot_b`。
 - **功耗与热管理待进一步打磨**：已启用 CPU DVFS、6 核 PSCI C4 休眠、GPU IFPC、Wi-Fi STA PS 与原生 AMOLED `DCS 0x51` 硬件背光（`bl_dcs=2`，零像素缩放开销），但仍缺长时整机热调优与自动亮度传感器（SLPI ALS）。
