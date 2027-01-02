@@ -1,5 +1,8 @@
 ## 2027-01-02
 
+- sensors/SLPI (`t166`–`t170`, **SLPI GLINK `"IPCRTR"` + QRTR `QMI_SNS_CLIENT (400)` discovery verified live on `mars`**):
+  - Added SLPI SMEM GLINK (`478/479/480`) `"IPCRTR"` bidirectional channel bring-up (with single-send `open_sent` guard, `GLINK_INTENT_REUSE`, `mars.dts` intent pools `2048x5`/`8192x3`/`17408x2`, `GLINK_INTENT_REQUEST` on `our_cid`) and QRTR v1 `HELLO` / `NEW_SERVER` discovery in `drivers/audio/hakios.adsp.c`.
+  - Verified live on `mars` (`t170`, pure RAM, `slpi=1 gpu_zap_memory=0x8e71a000 adsp=1`): **`up=1 boot_ms=169 glink=1/1 rx=60/19 iid=1 h=1 peer=9 svcs=18 sns=9:12`** (discovered Qualcomm SSC `QMI_SNS_CLIENT` service `400 / 0x190` at SLPI QRTR `node 9, port 12` alongside services `66, 4100, 43, 15, 51, 24`; clean shutdown `rc=0 ans=0`).
 - sensors/SLPI (`t164`–`t165`, **opt-in SLPI `PAS_ID=12` TrustZone bring-up + SMEM SMP2P/GLINK verified live on `mars`**):
   - Added opt-in `slpi=1` (default off) and `slpi_memory=0x89a00000` bring-up in `drivers/audio/hakios.adsp.c`, exposing `kern.hakios.slpi_status`: parses ELF32 `slpi.mdt`, loads all 24 `PT_LOAD` segments (`slpi.b00..b24`, `7,978,289` bytes, `span=0x2f00000`), runs `SCM_PAS_INIT_IMAGE (12)` -> `SCM_PAS_MEM_SETUP (12)` -> `SCM_PAS_AUTH_AND_RESET (12)` with RPMh CX/MX corner `384` and AOP QMP `name: slpi`, verifies SLPI SMEM `SMP2P` (`item 481`) and `GLINK` descriptor (`item 478`), and executes clean `SCM_PAS_SHUTDOWN (12)` on reboot.
   - Added `gpu_zap_memory` boot-arg in `drivers/gpu/hakios.adreno.c`: `t164` revealed that the hardcoded OnePlus 9 `ZAP_MEMORY` (`0x8b71a000`) overlapped `mars`'s live `pil_slpi_region@89a00000..0x8c900000`, whereas live `mars` places `pil_gpu_region` at **`0x8e71a000`**.
