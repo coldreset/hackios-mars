@@ -19,6 +19,7 @@ struct lx_wpa {
 	unsigned char own_nonce[32];		/* 32 bytes nobody can guess, fresh for every handshake */
 	const unsigned char *rsn;		/* the station's RSN element as its association request had it ... */
 	unsigned rsn_length;			/* ... which goes into message 2 */
+	int sae;				/* 0: WPA2-PSK (ver 2, SHA1); 1: WPA3-SAE (ver 0, SHA256 + IGTK) */
 	/* from here on: lx_wpa.c's */
 	unsigned char peer_nonce[32];
 	unsigned char kck[16], kek[16];		/* the keys the handshake's own messages are signed and ciphered with */
@@ -29,6 +30,10 @@ struct lx_wpa {
 	unsigned char group[32];		/* the key the access point sends to everybody with ("GTK") ... */
 	unsigned group_length, group_index;	/* ... its length, and its number (1 to 3) */
 	unsigned char group_counter[8];		/* ... and the packet number its frames have got to ("RSC") */
+	unsigned char igtk[16];			/* PMF broadcast management key ("IGTK", BIP-CMAC-128) */
+	unsigned char igtk_ipn[6];
+	unsigned igtk_index;			/* 4 or 5 */
+	int have_igtk;
 };
 
 /*

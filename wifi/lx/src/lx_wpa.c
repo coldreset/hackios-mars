@@ -18,6 +18,7 @@
 #endif
 
 #include "lx_wpa.h"
+#include "lx_sae.h"
 
 /* ---- SHA-1 ------------------------------------------------------------------------------------ */
 
@@ -288,6 +289,104 @@ aes_decrypt(const uint8_t round_keys[176], uint8_t s[16])
 	}
 }
 
+
+/* FIPS 197, 5.1: forward AES-128 block cipher (used by AES-128-CMAC for WPA3-SAE EAPOL-Key MIC). */
+static void
+aes_encrypt(const uint8_t round_keys[176], uint8_t s[16])
+{
+	for (unsigned i = 0; i < 16; i++) {
+		s[i] ^= round_keys[i];
+	}
+	for (unsigned round = 1; round <= 10; round++) {
+		uint8_t t[16];
+
+		for (unsigned c = 0; c < 4; c++) {		/* SubBytes + ShiftRows */
+			for (unsigned r = 0; r < 4; r++) {
+				t[4 * c + r] = sbox[s[4 * ((c + r) % 4) + r]];
+			}
+		}
+		if (round == 10) {
+			for (unsigned i = 0; i < 16; i++) {
+				s[i] = t[i] ^ round_keys[160 + i];
+			}
+			memset(t, 0, sizeof(t));
+			break;
+		}
+		for (unsigned c = 0; c < 4; c++) {		/* MixColumns + AddRoundKey */
+			const uint8_t *a = t + 4 * c;
+			s[4 * c + 0] = times(a[0], 2) ^ times(a[1], 3) ^ a[2] ^ a[3];
+			s[4 * c + 1] = a[0] ^ times(a[1], 2) ^ times(a[2], 3) ^ a[3];
+			s[4 * c + 2] = a[0] ^ a[1] ^ times(a[2], 2) ^ times(a[3], 3);
+			s[4 * c + 3] = times(a[0], 3) ^ a[1] ^ a[2] ^ times(a[3], 2);
+		}
+		for (unsigned i = 0; i < 16; i++) {
+			s[i] ^= round_keys[16 * round + i];
+		}
+	}
+}
+
+static void
+cmac_subkey(uint8_t dst[16], const uint8_t src[16])
+{
+	uint8_t carry = (src[0] & 0x80) ? 0x87 : 0x00;
+
+	for (unsigned i = 0; i < 15; i++) {
+		dst[i] = (uint8_t)((src[i] << 1) | (src[i + 1] >> 7));
+	}
+	dst[15] = (uint8_t)((src[15] << 1) ^ carry);
+}
+
+/* RFC 4493: AES-128-CMAC (OMAC1) over scatter-gather pieces. */
+static void
+aes_cmac_128(const uint8_t key[16], const uint8_t *const pieces[], const unsigned lengths[],
+    unsigned count, uint8_t mac[16])
+{
+	uint8_t rk[176], l[16] = { 0 }, k1[16], k2[16], x[16] = { 0 }, blk[16];
+	unsigned total = 0, pos = 0, have = 0;
+
+	aes_keys(key, rk);
+	aes_encrypt(rk, l);
+	cmac_subkey(k1, l);
+	cmac_subkey(k2, k1);
+
+	for (unsigned i = 0; i < count; i++) {
+		total += lengths[i];
+	}
+	for (unsigned i = 0; i < count; i++) {
+		const uint8_t *src = pieces[i];
+		unsigned len = lengths[i];
+
+		while (len > 0) {
+			unsigned take = 16 - have < len ? 16 - have : len;
+			memcpy(blk + have, src, take);
+			have += take;
+			src += take;
+			len -= take;
+			pos += take;
+			if (have == 16 && pos < total) {
+				for (unsigned j = 0; j < 16; j++) x[j] ^= blk[j];
+				aes_encrypt(rk, x);
+				have = 0;
+			}
+		}
+	}
+	if (total > 0 && have == 16) {
+		for (unsigned j = 0; j < 16; j++) x[j] ^= blk[j] ^ k1[j];
+	} else {
+		blk[have] = 0x80;
+		for (unsigned j = have + 1; j < 16; j++) blk[j] = 0;
+		for (unsigned j = 0; j < 16; j++) x[j] ^= blk[j] ^ k2[j];
+	}
+	aes_encrypt(rk, x);
+	memcpy(mac, x, 16);
+	memset(rk, 0, sizeof(rk));
+	memset(l, 0, sizeof(l));
+	memset(k1, 0, sizeof(k1));
+	memset(k2, 0, sizeof(k2));
+	memset(x, 0, sizeof(x));
+	memset(blk, 0, sizeof(blk));
+}
+
 /*
  * RFC 3394, 2.2.2: `wrapped` is 8 bytes longer than what comes out, which goes to `plain`. 0, or -1
  * if the length is not one a wrapped key has or the check value does not come out.
@@ -360,8 +459,13 @@ mic_of(const struct lx_wpa *wpa, const uint8_t *message, unsigned length, uint8_
 	const uint8_t zeros[16] = { 0 };
 	const uint8_t *pieces[3] = { message, zeros, message + AT_MIC + 16 };
 	const unsigned lengths[3] = { AT_MIC, 16, length - AT_MIC - 16 };
-	uint8_t digest[20];
+	uint8_t digest[32];
 
+	if (wpa->sae) {
+		/* IEEE 802.11-2020 Table 12-8: AKM 00-0f-ac:8 (SAE) uses AES-128-CMAC for EAPOL-Key MIC */
+		aes_cmac_128(wpa->kck, pieces, lengths, 3, mic);
+		return;
+	}
 	hmac_sha1(wpa->kck, 16, pieces, lengths, 3, digest);
 	memcpy(mic, digest, 16);
 }
@@ -377,7 +481,11 @@ derive(struct lx_wpa *wpa)
 	memcpy(data + 6, own_first ? wpa->peer : wpa->own, 6);
 	memcpy(data + 12, own_nonce_first ? wpa->own_nonce : wpa->peer_nonce, 32);
 	memcpy(data + 44, own_nonce_first ? wpa->peer_nonce : wpa->own_nonce, 32);
-	prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, sizeof(keys));
+	if (wpa->sae) {
+		lx_kdf_sha256(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, sizeof(keys) * 8);
+	} else {
+		prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, sizeof(keys));
+	}
 	memcpy(wpa->kck, keys, 16);
 	memcpy(wpa->kek, keys + 16, 16);
 	memcpy(wpa->pairwise, keys + 32, 16);
@@ -417,27 +525,35 @@ answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const ui
 static int
 group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter)
 {
+	int got_gtk = 0;
+
 	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
 		const uint8_t *e = data + at;
 
 		if (e[0] == 0xdd && e[1] == 0) {
 			break;				/* (padding from here on) */
 		}
-		/*
-		 * Only a CCMP group key is joined (protection() in lx_80211.c), so the key is 16 bytes -- the length key_set() copies --
-		 * and its number is 1 to 3 (IEEE 802.11-2020, 12.7.2: number 0 is the pairwise key's): a KDE of another length or number
-		 * is not installed with stale bytes of `group` filling it out.
-		 */
-		if (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 &&
-		    e[1] - 6u == 16 && (e[6] & 3) != 0) {
+		/* GTK KDE: OUI 00-0f-ac, data type 1, keyid(1..3) + tx/reserved + 16-byte CCMP key */
+		if (e[0] == 0xdd && e[1] == 22 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 &&
+		    (e[6] & 3) != 0) {
 			wpa->group_index = e[6] & 3;
-			wpa->group_length = e[1] - 6u;
-			memcpy(wpa->group, e + 8, wpa->group_length);
+			wpa->group_length = 16;
+			memcpy(wpa->group, e + 8, 16);
 			memcpy(wpa->group_counter, counter, 8);
-			return (0);
+			got_gtk = 1;
+		}
+		/* IGTK KDE (PMF): OUI 00-0f-ac, data type 9, keyid(LE16: 4 or 5) + IPN(6) + IGTK(16) = len 28 */
+		if (e[0] == 0xdd && e[1] == 28 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 9) {
+			unsigned kid = (unsigned)e[6] | ((unsigned)e[7] << 8);
+			if (kid == 4 || kid == 5) {
+				wpa->igtk_index = kid;
+				memcpy(wpa->igtk_ipn, e + 8, 6);
+				memcpy(wpa->igtk, e + 14, 16);
+				wpa->have_igtk = 1;
+			}
 		}
 	}
-	return (-1);
+	return (got_gtk ? 0 : -1);
 }
 
 int
@@ -466,8 +582,10 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		*why = "it is not an RSN key message (WPA of the first kind?)";
 		return (LX_WPA_BAD);
 	}
-	if ((info & INFO_VERSION) != 2) {
-		*why = "its key descriptor is not version 2 (the network wants another kind of key management)";
+	unsigned want_ver = wpa->sae ? 0u : 2u;
+	if ((info & INFO_VERSION) != want_ver) {
+		*why = wpa->sae ? "its key descriptor is not version 0 (expected for WPA3-SAE)" :
+		    "its key descriptor is not version 2 (the network wants another kind of key management)";
 		return (LX_WPA_BAD);
 	}
 	if (AT_DATA + data_length > length) {
@@ -488,7 +606,7 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		}
 		memcpy(wpa->peer_nonce, message + AT_NONCE, 32);
 		derive(wpa);
-		answer(wpa, message, 2 | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length, reply, reply_length);
+		answer(wpa, message, want_ver | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length, reply, reply_length);
 		return (LX_WPA_ANSWER);
 	}
 
@@ -532,9 +650,9 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 
 	/* message 3 of the four, or message 1 of a new group key */
 	if (info & INFO_PAIRWISE) {
-		answer(wpa, message, 2 | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
+		answer(wpa, message, want_ver | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
 		return (LX_WPA_KEYS);
 	}
-	answer(wpa, message, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
+	answer(wpa, message, want_ver | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
 	return (LX_WPA_GROUP);
 }

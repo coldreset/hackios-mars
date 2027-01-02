@@ -34,6 +34,7 @@
 #include <lx_os.h>
 #include "lx.h"
 #include "lx_wpa.h"
+#include "lx_sae.h"
 
 int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
 
@@ -66,7 +67,7 @@ struct lx_target {
 };
 
 /* What a management frame from the access point has answered (join() waits for these). */
-enum { ANSWER_NONE, ANSWER_AUTHENTICATED, ANSWER_ASSOCIATED, ANSWER_REFUSED, ANSWER_GONE };
+enum { ANSWER_NONE, ANSWER_AUTHENTICATED, ANSWER_ASSOCIATED, ANSWER_REFUSED, ANSWER_GONE, ANSWER_SAE_COMMIT, ANSWER_SAE_CONFIRM };
 
 /* A radio: what stands behind the driver's "hw" and "wiphy". There is one. */
 struct lx_radio {
@@ -104,8 +105,13 @@ struct lx_radio {
 	uint16_t answer_status, aid;
 	unsigned answer_length;
 	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
-	uint8_t rsn[24];			/* our RSN element, as the association request has it */
+	uint8_t rsn[48];			/* our RSN element, as the association request has it */
+	unsigned rsn_length;
 	struct lx_wpa wpa;
+	struct lx_sae sae;
+	bool use_sae;
+	uint8_t auth_body[128];
+	unsigned auth_body_len;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
 	struct work_struct group_work;		/* a new group key, later on */
@@ -120,7 +126,7 @@ struct lx_radio {
 		uint16_t ssn, size, timeout;
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
-	struct ieee80211_key_conf *pairwise_key, *group_key;
+	struct ieee80211_key_conf *pairwise_key, *group_key, *igtk_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
@@ -852,9 +858,23 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
 		return;
 	}
-	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
+	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step, status */
+		unsigned alg = f[24] | f[25] << 8;
+		unsigned seq = f[26] | f[27] << 8;
 		status = f[28] | f[29] << 8;
-		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
+		if (alg == 3) {
+			unsigned blen = length - 30 < sizeof(radio->auth_body) ? length - 30 : sizeof(radio->auth_body);
+			lx_os_lock();
+			radio->auth_body_len = blen;
+			if (blen > 0) {
+				memcpy(radio->auth_body, f + 30, blen);
+			}
+			lx_os_unlock();
+			answer = status != 0 ? ANSWER_REFUSED : seq == 1 ? ANSWER_SAE_COMMIT :
+			    seq == 2 ? ANSWER_SAE_CONFIRM : ANSWER_NONE;
+		} else {
+			answer = seq != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
+		}
 	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
 		status = f[26] | f[27] << 8;
 		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
@@ -1305,12 +1325,24 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		*at++ = (uint8_t)channel_of(channel->center_freq);
 		*at++ = 1;
 	}
-	radio->rsn[0] = 48;
-	radio->rsn[1] = 20;
-	memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
-	radio->rsn[7] = (uint8_t)group_cipher;
-	memcpy(at, radio->rsn, 22);
-	at += 22;
+	if (radio->use_sae) {
+		radio->rsn[0] = 48;
+		radio->rsn[1] = 42;
+		memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x08\xc0\x00\x01\x00", 22);
+		radio->rsn[7] = (uint8_t)group_cipher;
+		memcpy(radio->rsn + 24, radio->sae.pmkid, 16);
+		memcpy(radio->rsn + 40, "\x00\x0f\xac\x06", 4);	/* BIP-CMAC-128 */
+		radio->rsn_length = 44;
+	} else {
+		radio->rsn[0] = 48;
+		radio->rsn[1] = 20;
+		memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
+		radio->rsn[7] = (uint8_t)group_cipher;
+		radio->rsn_length = 22;
+	}
+	radio->wpa.rsn_length = radio->rsn_length;
+	memcpy(at, radio->rsn, radio->rsn_length);
+	at += radio->rsn_length;
 	if (element(target->elements, target->elements_length, 45) != NULL && band->ht_cap.ht_supported) {
 		uint16_t cap = (uint16_t)(band->ht_cap.cap & (radio->width > 20 ? 0xffff : ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		    IEEE80211_HT_CAP_SGI_40)));
@@ -1348,12 +1380,14 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
  * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
  */
 static const char *
-protection(const struct lx_target *target, unsigned *group_cipher)
+protection(const struct lx_target *target, unsigned *group_cipher, bool *use_sae, bool *can_wpa2)
 {
 	const uint8_t *rsn = element(target->elements, target->elements_length, 48), *at, *end;
-	bool ccmp = false, passphrase = false;
+	bool ccmp = false, passphrase = false, sae = false, mfpr = false;
 	unsigned count;
 
+	*use_sae = false;
+	*can_wpa2 = false;
 	if (rsn == NULL) {
 		return (target->capability & 0x10 ? "it is protected by something older than WPA2" : "it is not protected at all: an "
 		       "open network is not joined by this");
@@ -1376,6 +1410,10 @@ protection(const struct lx_target *target, unsigned *group_cipher)
 	at += 2;
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+		sae |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 8;
+	}
+	if (end - at >= 2 && (at[0] & 0x40)) {
+		mfpr = true;
 	}
 	if (*group_cipher != 4) {
 		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
@@ -1383,11 +1421,16 @@ protection(const struct lx_target *target, unsigned *group_cipher)
 	if (!ccmp) {
 		return ("it does not offer CCMP");
 	}
-	if (!passphrase) {
-		return ("it does not take a passphrase's key of the WPA2 kind (WPA3 only, or an enterprise network)");
+	*can_wpa2 = passphrase && !mfpr;
+	if (sae && (!passphrase || mfpr || lx_os_option("wifi_wpa3"))) {
+		*use_sae = true;
+		return (NULL);
 	}
-	if (end - at >= 2 && (at[0] & 0x40)) {
-		return ("it requires protected management frames, which are not done here");
+	if (!passphrase) {
+		return ("it does not take a WPA2-PSK or WPA3-SAE passphrase (enterprise network?)");
+	}
+	if (mfpr) {
+		return ("it requires protected management frames without SAE");
 	}
 	return (NULL);
 }
@@ -1412,6 +1455,29 @@ key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwis
 	memcpy(conf->key, key, 16);
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
+	mutex_unlock(&radio->wiphy->mtx);
+	return (conf);
+}
+
+/* A PMF broadcast management key (IGTK, BIP-CMAC-128, index 4 or 5) for the firmware. */
+static struct ieee80211_key_conf *
+igtk_set(struct lx_radio *radio, const uint8_t *key, unsigned index, int *error)
+{
+	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
+
+	if (conf == NULL) {
+		*error = -ENOMEM;
+		return (NULL);
+	}
+	conf->cipher = WLAN_CIPHER_SUITE_AES_CMAC;
+	conf->keyidx = (uint8_t)index;
+	conf->keylen = 16;
+	conf->icv_len = 8;
+	conf->flags = 0;
+	conf->link_id = -1;
+	memcpy(conf->key, key, 16);
+	mutex_lock(&radio->wiphy->mtx);
+	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
 	return (conf);
 }
@@ -1515,6 +1581,7 @@ station_leave(struct lx_radio *radio)
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));		/* (the driver forgets the classes' queues with the station) */
 	key_drop(radio, &radio->group_key, false);
+	key_drop(radio, &radio->igtk_key, false);
 	key_drop(radio, &radio->pairwise_key, true);
 	explicit_bzero(&radio->wpa, sizeof(radio->wpa));
 	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
@@ -1685,13 +1752,20 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
 		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
 	}
-	obstacle = protection(target, &group_cipher);
+	bool can_wpa2 = false;
+	radio->use_sae = false;
+	obstacle = protection(target, &group_cipher, &radio->use_sae, &can_wpa2);
+	if (obstacle == NULL && radio->use_sae && what->passphrase_length == 0 && can_wpa2) {
+		lx_tell("lx: transition AP with raw PMK from userland: falling back to WPA2-PSK\n");
+		radio->use_sae = false;
+	}
 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
 	    target->elements_length, 45) ? "yes" : "no", element(target->elements, target->elements_length, 191) ? "yes" : "no",
-	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? "WPA2 with a "
-	    "passphrase and CCMP: it can be joined" : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
+	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ?
+	    (radio->use_sae ? "WPA3-SAE with PMF and CCMP: it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined") :
+	    "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
 		return (ENOTSUP);
 	}
@@ -1699,7 +1773,14 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	/* the key of the name and the passphrase, and what the handshake needs besides */
 	began = lx_os_nanoseconds();
 	bzero(&radio->wpa, sizeof(radio->wpa));
-	if (what->passphrase_length != 0) {
+	bzero(&radio->sae, sizeof(radio->sae));
+	if (radio->use_sae) {
+		if (what->passphrase_length == 0) {
+			lx_tell("lx: WPA3-SAE requires a passphrase (raw PMK cannot run SAE)\n");
+			return (EINVAL);
+		}
+		radio->wpa.sae = 1;
+	} else if (what->passphrase_length != 0) {
 		lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
 	} else {
 		memcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
@@ -1708,7 +1789,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	memcpy(radio->wpa.peer, target->address, ETH_ALEN);
 	get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
 	radio->wpa.rsn = radio->rsn;
-	radio->wpa.rsn_length = 22;
+	radio->wpa.rsn_length = radio->use_sae ? 44 : 22;
 	radio->handshake = LX_WPA_NOTHING;
 	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
@@ -1753,6 +1834,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	memcpy(radio->sta->deflink.addr, target->address, ETH_ALEN);
 	radio->sta->deflink.sta = radio->sta;
 	radio->sta->link[0] = &radio->sta->deflink;
+	radio->sta->mfp = radio->use_sae;
 	station_abilities(radio, target->elements, target->elements_length);
 	ret = station_state(radio, IEEE80211_STA_NOTEXIST, IEEE80211_STA_NONE);
 	printf("lx: the access point is made known to the driver: %d\n", ret);
@@ -1764,22 +1846,85 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	}
 	radio->reached = IEEE80211_STA_NONE;
 
-	/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
-	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
-		radio->answer = ANSWER_NONE;
-		if ((skb = frame_new(radio, 30, &frame)) == NULL) {
-			break;
+	if (radio->use_sae) {
+		uint8_t seed[64], commit_body[LX_SAE_COMMIT_LEN], confirm_body[LX_SAE_CONFIRM_LEN];
+		const char *sae_why = "";
+
+		get_random_bytes(seed, sizeof(seed));
+		if (lx_sae_commit(&radio->sae, vif->addr, target->address, what->passphrase, what->passphrase_length,
+		    seed, commit_body) != 0) {
+			lx_tell("lx: SAE: failed to derive PWE/commit\n");
+			error = EINVAL;
+			goto out;
 		}
-		frame = management(radio, frame, 0xb0);
-		memcpy(frame, "\x00\x00\x01\x00\x00\x00", 6);	/* algorithm 0, step 1, status 0 */
-		frame_send(radio, skb);
-		answer = answer_wait(radio, 500);
-	}
-	lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_AUTHENTICATED ? "the access point accepts" : answer ==
-	    ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status);
-	if (answer != ANSWER_AUTHENTICATED || (ret = station_state(radio, IEEE80211_STA_NONE, IEEE80211_STA_AUTH)) != 0) {
-		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
-		goto out;
+		for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
+			radio->answer = ANSWER_NONE;
+			if ((skb = frame_new(radio, 30 + LX_SAE_COMMIT_LEN, &frame)) == NULL) {
+				break;
+			}
+			frame = management(radio, frame, 0xb0);
+			memcpy(frame, "\x03\x00\x01\x00\x00\x00", 6);	/* algorithm 3 (SAE), seq 1 (Commit), status 0 */
+			memcpy(frame + 6, commit_body, LX_SAE_COMMIT_LEN);
+			frame_send(radio, skb);
+			answer = answer_wait(radio, 1000);
+		}
+		lx_tell("lx: SAE COMMIT: %s (status %u, body %u B)\n", answer == ANSWER_SAE_COMMIT ? "peer commit received" :
+		    answer == ANSWER_NONE ? "NO ANSWER" : "REFUSED", radio->answer_status, radio->auth_body_len);
+		if (answer != ANSWER_SAE_COMMIT) {
+			error = answer == ANSWER_NONE ? ETIMEDOUT : EAUTH;
+			goto out;
+		}
+		if (lx_sae_process_commit(&radio->sae, radio->auth_body, radio->auth_body_len, confirm_body, &sae_why) != 0) {
+			lx_tell("lx: SAE COMMIT REJECTED: %s\n", sae_why);
+			error = EAUTH;
+			goto out;
+		}
+		answer = ANSWER_NONE;
+		for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
+			radio->answer = ANSWER_NONE;
+			if ((skb = frame_new(radio, 30 + LX_SAE_CONFIRM_LEN, &frame)) == NULL) {
+				break;
+			}
+			frame = management(radio, frame, 0xb0);
+			memcpy(frame, "\x03\x00\x02\x00\x00\x00", 6);	/* algorithm 3 (SAE), seq 2 (Confirm), status 0 */
+			memcpy(frame + 6, confirm_body, LX_SAE_CONFIRM_LEN);
+			frame_send(radio, skb);
+			answer = answer_wait(radio, 1000);
+		}
+		lx_tell("lx: SAE CONFIRM: %s (status %u, body %u B)\n", answer == ANSWER_SAE_CONFIRM ? "peer confirm received" :
+		    answer == ANSWER_NONE ? "NO ANSWER" : "REFUSED", radio->answer_status, radio->auth_body_len);
+		if (answer != ANSWER_SAE_CONFIRM) {
+			error = answer == ANSWER_NONE ? ETIMEDOUT : EAUTH;
+			goto out;
+		}
+		if (lx_sae_verify_confirm(&radio->sae, radio->auth_body, radio->auth_body_len, &sae_why) != 0) {
+			lx_tell("lx: SAE CONFIRM FAILED: %s\n", sae_why);
+			error = EAUTH;
+			goto out;
+		}
+		memcpy(radio->wpa.pmk, radio->sae.pmk, 32);
+		if ((ret = station_state(radio, IEEE80211_STA_NONE, IEEE80211_STA_AUTH)) != 0) {
+			error = -ret;
+			goto out;
+		}
+	} else {
+		/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
+		for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
+			radio->answer = ANSWER_NONE;
+			if ((skb = frame_new(radio, 30, &frame)) == NULL) {
+				break;
+			}
+			frame = management(radio, frame, 0xb0);
+			memcpy(frame, "\x00\x00\x01\x00\x00\x00", 6);	/* algorithm 0, step 1, status 0 */
+			frame_send(radio, skb);
+			answer = answer_wait(radio, 500);
+		}
+		lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_AUTHENTICATED ? "the access point accepts" : answer ==
+		    ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status);
+		if (answer != ANSWER_AUTHENTICATED || (ret = station_state(radio, IEEE80211_STA_NONE, IEEE80211_STA_AUTH)) != 0) {
+			error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
+			goto out;
+		}
 	}
 	radio->reached = IEEE80211_STA_AUTH;
 
@@ -1863,6 +2008,15 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
 	if (ret == 0) {
 		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
+	}
+	if (ret == 0 && radio->wpa.have_igtk) {
+		int igtk_ret = 0;
+		radio->igtk_key = igtk_set(radio, radio->wpa.igtk, radio->wpa.igtk_index, &igtk_ret);
+		lx_tell("lx: PMF IGTK (index %u, BIP-CMAC-128) installed: %d%s\n", radio->wpa.igtk_index, igtk_ret,
+		    igtk_ret > 0 ? " (software BIP)" : "");
+		if (igtk_ret < 0) {
+			ret = igtk_ret;
+		}
 	}
 	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
 	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,

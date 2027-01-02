@@ -29,8 +29,8 @@
 | CPU 调频与休眠 | ✅ 调频 + PSCI C4 已通 | DVFS 调频可用，`psci_idle=1` 实测 `cpu1..6`（`phys=0x600..0x100`）`684,664` 次（`t27`）/`567,309` 次（`t45`）`0x40000004` 断电休眠（`err=0 last=0`）；`phys=0x000` 由 `xnuloader` 保留给 loader（USB/日志） |
 | 电池（电量与充电） | ✅ 已接系统状态栏 | ADSP `HakiosBattery` 正常上报电量百分比与充电状态至 iOS 状态栏 |
 | 温度（遥测与温控） | ✅ 遥测与限频已通 | 温度传感器读数与 `thermal_stop=95` / CPU 温控限频可用 |
-| Wi-Fi（WPA2 上网） | ✅ 日常 WPA2 可用 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：`en0` `-22~-26 dBm`、25 条真实 TCP/HTTPS、`base rtt 11 ms`、零错误零 SMMU 报错（`t45` 60 s 周期 3 轮平稳：`6,231/8,192` 槽位、`tx_defer=0`、`retried=0`；大流量长压测待补） |
-| 个人热点 / WPA3 / AWDL | ⚪ 未完成 | 安卓实机只读核查确认 WCN6850 硬件/固件原生支持 `SAE`（WPA3）与 `STA+AP` 并发；Darwin 侧 `wifi/lx` 与 `hakios.apple80211.c` 的 WPA3/PMF、个人热点与 AWDL 待实现 |
+| Wi-Fi（WPA2 / WPA3 上网） | ✅ WPA2 + WPA3-SAE/PMF 已通 | `t43`（`hakiospcie_wifi=24`）实连新 `wifi/lx`（RX 补槽重试/256 槽 TX 预留/原子唤醒）：WPA2 25 条真实 TCP/HTTPS、`base rtt 11 ms`、零 SMMU 报错；**`t163`（`wifi_wpa3=1`）真机打通 WPA3-SAE（P-256 Dragonfly + `AES-128-CMAC` MIC + PMF 802.11w + `CARD_CAPABILITIES` bit 48/75）**：`SAE COMMIT/CONFIRM` + 4 次握手一次通过、40 s 内 `5,263` 发送帧（`0` 失败）/`6,231` 单播接收帧、`49` 条非零双向 HTTPS 流（单流 133 KB+）、`short_events=0 retried=0` |
+| 个人热点 / AWDL | ⚪ 未完成 | WPA3-SAE + PMF 已在 `t163` 真机打通；个人热点（WCN6850 固件支持 `STA+AP` 并发）与隔空投送（AWDL）尚未实现 |
 | 蓝牙（扫描、配对与音乐） | ✅ 3 Mbps A2DP 全通 | `bt_h4bc=1 bt_baud=3000000` 下扫描、本机名（`“HakiOS Mars”`）、原厂双向 6 位 SSP 配对、蓝牙音箱加密连接（`t65`）、控制中心自动路由（原厂 `BTAudioHALPlugin.driver`，`t68`）与 `3 Mbps` 无卡顿 A2DP 播放均已实测通过（`t72`：`6,907` 个 A2DP ACL 包、`43.3 pkt/s`、`td=0 rd=0 rx_err=0`） |
 | 蓝牙通话（HFP/SCO） | ⚪ 未完成 | 依赖 VoLTE 通话音路（`vsid=0x11C05000`）打通后再接入 |
 | 扬声器播放 | ✅ 立体声可用 | 双 `CS35L41` 功放与 `HakiosAudio.driver` 正常播放铃声与媒体音频 |
@@ -101,7 +101,7 @@ flowchart TB
 | 设备驱动 | 显示与触摸、GPU、相机及 ISP 帧流、Wi‑Fi、蓝牙、基带、电源与音频等 | `drivers/`、`devices/mars/` 与设备/SoC 配置 | 各驱动成熟度不同，以进度表为准；未完成的调试改动不属于本预览 |
 | Darwin 用户态 | launchd 作业、图形与媒体服务、系统守护进程及 HakiOS 适配库 | `userland/`；实际运行的系统文件由使用者从自己的 IPSW 准备 | 不随发行附件分发。相机调色修正位于 `userland/src/camera_device.c` 与 `tools/camtuning.py`，必须重建用户态镜像才生效 |
 | 相机与手电筒通路 | 传感器/ISP 帧流经 `/dev/hakios-camera` 与 `libhakios.media.dylib` 交给原厂 Camera.app；手电筒经 `/dev/hakios-torch` 驱动 `PM8350C` | `drivers/camera/`、`userland/src/camera_device.c`、`inject_media.c`、`vt_h264_encoder.c` | 主摄默认 JPEG 秒拍（~111 ms）与 `AK7314` 自动对焦、三摄 `0.5×/1×/2×` 实时切换与原厂弧形变焦转盘、1080p H.264 `.MOV` 录像（含 `t115` 修复后流畅实时 `mic=4` 音轨与封面/缩略图）、`PM8350C` 手电筒与后摄拍照闪光灯均已实测通过；OpenH264 30 fps / HEVC 提速、前摄 Retina 白闪视觉复核与高电流硬件频闪待补，详见[相机文档](docs/camera-mars.md) |
-| 网络与电话 | Wi‑Fi（`wifi/lx`）、蓝牙（H4BC + 3 Mbps UART + `BTAudioHALPlugin`）、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` | `drivers/wifi/`、`drivers/bluetooth/`、`drivers/modem/`、`userland/src/pdp_netd.m` | 日常 WPA2 Wi-Fi、蓝牙全链路（扫描/双向 6 位 SSP 配对/音箱/3 Mbps A2DP 音乐）、4G/LTE 原生识别与 27 MB+ 数据上网均已打通；`ad6136d8` 已消除 `CommCenter` 12 s `RESET(4)` 循环（`reset_blk 11→1`）并打通 `profile 2 "IMS"` `s20=e0 → nd=1 → DCM IND 0x20`，但 `IMSA` 尚未 `REGISTERED`；个人热点/WPA3/AWDL、VoLTE 通话与音路（`vsid=0x11C05000`）、蓝牙通话与短信业务未闭环，详见[蜂窝文档](docs/cellular-mars.md)与[更新日志](CHANGELOG.md) |
+| 网络与电话 | Wi‑Fi（`wifi/lx`）、蓝牙（H4BC + 3 Mbps UART + `BTAudioHALPlugin`）、蜂窝基带（QBB/IPA v4.9）及 `pdp_netd` | `drivers/wifi/`、`drivers/bluetooth/`、`drivers/modem/`、`userland/src/pdp_netd.m` | 日常 WPA2 与 WPA3-SAE/PMF Wi-Fi（`t163` 实测 `5,263` TX / `6,231` RX、49 条非零双向 HTTPS）、蓝牙全链路（扫描/双向 6 位 SSP 配对/音箱/3 Mbps A2DP 音乐）、4G/LTE 原生识别与 27 MB+ 数据上网均已打通；`ad6136d8` 已消除 `CommCenter` 12 s `RESET(4)` 循环（`reset_blk 11→1`）并打通 `profile 2 "IMS"` `s20=e0 → nd=1 → DCM IND 0x20`，但 `IMSA` 尚未 `REGISTERED`；个人热点/AWDL、VoLTE 通话与音路（`vsid=0x11C05000`）、蓝牙通话与短信业务未闭环，详见[蜂窝文档](docs/cellular-mars.md)与[更新日志](CHANGELOG.md) |
 | 电源、温度与音频 | 调频、PSCI C4 休眠、电池/温度遥测、双 CS35L41、麦克风、AW8697 振动与蓝牙 A2DP | `drivers/power/`、`drivers/audio/`、`drivers/haptic/`、`drivers/bluetooth/` | 双扬声器播放、`mic=4` 连续录音与修复后的流畅录像音轨、`3 Mbps` 蓝牙 A2DP 音乐播放、`AW8697` 系统触感、控制中心亮度滑块与原生 `K2_0A_MP` DSI DCS `0x51` 硬件背光（`bl_dcs=2`）、CPU DVFS + 6 核 PSCI C4 休眠与 GPU IFPC 均已实测通过；VoLTE 通话上下行音路与长时整机热调优仍未完成 |
 | 发行资料 | 内核、校验和、使用说明（具体附件以各发行版本为准） | GitHub Releases | 只含可公开再分发的本仓库构建产物；不含 Apple 文件、厂商固件、私钥或设备私有数据 |
 
@@ -115,7 +115,7 @@ flowchart TB
 
 | 版本 | 核心内容 | 发布状态 |
 |---|---|---|
-| **`main`（`v0.12` 后）** | 已消除 `CommCenter` 12 s `RESET(4)` 循环（`ad6136d8`）、修复控制中心亮度滑块（`392c3bdd`）、修复相机录像麦克风断流卡顿（`cff2adac`）、新增原生 `K2_0A_MP` AMOLED `DCS 0x51` 硬件背光（`d27cf778`，`bl_dcs=2`）、打通内核 GPS/GNSS `QMI_LOC` 引擎解锁与 1 Hz 搜星/NMEA 输出（`t157`，`modem_gps=1`，`lock=e0/0 start=e0 st=1 pos=53 nmea=51`）、新增 VoLTE opt-in 诊断与恢复开关（`modem_ims_nd`/`0x37`/`ev_full`/`ev_kick`/`dms_reset`/`nas_lte_only`）与安卓实机硬件基线核查（GPS/WPA3/SLPI/NFC） | [提交记录](https://github.com/coldreset/hackios-mars/commits/main) |
+| **`main`（`v0.12` 后）** | 已消除 `CommCenter` 12 s `RESET(4)` 循环（`ad6136d8`）、修复控制中心亮度滑块（`392c3bdd`）、修复相机录像麦克风断流卡顿（`cff2adac`）、新增原生 `K2_0A_MP` AMOLED `DCS 0x51` 硬件背光（`d27cf778`，`bl_dcs=2`）、打通内核 GPS/GNSS `QMI_LOC` 引擎解锁与 1 Hz 搜星/NMEA 输出（`t157`，`modem_gps=1`，`lock=e0/0 start=e0 st=1 pos=53 nmea=51`）、**打通 WPA3-SAE + PMF（802.11w）Wi-Fi 真机上网**（`t163`，P-256 Dragonfly + `AES-128-CMAC` + `CARD_CAPABILITIES` bit 48/75，`5,263` TX / `6,231` RX / 49 条非零 HTTPS）、新增 VoLTE opt-in 诊断与恢复开关（`modem_ims_nd`/`0x37`/`ev_full`/`ev_kick`/`dms_reset`/`nas_lte_only`）与安卓实机硬件基线核查（GPS/WPA3/SLPI/NFC） | [提交记录](https://github.com/coldreset/hackios-mars/commits/main) |
 | **`v0.12-mars-preview`** | 蓝牙全链路（扫描 + 原厂 6 位双向配对 + 音箱连接 + `BTAudioHALPlugin` 控制中心路由 + `3 Mbps` 无卡顿 A2DP 播放）、WPA2 Wi-Fi 新 `wifi/lx`、AW8697 系统触感、后摄拍照闪光灯与 `mic=4` 录像音轨（累计包含此前全部已完成模块） | [当前预发行](https://github.com/coldreset/hackios-mars/releases/tag/v0.12-mars-preview) |
 | `v0.11-mars-preview` | `770` `TLV 0x02` 修复、`PDP_ACTIVATE_IND` 闭环、`IMSA 0x20/0x23 REGISTERING`、`State://` 修复与 `t_ms` 打点（`27.5 MB` 蜂窝流量） | 历史预发行 |
 | `v0.10-mars-preview` | `IMS`/`IMSA` 服务发现、门控 `modem_ims_pdn=1`（`mux=2`）、`chown(501,501)` 与 `pdp_ip0 Link` | 历史预发行 |
@@ -147,7 +147,7 @@ SYSTEM=1 GL=1 BTNATIVE=1 BTCOMPAT=1 BTBOOTSTRAP=1 make images
 
 ## 已知限制
 
-- **不是完整原生手机系统**：VoLTE 语音通话、短彩信收发、蓝牙通话（HFP/SCO）、个人热点/WPA3/AWDL、传感器（SLPI）/NFC、GPS 用户态 `locationd` 桥接（内核 `QMI_LOC` 1 Hz 搜星与 NMEA 已通）与 App Store（FairPlay）仍有实质缺口。
+- **不是完整原生手机系统**：VoLTE 语音通话、短彩信收发、蓝牙通话（HFP/SCO）、个人热点/AWDL、传感器（SLPI）/NFC、GPS 用户态 `locationd` 桥接（内核 `QMI_LOC` 1 Hz 搜星与 NMEA 已通）与 App Store（FairPlay）仍有实质缺口。
 - **蜂窝数据与 4G 识别已通，但通话/短信未闭环**：纯 RAM 试验已跑通 27 MB+ 真实流量（`pdp_netd`）、`CommCenter` 原生 4G/`460-11`/4 格/NITZ、消除 12 s `RESET(4)` 循环（`ad6136d8`：`reset_blk 11→1, activations 11→2`）、`mux=2` 专用 `IMS PDN`（`profile 2 "IMS"` `s20=e0 → ip6=1 → nd=1 → DCM IND 0x20`，`MTU=1432`）以及 `IMSA 0x20/0x23 REGISTERING` 状态迁移。**尚待解决**：解决 `no20` 启动 `IPV6_PREFIX_UNAVAILABLE`（`v9:1`）、在 `HAS20` 下验证 `modem_ims_nd=2` 与 `modem_ipa_ul_fallback=0` 以绕开 `ipa_ul` 崩溃并让 `IMSA` 进入 `REGISTERED`（当前 `nd=0` 止于 `IMSA 808`，已验 `QMI IPA 0x37` `f37=e0`、`IMSS 5/0` 与 `DMS 0x2e` `dr=e0/e0`）、`CommCenter` 原生 `fPdpId=0`、语音通话（含 `vsid=0x11C05000` 音路）、短信业务与 eSIM；蜂窝仅在电信 `46011` 单卡实测。
 - **不是通用刷机包或安装器**：请优先使用纯内存（RAM）模式启动测试；任何刷写前务必备份原厂 `boot_a` / `boot_b`。
 - **功耗与热管理待进一步打磨**：已启用 CPU DVFS、6 核 PSCI C4 休眠、GPU IFPC、Wi-Fi STA PS 与原生 AMOLED `DCS 0x51` 硬件背光（`bl_dcs=2`，零像素缩放开销），但仍缺长时整机热调优与自动亮度传感器（SLPI ALS）。

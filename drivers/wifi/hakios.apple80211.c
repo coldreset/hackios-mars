@@ -202,6 +202,7 @@ static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned ioctl_requests;
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static uint32_t join_auth_lower = 1, join_auth_upper = 8;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -308,7 +309,7 @@ get(struct apple80211req *request)
 		 * for a WPA2 network ("Unable to join").
 		 */
 		uint8_t bits[13] = { 0 };
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 48, 75 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
@@ -443,7 +444,7 @@ get(struct apple80211req *request)
 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+		} answer = { .version = 1, .lower = join_auth_lower, .upper = join_auth_upper };
 
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -544,7 +545,8 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
 	if (asked->key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
+	} else if ((asked->key_cipher == CIPHER_PASSPHRASE || asked->key_cipher == 0) &&
+	    asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = HAKIOS_STA_WPA2_PSK;
 		what->passphrase_length = (uint8_t)asked->key_length;
 		memcpy(what->passphrase, asked->key, asked->key_length);
@@ -557,6 +559,8 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	lck_mtx_lock(&apple80211_lock);
 	join_result = 0;
+	join_auth_lower = asked->auth_lower ? asked->auth_lower : 1;
+	join_auth_upper = asked->auth_upper ? asked->auth_upper : 8;
 	lck_mtx_unlock(&apple80211_lock);
 	error = hakios_sta_ask_join(what);
 out:
